@@ -1,0 +1,284 @@
+// End to end without Electron: Hub drives a private tmux server through test/fake-ssh.
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const rmTree = require('./rmtree');
+const { execFileSync } = require('child_process');
+const { Hub } = require('../lib/hub');
+
+const home = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-hub-'));
+// WA_AGENT_OFFLINE: the agent-setup window below may find a published setup.sh; it must only print.
+const env = { ...process.env, HOME: home, TMUX_TMPDIR: path.join(home, 'tmux'), WA_AGENT_OFFLINE: '1' };
+delete env.TMUX;
+// The runner's agent folders (a session started with CLAUDE_CONFIG_DIR) stay out of the test's tmux server.
+for (const k of ['CLAUDE_CONFIG_DIR', 'CODEX_HOME']) delete env[k];
+// fake-ssh runs tmux with TMUX unset and TMUX_TMPDIR=$HOME/tmux, so this is the socket it ends up on.
+// Naming it with -S keeps every command here off the user's own tmux server, even inside a pane.
+const sock = path.join(home, 'tmux', `tmux-${process.getuid()}`, 'default');
+const tmuxArgs = (args) => ['-S', sock, '-f', '/dev/null', ...args];
+const tmux = (...args) => execFileSync('tmux', tmuxArgs(args), { env, encoding: 'utf8' });
+// The server forks from the first command and would keep a stdout pipe open forever.
+const tmuxStart = (...args) => execFileSync('tmux', tmuxArgs(args), { env, stdio: 'ignore' });
+const git = (cwd, ...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, env, stdio: 'ignore' });
+
+function until(fn, ms = 8000) {
+  return new Promise((resolve, reject) => {
+    const start = Date.now();
+    const tick = () => {
+      let v;
+      try { v = fn(); } catch { v = null; }
+      if (v) return resolve(v);
+      if (Date.now() - start > ms) return reject(new Error('timed out'));
+      setTimeout(tick, 50);
+    };
+    tick();
+  });
+}
+
+const clientAt = () => tmux('list-clients', '-F', '#{session_name}:#{window_index}').trim();
+
+test('hub groups windows by project, switches windows, opens worktrees and reads notify.log', async (t) => {
+  for (const d of ['tmux', 'bin', '.claude', 'project']) fs.mkdirSync(path.join(home, d), { recursive: true });
+  fs.mkdirSync(path.dirname(sock), { recursive: true, mode: 0o700 });
+  fs.mkdirSync(path.join(home, 'sleeper'));
+  fs.copyFileSync('/bin/sleep', path.join(home, 'sleeper', 'claude')); // pane_current_command = claude
+  // Commands typed into new windows find these stubs (~/bin comes first on fake-ssh's PATH), never a real
+  // claude/codex (logins, sessions) of this host.
+  for (const k of ['claude', 'codex']) {
+    fs.writeFileSync(path.join(home, 'bin', k), `#!/bin/sh\necho "STUB ${k} cfg=\${CLAUDE_CONFIG_DIR:-}\${CODEX_HOME:-} $*"\n`, { mode: 0o755 });
+  }
+  process.env.WA_TEST_HOME = home;
+
+  const repo = path.join(home, 'project', 'repo-a');
+  const wt = path.join(home, 'project', 'repo-a-wt-ID-1');
+  fs.mkdirSync(repo);
+  git(repo, 'init', '-q');
+  git(repo, 'commit', '-q', '--allow-empty', '-m', 'init');
+  git(repo, 'remote', 'add', 'origin', 'https://git.example/team/proj-a.git');
+  git(repo, 'worktree', 'add', '-q', wt);
+
+  tmuxStart('new-session', '-d', '-s', 'repo-a', '-x', '100', '-y', '30', '-c', repo);
+  tmux('new-window', '-t', 'repo-a:1', '-c', repo, path.join(home, 'sleeper', 'claude'), '600');
+  tmux('new-session', '-d', '-s', 'lonely', '-x', '100', '-y', '30');
+
+  const hub = new Hub({ name: 't', ssh: { host: 'localhost', user: 'tester', port: 22 }, paths: { work: '' } },
+    { sshPath: path.join(__dirname, 'fake-ssh'), pollMs: 200 });
+  t.after(() => {
+    hub.close();
+    try { tmux('kill-server'); } catch { /* already gone */ }
+    // Shells of the killed server may still write a file or two while the folder goes.
+    rmTree(home);
+  });
+  let tree = [];
+  let shown = '';
+  const notes = [];
+  const exits = [];
+  hub.on('tree', (x) => { tree = x; });
+  hub.on('data', (id, d) => { if (id === 'tmux') shown += d; });
+  hub.on('notify', (e) => notes.push(e));
+  hub.on('exit', (id, info) => exits.push([id, info]));
+  hub.start();
+
+  // repo-a and its worktree are one project named after origin; a session without a folder stands alone.
+  await until(() => tree.length === 2);
+  const proj = () => tree.find((p) => p.session === 'repo-a');
+  assert.deepStrictEqual(tree.map((p) => p.name), ['lonely', 'proj-a']);
+  assert.deepStrictEqual(proj().windows.map((w) => [w.index, w.claude]), [[0, false], [1, true]]);
+  assert.deepStrictEqual(proj().worktrees.map((w) => [w.label, w.dir, w.window]), [['ID-1', wt, null]]);
+  // Each window carries the logins of its agents (lib/agents.js): window 1's claude, none in the shell.
+  await until(() => proj().windows[1].agents.length === 1);
+  assert.strictEqual(proj().windows[1].agents[0].kind, 'claude');
+  assert.match(proj().windows[1].agents[0].pane, /^%\d+$/);
+  assert.strictEqual(proj().windows[1].activePane, proj().windows[1].agents[0].pane, 'its only pane is the active one (the 사용량 card mark)');
+  assert.strictEqual(proj().windows[1].activePane, tmux('display', '-p', '-t', 'repo-a:1', '#{pane_id}').trim());
+  assert.deepStrictEqual(proj().windows[0].agents, []);
+
+  await hub.selectWindow('repo-a', 1);
+  await until(() => hub.tmux.tty);
+  await until(() => clientAt() === 'repo-a:1');
+  await hub.selectWindow('repo-a', 0);
+  await until(() => clientAt() === 'repo-a:0');
+  await hub.selectWindow('lonely', 0);
+  await until(() => clientAt() === 'lonely:0');
+  assert.ok(shown.length > 0, 'terminal output reaches the page');
+
+  // A move made inside tmux shows up in the next poll.
+  tmux('switch-client', '-c', hub.tmux.tty, '-t', '=repo-a:1');
+  await until(() => proj().windows.find((w) => w.active)?.index === 1);
+
+  // A worktree without a window gets a shell window there; the second click reuses it.
+  const [a, b] = await Promise.all([hub.openWorktree(wt), hub.openWorktree(wt)]); // a double click
+  assert.deepStrictEqual(a, b);
+  const made = proj().worktrees[0].window;
+  assert.strictEqual(a.window, made);
+  assert.ok(Number.isInteger(made), 'the worktree is linked to its new window');
+  await until(() => clientAt() === `repo-a:${made}`);
+  assert.strictEqual(tmux('display', '-p', '-t', `=repo-a:${made}`, '#{pane_current_path}').trim(), wt);
+  await hub.openWorktree(wt);
+  assert.strictEqual(proj().windows.length, 3);
+
+  // Window-level waiting badge from the hook's "#<index>" label; selecting the window clears it.
+  await new Promise((r) => setTimeout(r, 500)); // tail -F has started
+  // toast-log.py drops the folder name when it equals the session: "repo-a (#1)".
+  fs.appendFileSync(path.join(home, '.claude', 'notify.log'), 'Claude · repo-a (#1)\t작업이 끝났습니다\n');
+  await until(() => notes.length === 1);
+  assert.deepStrictEqual([notes[0].session, notes[0].window], ['repo-a', 1]);
+  assert.ok(proj().agentAt > 0, 'a notify line is agent activity of the project');
+  assert.strictEqual(tree.find((p) => p.session === 'lonely').agentAt, 0);
+  await until(() => proj().windows.find((w) => w.index === 1).waiting === '작업이 끝났습니다');
+  await hub.selectWindow('repo-a', 1);
+  assert.strictEqual(proj().windows.find((w) => w.index === 1).waiting, null, 'selecting clears the badge');
+
+  // Codex (or Claude) in a new window of the worktree: the command is typed into a shell there.
+  const started = await hub.startAgent(proj().key, 'codex', wt);
+  await until(() => clientAt() === `repo-a:${started.window}`);
+  assert.strictEqual(tmux('display', '-p', '-t', `=repo-a:${started.window}`, '#{window_name}|#{pane_current_path}').trim(), `codex|${wt}`);
+  await until(() => tmux('capture-pane', '-p', '-t', `=repo-a:${started.window}`).includes('codex --dangerously-bypass-approvals-and-sandbox'));
+  await assert.rejects(hub.startAgent(proj().key, 'rm -rf', wt), /unknown agent/);
+  await assert.rejects(hub.startAgent(proj().key, 'shell', '/etc'), /unknown folder/);
+
+  // A session with no project folder gets new windows too, in the folder it started in.
+  const lonelyDir = tmux('display', '-p', '-t', '=lonely:', '#{session_path}').trim();
+  const shell = await hub.startAgent('lonely', 'shell');
+  assert.strictEqual(shell.session, 'lonely');
+  await until(() => clientAt() === `lonely:${shell.window}`);
+  assert.strictEqual(tmux('display', '-p', '-t', `=lonely:${shell.window}`, '#{window_name}|#{pane_current_path}').trim(), `shell|${lonelyDir}`);
+  await assert.rejects(hub.startAgent('lonely', 'shell', wt), /unknown folder/);
+
+  // 프로젝트 추가: a plain folder and a session of its own, shown at once; existing names are left alone.
+  const added = await hub.addProject('notes-1');
+  assert.strictEqual(added.session, 'notes-1');
+  await until(() => clientAt() === `notes-1:${added.window}`);
+  assert.strictEqual(tmux('display', '-p', '-t', `=notes-1:${added.window}`, '#{window_name}|#{pane_current_path}').trim(),
+    `shell|${path.join(home, 'project', 'notes-1')}`);
+  await until(() => tree.some((p) => p.key === 'notes-1' && p.main === path.join(home, 'project', 'notes-1')));
+  await assert.rejects(hub.addProject('notes-1'), /이미 있는 이름/);
+  await assert.rejects(hub.addProject('lonely'), /이미 있는 이름/, 'a session without a folder is not taken over');
+  await assert.rejects(hub.addProject('repo-a'), /이미 있는 이름/);
+  await assert.rejects(hub.addProject('a;b'), /프로젝트 이름/);
+  assert.ok(!fs.existsSync(path.join(home, 'project', 'lonely')), 'nothing made for a refused name');
+
+  // 삭제…: a plain folder goes to ~/.wa-trash and its session ends; git repos, worktrees and others stay.
+  const notesPr = () => tree.find((p) => p.key === 'notes-1');
+  assert.deepStrictEqual([notesPr().git, notesPr().deletable, proj().git, proj().deletable], [false, true, true, false]);
+  await until(() => clientAt() === `notes-1:${added.window}`); // the shared client shows the project being deleted
+  await assert.rejects(hub.deleteProject('repo-a'), /git 저장소나 worktree/);
+  await assert.rejects(hub.deleteProject('lonely'), /알 수 없는 프로젝트/);
+  await assert.rejects(hub.deleteProject('nope'), /알 수 없는 프로젝트/);
+  const gone = await hub.deleteProject('notes-1');
+  assert.match(gone.trash, new RegExp(`^${home}/\\.wa-trash/notes-1-\\d{14}$`));
+  assert.ok(fs.statSync(gone.trash).isDirectory());
+  assert.ok(!fs.existsSync(path.join(home, 'project', 'notes-1')));
+  assert.ok(!tmux('list-sessions', '-F', '#{session_name}').split('\n').includes('notes-1'), 'its session ended');
+  assert.ok(!tree.some((p) => p.key === 'notes-1'), 'the tree no longer has it');
+  assert.ok(fs.existsSync(repo) && fs.existsSync(wt), 'the refused ones are untouched');
+  await assert.rejects(hub.deleteProject('notes-1'), /알 수 없는 프로젝트/);
+  assert.ok(!hub.terms.has('tmux') && hub.tmux.session === null, 'its client went with it');
+  await hub.selectWindow('repo-a', 0); // a fresh client, not a switch-client through the gone tty
+  await until(() => clientAt() === 'repo-a:0');
+
+  // 설정 > AI agent: setup.sh typed into a new window agent-setup of session claude, made in ~ when missing.
+  const setup = await hub.openAgentSetup(['codex', 'claude']);
+  assert.strictEqual(setup.session, 'claude');
+  await until(() => clientAt() === `claude:${setup.window}`);
+  assert.strictEqual(tmux('display', '-p', '-t', `=claude:${setup.window}`, '#{window_name}|#{pane_current_path}').trim(), `agent-setup|${home}`);
+  // -S -: the whole history, as setup.sh's own output may already have scrolled the typed line off the screen.
+  await until(() => tmux('capture-pane', '-p', '-S', '-', '-t', `=claude:${setup.window}`).includes('bash /srv/work-all/agent/setup.sh claude codex'));
+  await assert.rejects(hub.openAgentSetup(['rm']), /claude and\/or codex/);
+
+  // 재인증: the fixed login of one config folder in a window login-<folder> of session claude.
+  const login = await hub.openLogin('claude', '.claude-2');
+  assert.strictEqual(login.session, 'claude');
+  await until(() => clientAt() === `claude:${login.window}`);
+  assert.strictEqual(tmux('display', '-p', '-t', `=claude:${login.window}`, '#{window_name}|#{pane_current_path}').trim(), `login-claude-2|${home}`);
+  await until(() => tmux('capture-pane', '-p', '-S', '-', '-t', `=claude:${login.window}`)
+    .includes(`STUB claude cfg=${path.join(home, '.claude-2')} auth login`));
+  assert.ok(tmux('capture-pane', '-p', '-S', '-', '-t', `=claude:${login.window}`).includes('CLAUDE_CONFIG_DIR="$HOME/.claude-2" claude auth login'));
+  const clogin = await hub.openLogin('codex');
+  await until(() => tmux('capture-pane', '-p', '-S', '-', '-t', `=claude:${clogin.window}`).includes('STUB codex cfg= login --device-auth'));
+  assert.strictEqual(tmux('display', '-p', '-t', `=claude:${clogin.window}`, '#{window_name}').trim(), 'login-codex');
+  await assert.rejects(hub.openLogin('claude', '../x'), /config folder/);
+
+  // A second account just added: its folder, then its login typed with CODEX_HOME.
+  const fresh = await hub.openNewAccount('codex', '.codex-2');
+  assert.strictEqual(typeof fresh.hookFailed, 'boolean');
+  assert.ok(fs.statSync(path.join(home, '.codex-2')).isDirectory());
+  await until(() => tmux('capture-pane', '-p', '-S', '-', '-t', `=claude:${fresh.window}`)
+    .includes(`STUB codex cfg=${path.join(home, '.codex-2')} login --device-auth`));
+  assert.ok(tmux('capture-pane', '-p', '-S', '-', '-t', `=claude:${fresh.window}`).includes('CODEX_HOME="$HOME/.codex-2" codex login --device-auth'));
+  await assert.rejects(hub.openNewAccount('claude', '.claude'), /default folder/);
+
+  // Claude started with that account's folder: the fixed command with CLAUDE_CONFIG_DIR in front.
+  const second = await hub.startAgent(proj().key, 'claude', wt, 'tmux', '.claude-2');
+  await until(() => tmux('capture-pane', '-p', '-S', '-', '-t', `=repo-a:${second.window}`)
+    .includes(`STUB claude cfg=${path.join(home, '.claude-2')} --dangerously-skip-permissions`));
+  assert.ok(tmux('capture-pane', '-p', '-S', '-', '-t', `=repo-a:${second.window}`).includes('CLAUDE_CONFIG_DIR="$HOME/.claude-2" claude --dangerously-skip-permissions'));
+  await assert.rejects(hub.startAgent(proj().key, 'claude', wt, 'tmux', '.x;y'), /config folder/);
+
+  // Leaving tmux on purpose (exit code 0) closes the pane instead of reconnecting. (The client of the deleted
+  // project may have ended on its own before deleteProject dropped it.)
+  const before = exits.length;
+  assert.ok(exits.every(([, x]) => !x.reconnect), 'nothing reconnects');
+  tmux('detach-client', '-t', hub.tmux.tty);
+  await until(() => exits.length === before + 1);
+  assert.deepStrictEqual(exits[before], ['tmux', { code: 0, reconnect: false }]);
+  await new Promise((r) => setTimeout(r, 400));
+  assert.ok(!hub.terms.has('tmux'), 'no reconnect after a detach');
+  await hub.selectWindow('repo-a', 0); // a click opens it again
+  await until(() => clientAt() === 'repo-a:0');
+});
+
+test('a hub without a server takes a profile with no account (the SSH-session user before one is given)', () => {
+  const profile = { ssh: { host: '192.0.2.51', user: '', port: 22 }, paths: {} };
+  assert.throws(() => new Hub(profile), /ssh.user/, 'the tmux user needs the account');
+  new Hub(profile, { server: false }).close();
+});
+
+test('the server shell terminal (the old ssh tool) is gone', () => {
+  const hub = new Hub({ ssh: { host: 'localhost', user: 'tester', port: 22 }, paths: {} }, { sshPath: path.join(__dirname, 'fake-ssh') });
+  try { assert.throws(() => hub.open('shell'), /unknown terminal shell/); } finally { hub.close(); }
+});
+
+test('awaiting: per pane; a key typed in a cell clears its active pane only; mouse and focus reports do not', () => {
+  const hub = new Hub({ ssh: { host: 'localhost', user: 'tester', port: 22 }, paths: {} }, { sshPath: path.join(__dirname, 'fake-ssh') });
+  try {
+    const typed = [];
+    hub.terms.set('tmux', { pty: { write: (d) => typed.push(d) } });
+    Object.assign(hub.client('tmux'), { session: 's', window: 2 });
+    // Window 2 has agents in %3 and %4; %4 is active.
+    hub.panes = [{ session: 's', windows: [{ index: 2, name: 'w', claude: true, codex: false, claudePanes: 2, codexPanes: 0, activePane: '%4', paths: ['/x'] },
+      { index: 3, name: 'v', claude: true, codex: false, claudePanes: 1, codexPanes: 0, activePane: '%7', paths: ['/x'] }] }];
+    hub.agents = new Map([['s\t2', [{ pane: '%3', kind: 'claude' }, { pane: '%4', kind: 'claude' }]], ['s\t3', [{ pane: '%7', kind: 'claude' }]]]);
+    let tree = null;
+    hub.on('tree', (t) => { tree = t; });
+    const win = (i) => tree[0].windows.find((w) => w.index === i);
+    hub.noteAwaiting({ app: 'Claude', session: 's', window: 2, event: 'prompt', pane: '%4' });
+    hub.noteAwaiting({ app: 'Claude', session: 's', window: 2, event: 'stop', pane: '%3' });
+    hub.noteAwaiting({ app: 'Codex', session: 's', window: 3, event: 'stop', pane: null }); // an older hook
+    hub.emitTree();
+    // The active %4 asks: the window stands for it, even though %3 ended its turn later.
+    assert.deepStrictEqual([win(2).awaiting.pane, win(2).awaiting.event, win(2).awaiting.count], ['%4', 'prompt', 2]);
+    assert.deepStrictEqual([win(3).awaiting.pane, win(3).awaiting.event], ['%7', 'stop'], 'one agent pane: the older line is its');
+    hub.write('tmux', '\x1b[<0;10;5M');
+    hub.write('tmux', '\x1b[I');
+    assert.strictEqual(win(2).awaiting.count, 2);
+    hub.write('tmux', 'y');
+    assert.deepStrictEqual([win(2).awaiting.pane, win(2).awaiting.event, win(2).awaiting.count], ['%3', 'stop', 1], '%4 answered; %3, the only one named, still waits');
+    hub.answered('s', 2, '%3');
+    assert.strictEqual(win(2).awaiting, null);
+    assert.deepStrictEqual(typed, ['\x1b[<0;10;5M', '\x1b[I', 'y'], 'every key still reaches the terminal');
+    // An agent read made after the notice that no longer lists the pane drops it.
+    hub.noteAwaiting({ app: 'Claude', session: 's', window: 2, event: 'stop', pane: '%3' });
+    hub.agents.set('s\t2', [{ pane: '%4', kind: 'claude' }]);
+    hub.agentsFrom = Date.now() + 1;
+    hub.readAgents = () => null;
+    hub.control.run = async () => ({ code: 0, out: ['s\t2\tw\tclaude\t1\t%4\t/x', 's\t3\tv\tclaude\t1\t%7\t/x'].map((l) => 'P\t' + l).join('\n') });
+    return hub.refresh().then(() => {
+      assert.strictEqual(win(2).awaiting, null);
+      assert.strictEqual(win(3).awaiting.app, 'Codex');
+    });
+  } finally { setTimeout(() => hub.close(), 0); }
+});

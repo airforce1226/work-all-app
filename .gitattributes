@@ -1,0 +1,8 @@
+* text=auto
+*.ps1 text eol=crlf
+*.cmd text eol=crlf
+*.js text eol=crlf
+*.sh text eol=lf
+app/**/*.js text eol=lf
+*.nsi text eol=lf
+*.ico binary

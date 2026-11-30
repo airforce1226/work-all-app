@@ -1,0 +1,156 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { execFileSync } = require('child_process');
+const files = require('../lib/files');
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-files-'));
+test.after(() => fs.rmSync(root, { recursive: true, force: true }));
+const fakeSsh = path.join(__dirname, 'fake-ssh');
+const profile = { ssh: { host: 'localhost', user: 'tester', port: 22 } };
+
+test('tarHeader writes names GNU tar reads back, Korean and long ones included', () => {
+  const now = Math.floor(Date.now() / 1000);
+  const long = 'x'.repeat(120) + '.txt';
+  const parts = [];
+  for (const [name, data] of [['보고서/', null], ['보고서/결과 요약.md', '안녕'], [long, 'long']]) {
+    if (data == null) { parts.push(files.tarHeader(name, 0, '5', now)); continue; }
+    const buf = Buffer.from(data);
+    parts.push(files.tarHeader(name, buf.length, '0', now), buf, Buffer.alloc((512 - (buf.length % 512)) % 512));
+  }
+  parts.push(Buffer.alloc(1024));
+  const tarFile = path.join(root, 't.tar');
+  fs.writeFileSync(tarFile, Buffer.concat(parts));
+  const listed = execFileSync('tar', ['-tf', tarFile], { encoding: 'utf8' }).trim().split('\n');
+  assert.deepStrictEqual(listed, ['보고서/', '보고서/결과 요약.md', long]);
+  const out = path.join(root, 'x');
+  fs.mkdirSync(out);
+  execFileSync('tar', ['-xf', tarFile, '-C', out]);
+  assert.strictEqual(fs.readFileSync(path.join(out, '보고서', '결과 요약.md'), 'utf8'), '안녕');
+});
+
+test('folders rejects unsafe server folders', () => {
+  assert.deepStrictEqual(files.folders({}), { ...files.DEFAULTS, shared: '/srv/share' });
+  assert.throws(() => files.folders({ files: { shared: 'relative/x' } }), /absolute/);
+  assert.throws(() => files.areaDir({}, '../x'), /unknown area/);
+  assert.throws(() => files.folders({ files: { inbox: "in'box" } }));
+  assert.throws(() => files.folders({ files: { inbox: '../etc' } }));
+});
+
+test('upload sends images and other files to their folders; outbox lists and downloads', async () => {
+  const home = path.join(root, 'home');
+  fs.mkdirSync(home);
+  process.env.WA_TEST_HOME = home;
+  const src = path.join(root, 'src');
+  fs.mkdirSync(path.join(src, '폴더', 'sub'), { recursive: true });
+  fs.writeFileSync(path.join(src, 'clip-20261026-120000.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+  fs.writeFileSync(path.join(src, 'notes.txt'), 'hello');
+  fs.writeFileSync(path.join(src, '폴더', 'sub', '한글.txt'), 'x'.repeat(70000));
+  const progress = [];
+  const r = await files.upload(fakeSsh, profile, [
+    path.join(src, 'clip-20261026-120000.png'), path.join(src, 'notes.txt'), path.join(src, '폴더'), path.join(src, 'missing'),
+  ], { onProgress: (d, t) => progress.push([d, t]) });
+  assert.deepStrictEqual(r.paths.sort(), [`${home}/inbox/notes.txt`, `${home}/inbox/폴더`, `${home}/screenshots/clip-20261026-120000.png`].sort());
+  assert.deepStrictEqual(r.skipped, ['missing']);
+  assert.strictEqual(fs.readFileSync(path.join(home, 'inbox', '폴더', 'sub', '한글.txt'), 'utf8').length, 70000);
+  assert.strictEqual(fs.readFileSync(path.join(home, 'inbox', 'notes.txt'), 'utf8'), 'hello');
+  assert.deepStrictEqual(progress[progress.length - 1], [70009, 70009]);
+
+  fs.mkdirSync(path.join(home, 'outbox'));
+  fs.writeFileSync(path.join(home, 'outbox', '보고서-20261026.md'), '# 보고서\n');
+  fs.writeFileSync(path.join(home, 'outbox', 'a:b.txt'), 'colon');
+  const list = await files.listOutbox(fakeSsh, profile);
+  assert.deepStrictEqual(list.map((x) => x.name).sort(), ['a:b.txt', '보고서-20261026.md']);
+  const dl = path.join(root, 'dl');
+  fs.mkdirSync(dl);
+  for (const f of list) await files.downloadOne(fakeSsh, profile, f, path.join(dl, files.localName(f.name)));
+  assert.strictEqual(fs.readFileSync(path.join(dl, '보고서-20261026.md'), 'utf8'), '# 보고서\n');
+  assert.strictEqual(fs.readFileSync(path.join(dl, 'a_b.txt'), 'utf8'), 'colon');
+  await assert.rejects(files.downloadOne(fakeSsh, profile, { name: 'gone.txt', size: 1, mtime: 0 }, path.join(dl, 'gone.txt')));
+  assert.ok(!fs.existsSync(path.join(dl, 'gone.txt.part')), 'no partial file left');
+});
+
+test('a failing server command ends the upload instead of hanging', async () => {
+  const home = path.join(root, 'home-fail');
+  fs.mkdirSync(home);
+  fs.writeFileSync(path.join(home, 'inbox'), 'a file where the folder should be'); // mkdir -p fails at once
+  process.env.WA_TEST_HOME = home;
+  const big = path.join(root, 'big.bin');
+  fs.writeFileSync(big, Buffer.alloc(4 * 1024 * 1024, 7));
+  const started = Date.now();
+  await assert.rejects(files.upload(fakeSsh, profile, [big]), /File exists|Not a directory|exited/);
+  assert.ok(Date.now() - started < 10000);
+});
+
+test('cancel stops an upload as 취소됨; a file gone after planning is skipped alone', async () => {
+  const home = path.join(root, 'home-cancel');
+  fs.mkdirSync(home);
+  process.env.WA_TEST_HOME = home;
+  const big = path.join(root, 'huge.bin');
+  fs.writeFileSync(big, Buffer.alloc(64 * 1024 * 1024, 1));
+  const ctrl = new AbortController();
+  const p = files.upload(fakeSsh, profile, [big], { signal: ctrl.signal, onProgress: (d) => { if (d > 1024 * 1024) ctrl.abort(); } });
+  await assert.rejects(p, /취소됨/);
+
+  const a = path.join(root, 'keep.txt');
+  const b = path.join(root, 'vanish.txt');
+  fs.writeFileSync(a, 'keep');
+  fs.writeFileSync(b, 'gone');
+  const planned = await files.plan([a, b], profile);
+  fs.rmSync(b);
+  const r = await files.upload(fakeSsh, profile, [a, b], { planned });
+  assert.deepStrictEqual(r.skipped, ['vanish.txt']);
+  assert.strictEqual(fs.readFileSync(path.join(home, 'inbox', 'keep.txt'), 'utf8'), 'keep');
+});
+
+test('download into a folder that cannot be written fails cleanly; names are made safe', async () => {
+  const home = path.join(root, 'home-dl');
+  fs.mkdirSync(path.join(home, 'outbox'), { recursive: true });
+  fs.writeFileSync(path.join(home, 'outbox', 'r.txt'), 'x'.repeat(300000));
+  fs.writeFileSync(path.join(home, 'outbox', 'two\nlines.txt'), 'n');
+  process.env.WA_TEST_HOME = home;
+  const list = await files.listOutbox(fakeSsh, profile);
+  assert.deepStrictEqual(list.map((f) => f.name).sort(), ['r.txt', 'two\nlines.txt'], 'a newline in a name is one file, not two rows');
+  const ro = path.join(root, 'readonly');
+  fs.mkdirSync(ro);
+  fs.chmodSync(ro, 0o500);
+  try {
+    await assert.rejects(files.downloadOne(fakeSsh, profile, list.find((f) => f.name === 'r.txt'), path.join(ro, 'r.txt')));
+  } finally { fs.chmodSync(ro, 0o700); }
+  assert.deepStrictEqual(fs.readdirSync(ro), []);
+  const del = await files.deleteOutbox(fakeSsh, profile, ['r.txt', '../escape', 'not-there.txt']);
+  assert.strictEqual(del.deleted, 1, 'only listed names are deleted');
+  assert.deepStrictEqual((await files.listOutbox(fakeSsh, profile)).map((f) => f.name), ['two\nlines.txt']);
+  assert.strictEqual(files.localName('con.md'), '_con.md');
+  assert.strictEqual(files.localName('COM1'), '_COM1');
+  assert.strictEqual(files.localName('console.log'), 'console.log');
+  assert.throws(() => files.folders({ files: { images: '/srv/shots' } }), /상대 경로/);
+});
+
+test('inbox lists folders too; the shared folder takes uploads, shows owners and deletes only listed files', async () => {
+  const home = path.join(root, 'home-share');
+  const shared = path.join(root, 'shared-dir');
+  fs.mkdirSync(path.join(home, 'inbox', 'a-folder'), { recursive: true });
+  fs.writeFileSync(path.join(home, 'inbox', 'note.txt'), 'n');
+  fs.mkdirSync(shared);
+  process.env.WA_TEST_HOME = home;
+  const prof = { ...profile, files: { shared } };
+  const inbox = await files.listOutbox(fakeSsh, prof, 'inbox');
+  assert.deepStrictEqual(inbox.map((x) => [x.name, x.dir]).sort(), [['a-folder', true], ['note.txt', false]]);
+  assert.strictEqual((await files.deleteOutbox(fakeSsh, prof, ['a-folder'], 'inbox')).deleted, 0, 'folders are never removed');
+
+  const src = path.join(root, '공유할.png');
+  fs.writeFileSync(src, 'img');
+  const r = await files.upload(fakeSsh, prof, [src], { target: 'shared' });
+  assert.deepStrictEqual(r.paths, [`${shared}/공유할.png`], 'an image goes to the shared folder, not screenshots');
+  const list = await files.listOutbox(fakeSsh, prof, 'shared');
+  assert.deepStrictEqual(list.map((x) => [x.name, x.owner]), [['공유할.png', require('os').userInfo().username]]);
+  const dl = path.join(root, 'dl-share');
+  fs.mkdirSync(dl);
+  await files.downloadOne(fakeSsh, prof, list[0], path.join(dl, 'x.png'), { area: 'shared' });
+  assert.strictEqual(fs.readFileSync(path.join(dl, 'x.png'), 'utf8'), 'img');
+  assert.deepStrictEqual(await files.deleteOutbox(fakeSsh, prof, ['공유할.png'], 'shared'), { deleted: 1, failed: [] });
+});

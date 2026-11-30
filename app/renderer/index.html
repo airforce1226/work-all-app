@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' data: ws://127.0.0.1:*">
+<title>Work-All</title>
+<link rel="stylesheet" href="../node_modules/@xterm/xterm/css/xterm.css">
+<link rel="stylesheet" href="../node_modules/@highlightjs/cdn-assets/styles/github-dark.min.css">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<aside id="side">
+  <header>
+    <div>
+      <div id="profile">Work-All</div>
+    </div>
+    <button id="gear" title="설정" hidden>⚙</button>
+  </header>
+  <div id="banner" hidden></div>
+  <div id="waiting-box" hidden>
+    <h2>응답 대기<span id="waiting-count"></span></h2>
+    <ul id="waiting"></ul>
+  </div>
+  <h2 id="projects-head" class="with-tools">프로젝트
+    <span class="proj-tools">
+      <select id="sort" title="프로젝트 정렬 (끌어서 순서를 바꾸면 직접 정한 순서가 됩니다)" hidden>
+        <option value="custom">직접 정한 순서</option>
+        <option value="name">이름순</option>
+        <option value="activity">활동순</option>
+      </select>
+      <button id="project-add" title="프로젝트 추가: 서버의 내 프로젝트 폴더에 새 프로젝트를 만들거나 GitLab에서 가져옵니다" hidden>+</button>
+    </span>
+  </h2>
+  <ul id="projects"></ul>
+  <h2 id="ssh-head" class="with-tools" hidden><span id="ssh-toggle" title="접기/펼치기"></span><span id="ses-tabs"></span><span class="ssh-tools"><button id="ssh-multi" title="여러 세션을 체크해 같은 명령을 보내고 서버마다 결과를 봅니다">일괄 명령</button><button id="ssh-add" title="세션 추가, MobaXterm에서 가져오기">+</button></span></h2>
+  <ul id="ssh-sessions" hidden></ul>
+  <footer><div id="memguard-ind" hidden title="서버 메모리 가드"></div>Ctrl+Shift+↑/↓ 이동<span id="build-info"><span id="update-label"></span><span id="version"></span><button id="update-icon" hidden>
+    <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><circle cx="8" cy="8" r="7" fill="currentColor"/><path d="M8 11.5V5M5 7.5 8 4.5l3 3" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+  </button></span></footer>
+</aside>
+<main id="main">
+  <div id="main-tabs" class="tabbar" hidden></div>
+  <div id="tool-bar" hidden></div>
+  <div id="panes"><div id="split-hint" hidden></div></div>
+</main>
+<div id="notes-resize" hidden></div>
+<aside id="notes" hidden>
+  <header><div id="sub-tabs"></div><button id="notes-close" title="패널 닫기 (Ctrl+Shift+M)">×</button></header>
+  <div id="sub-body">
+    <div id="notes-view" class="subview-static">
+      <div id="notes-tabs" class="note-tabs"></div>
+      <textarea id="notes-text" spellcheck="false" placeholder="메모를 적어 두세요. 자동으로 저장됩니다."></textarea>
+      <footer id="notes-status"></footer>
+    </div>
+  </div>
+</aside>
+<aside id="right" hidden>
+  <h2 id="tools-head" class="with-tools"><span>도구</span><span class="tools-head-btns"><button id="tools-edit" title="도구 표시 설정: 목록에 보일 항목을 고릅니다">⚙</button><button id="right-toggle"></button></span></h2>
+  <ul id="tools"></ul>
+  <h2 id="usage-head" class="with-tools"><span>사용량</span><span class="usage-tools"><button id="usage-add" title="계정 추가">+</button><button id="usage-refresh" title="새로 읽기"><span>↻</span></button></span></h2>
+  <div id="usage"><div class="muted">불러오는 중입니다</div></div>
+  <div id="netinfo" title="이 PC의 IP와 연결된 네트워크"></div>
+</aside>
+<div id="drop" hidden><div>놓으면 서버로 보냅니다<small>이미지 → ~/screenshots · 그 밖의 파일과 폴더 → ~/inbox<br>터미널 위에 놓으면 서버 경로를 입력줄에 넣습니다</small></div></div>
+<div id="transfer" hidden></div>
+<script src="../node_modules/@xterm/xterm/lib/xterm.js"></script>
+<script src="../node_modules/@xterm/addon-fit/lib/addon-fit.js"></script>
+<script src="../node_modules/markdown-it/dist/markdown-it.min.js"></script>
+<script src="../node_modules/dompurify/dist/purify.min.js"></script>
+<script src="../node_modules/@highlightjs/cdn-assets/highlight.min.js"></script>
+<script src="theme.js"></script>
+<script src="layout.js"></script>
+<script src="celltabs.js"></script>
+<script src="attention.js"></script>
+<script src="common.js"></script>
+<script src="ime.js"></script>
+<script src="secret.js"></script>
+<script src="links.js"></script>
+<script src="docs.js"></script>
+<script src="agentchat.js"></script>
+<script src="memguard.js"></script>
+<script src="ophosts.js"></script>
+<script src="renderer.js"></script>
+</body>
+</html>

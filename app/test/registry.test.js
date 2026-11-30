@@ -1,0 +1,70 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert');
+const reg = require('../lib/registry');
+
+const profile = { name: 'main', ssh: { host: 'server.example', user: 'me', port: 22 } };
+
+test('resolve puts the profile server first and falls back to default agents', () => {
+  const r = reg.resolve(null, profile);
+  assert.deepStrictEqual(r.servers.map((s) => s.id), ['main']);
+  assert.deepStrictEqual(r.agents.map((a) => [a.kind, a.server, a.implicit]), [['claude', 'main', true], ['codex', 'main', true]]);
+  assert.strictEqual(reg.resolve({ agents: [{ id: 'c', name: 'C', kind: 'claude', server: 'main' }] }, profile).agents[0].implicit, undefined, 'a stored agent is the user\'s');
+  assert.deepStrictEqual(reg.validate({ agents: [{ ...r.agents[0] }] }).agents, [], 'a default the page sends back unchanged is not stored');
+  const edited = { ...r.agents[0], name: 'Claude 개인' };
+  delete edited.implicit;
+  assert.strictEqual(reg.validate({ agents: [edited] }).agents[0].name, 'Claude 개인', 'one the user changed becomes the user\'s');
+  const r2 = reg.resolve({ servers: [{ id: 's2', name: 'dev', host: 'dev.example', user: 'me' }], agents: [{ id: 'x', name: 'X', kind: 'claude', server: 'gone' }] }, profile);
+  assert.deepStrictEqual(r2.agents, [], 'an agent on a removed server is dropped');
+});
+
+test('validate checks servers through sshArgs and agents against servers', () => {
+  const ok = reg.validate({
+    servers: [{ id: 'main', builtIn: true }, { id: 'dev', name: '개발 서버', host: 'dev.example', port: '2222', user: 'me_2' }],
+    agents: [{ id: 'c1', name: 'Claude dev', kind: 'claude', server: 'dev' }, { id: 'c2', name: 'Codex', kind: 'codex', server: 'main' }],
+  });
+  assert.deepStrictEqual(ok.servers, [{ id: 'dev', name: '개발 서버', host: 'dev.example', port: 2222, user: 'me_2', identityFile: '' }]);
+  assert.strictEqual(ok.agents.length, 2);
+  assert.throws(() => reg.validate({ servers: [{ id: 'a', name: 'x', host: '-oProxyCommand=y', user: 'me' }] }), /valid host/);
+  assert.throws(() => reg.validate({ servers: [{ id: 'a b', name: 'x', host: 'h', user: 'me' }] }), /id/);
+  assert.throws(() => reg.validate({ agents: [{ id: 'a', name: 'x', kind: 'gpt', server: 'main' }] }), /Claude 또는 Codex/);
+  assert.throws(() => reg.validate({ agents: [{ id: 'a', name: 'x', kind: 'claude', server: 'nope' }] }), /등록되지 않은 서버/);
+  assert.strictEqual(reg.validate({ agents: [{ id: 'a', name: 'x', kind: 'claude', server: 'main', dir: '~/.claude-work' }] }).agents[0].dir, '.claude-work');
+  assert.throws(() => reg.validate({ agents: [{ id: 'a', name: 'x', kind: 'claude', server: 'main', dir: '../etc' }] }), /설정 폴더/);
+});
+
+test('validate keeps one account per config folder: same server, kind and folder (empty = default) is refused', () => {
+  const ag = (id, kind, server, dir) => ({ id, name: id, kind, server, dir });
+  const servers = [{ id: 'dev', name: 'dev', host: 'dev.example', user: 'me' }];
+  assert.strictEqual(reg.validate({ servers, agents: [ag('a', 'claude', 'main'), ag('b', 'claude', 'main', '.claude-2'), ag('c', 'codex', 'main'),
+    ag('d', 'claude', 'dev'), ag('e', 'codex', 'main', '.codex-2')] }).agents.length, 5, 'other folder, kind or server');
+  assert.throws(() => reg.validate({ agents: [ag('a', 'claude', 'main'), ag('b', 'claude', 'main')] }), /이미 있습니다/);
+  assert.throws(() => reg.validate({ agents: [ag('a', 'claude', 'main'), ag('b', 'claude', 'main', '.claude')] }), /~\/\.claude를/, 'empty is ~/.claude');
+  assert.throws(() => reg.validate({ agents: [ag('a', 'codex', 'main', '.codex-2'), ag('b', 'codex', 'main', '~/.codex-2')] }), /이미 있습니다/);
+  assert.throws(() => reg.validate({ agents: [ag('a', 'claude', 'main', '..')] }), /설정 폴더/);
+});
+
+test('defaults stay unless the user deleted them: a second account added before the first usage read keeps them', () => {
+  const ids = (st) => reg.resolve(st, profile).agents.map((a) => `${a.id}${a.implicit ? '*' : ''}`).join(',');
+  // The + form before any usage read: the page sends every row it got (defaults marked implicit) plus the new one.
+  const page = [...reg.resolve(null, profile).agents, { id: 'ag-2', name: 'Claude 2', kind: 'claude', server: 'main', dir: '.claude-2' }];
+  const saved = reg.toStore(null, reg.validate({ agents: page }), []);
+  assert.deepStrictEqual(saved.agents.map((a) => a.id), ['ag-2']);
+  assert.deepStrictEqual(saved.removedDefaults, []);
+  assert.strictEqual(ids(saved), 'ag-2,claude-main*,codex-main*');
+  // 설정 left the unset ones out without deleting them: still defaults.
+  assert.strictEqual(ids(reg.toStore(null, reg.validate({ agents: [page[2]] }), [])), 'ag-2,claude-main*,codex-main*');
+  // Deleted on purpose: gone, and stays gone through later saves.
+  const del = reg.toStore(saved, reg.validate({ agents: [page[2]] }), ['codex-main']);
+  assert.deepStrictEqual(del.removedDefaults, ['codex-main']);
+  assert.strictEqual(ids(del), 'ag-2,claude-main*');
+  assert.strictEqual(ids(reg.toStore(del, reg.validate({ agents: [page[2]] }), [])), 'ag-2,claude-main*');
+  // A user's own agent of the default kind and folder takes the default's place.
+  assert.strictEqual(ids({ agents: [{ id: 'mine', name: 'C', kind: 'claude', server: 'main' }], removedDefaults: [] }), 'mine,codex-main*');
+  // Logging in again with AI 연결하기 stores the deleted one as the user's, which takes it off the deleted list.
+  assert.deepStrictEqual(reg.toStore(del, reg.validate({ agents: [page[2], { id: 'codex-main', name: 'Codex', kind: 'codex', server: 'main' }] })).removedDefaults, []);
+  // A file from before removedDefaults with a list of its own had no defaults; saving keeps it so.
+  const legacy = { agents: [{ id: 'c1', name: 'C', kind: 'claude', server: 'main', dir: '.claude-2' }] };
+  assert.strictEqual(ids(legacy), 'c1');
+  assert.strictEqual(ids(reg.toStore(legacy, reg.validate(legacy), [])), 'c1');
+});

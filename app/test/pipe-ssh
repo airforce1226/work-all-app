@@ -1,0 +1,22 @@
+#!/usr/bin/env node
+// Test stand-in for ssh that behaves like one where fake-ssh does not: the remote command runs as a child
+// with its own stdin pipe, fed from ours, so killing this process (the PC's ssh dying) ends the remote
+// command's stdin, as sshd does when the connection goes. HOME is $WA_TEST_HOME, like fake-ssh.
+'use strict';
+const { spawn } = require('child_process');
+const home = process.env.WA_TEST_HOME;
+if (!home || !require('fs').existsSync(home)) { process.stderr.write('pipe-ssh: WA_TEST_HOME must be an existing test directory\n'); process.exit(255); }
+const args = process.argv.slice(2);
+let i = 0;
+while (i < args.length) {
+  if (args[i] === '-t' || args[i] === '-T') i++;
+  else if (['-p', '-o', '-i'].includes(args[i])) i += 2;
+  else if (args[i].includes('@')) { i++; break; } else { process.stderr.write(`pipe-ssh: unexpected argument ${args[i]}\n`); process.exit(255); }
+}
+const env = { ...process.env, HOME: home };
+delete env.CLAUDE_CONFIG_DIR;
+delete env.CODEX_HOME;
+const c = spawn('bash', ['--noprofile', '--norc', '-c', args.slice(i).join(' ')], { env, stdio: ['pipe', 'inherit', 'inherit'] });
+process.stdin.pipe(c.stdin);
+c.stdin.on('error', () => {});
+c.on('close', (code) => process.exit(code == null ? 255 : code));

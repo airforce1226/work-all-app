@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'">
+<title>서버 모니터링</title>
+<link rel="stylesheet" href="../node_modules/@xterm/xterm/css/xterm.css">
+<link rel="stylesheet" href="style.css">
+<style>
+  body { display: block; }
+  body { background: var(--term-bg); }
+  #bar { position: absolute; left: 0; right: 0; top: 0; height: 34px; display: flex; align-items: center; gap: 8px; padding: 0 10px;
+    background: var(--side); border-bottom: 1px solid var(--line); }
+  #bar label { color: var(--muted); font-size: 12px; }
+  #bar select { background: #2d2d30; color: var(--text); border: 1px solid #3c3c3c; border-radius: 4px; padding: 4px 8px;
+    font: 12px "Segoe UI", "Malgun Gothic", sans-serif; min-width: 200px; }
+  #add { margin-left: auto; background: none; border: 1px solid var(--line); color: var(--muted); border-radius: 4px; width: 26px; height: 24px;
+    font-size: 16px; line-height: 1; cursor: pointer; }
+  #add:hover { color: #fff; background: var(--hover); }
+  #term { position: absolute; left: 0; right: 0; top: 34px; bottom: 0; padding: 4px 0 0 6px; }
+  #ended { position: absolute; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 2; background: #252526; border: 1px solid var(--line);
+    border-radius: 6px; padding: 10px 16px; color: var(--muted); }
+  #ended[hidden] { display: none; }
+  #ended button { margin-left: 10px; background: #0e639c; color: #fff; border: none; border-radius: 4px; padding: 5px 12px; cursor: pointer; }
+</style>
+</head>
+<body>
+<div id="bar"><label for="server">서버</label><select id="server"></select><button id="add" title="서버 모니터링 창 하나 더 열기">+</button></div>
+<div id="term"></div>
+<div id="ended" hidden><span id="ended-text"></span><button id="again">다시 시작</button></div>
+<script src="../node_modules/@xterm/xterm/lib/xterm.js"></script>
+<script src="../node_modules/@xterm/addon-fit/lib/addon-fit.js"></script>
+<script src="theme.js"></script>
+<script src="links.js"></script>
+<script src="btop.js"></script>
+</body>
+</html>

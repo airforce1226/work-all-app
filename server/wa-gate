@@ -1,0 +1,184 @@
+#!/usr/bin/python3 -I
+# wa-gate: the account-less channel of an internal work-all build (관리자에게 계정 요청), for a PC whose person
+# has no account on this server yet. It is the forced command of the system account wa-gate
+# (install-gate.sh: authorized_keys `restrict,command="/usr/local/sbin/wa-gate" <the build's gate key>`, no
+# password), so whatever the PC asks for, sshd runs this file with the asked command in SSH_ORIGINAL_COMMAND:
+#   request   stdin {name, user, pwhash, pubkey}  -> {"id", "token"}   a pending request for the wa-admin members
+#   status    stdin {id, token}                   -> {"state": pending|approved|rejected, "user", "reason"?}
+#   sso       stdin {code, verifier, redirect, pubkey} -> {"user", "name", "created": true|false}   SSO first login:
+#             the PC ran the OIDC authorization-code flow with PKCE in the browser (redirect
+#             http://127.0.0.1:<port>/callback) and hands over the code; wa-account exchanges it with the client
+#             secret only this server holds (/etc/work-all/sso.json), checks the person and the group, and makes
+#             the account (created) or adds the key to the account the same SSO person made before
+# One JSON line out; an error is {"error": "<Korean message>"} with exit 1. The body is at most 8 KB of JSON and
+# must arrive within 10 s. Limits on how many requests and how often are wa-account's (under its lock).
+# Nothing here touches the system: the checks run again in wa-account (run as root through
+# `sudo -n /usr/local/sbin/wa-account gate-request|gate-status|gate-sso`, the only sudo rule of wa-gate), which
+# keeps the requests and talks to the SSO server. No shell anywhere: argument lists only. A new verb is one function in VERBS.
+# Tests: WA_GATE_TEST_ACCOUNT (a command line, e.g. "bash /path/wa-account") stands in for the sudo call and
+# WA_GATE_TEST_BODY_SECONDS for the 10 s, honoured only when this does not run as wa-gate or root.
+import ipaddress
+import json
+import os
+import pwd
+import re
+import shlex
+import signal
+import subprocess
+import sys
+
+MAX_BODY = 8192
+BODY_SECONDS = 10    # the PC sends its few hundred bytes at once: a slow or silent sender is cut off
+WA_ACCOUNT = '/usr/local/sbin/wa-account'
+GATE_USER = 'wa-gate'
+# Whole values only (fullmatch: '$' would also match before a trailing newline). The hash takes the default
+# rounds only: a rounds= of the requester's choosing would slow every password check of the account at will.
+USER_RE = re.compile(r'[a-z][a-z0-9_]{1,31}')
+HASH_RE = re.compile(r'\$6\$[./0-9A-Za-z]{1,16}\$[./0-9A-Za-z]{86}')
+KEY_RE = re.compile(r'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}(?: [A-Za-z0-9@._+-]{1,64})?')
+ID_RE = re.compile(r'[0-9a-f]{16}')
+TOKEN_RE = re.compile(r'[A-Za-z0-9_-]{16,64}')
+# sso: the authorization code and the PKCE verifier (RFC 7636: 43-128 unreserved characters), and the PC's
+# loopback redirect, which must be the very one the browser flow used.
+CODE_RE = re.compile(r'[A-Za-z0-9._~-]{8,1024}')
+VERIFIER_RE = re.compile(r'[A-Za-z0-9._~-]{43,128}')
+REDIRECT_RE = re.compile(r'http://127\.0\.0\.1:([0-9]{4,5})/callback')
+
+
+def full(rx, v):
+    return isinstance(v, str) and rx.fullmatch(v) is not None
+
+
+class GateError(Exception):
+    pass
+
+
+def emit(obj, code=0):
+    sys.stdout.buffer.write(json.dumps(obj, ensure_ascii=False).encode() + b'\n')
+    sys.stdout.flush()
+    sys.exit(code)
+
+
+def too_slow(_sig, _frame):
+    raise GateError('요청을 받는 데 너무 오래 걸렸습니다')
+
+
+def read_body():
+    signal.signal(signal.SIGALRM, too_slow)
+    signal.alarm(int(os.environ.get('WA_GATE_TEST_BODY_SECONDS', '0')) if testing() else BODY_SECONDS)
+    try:
+        data = sys.stdin.buffer.read(MAX_BODY + 1)
+    finally:
+        signal.alarm(0)
+    if len(data) > MAX_BODY:
+        raise GateError('요청이 너무 큽니다')
+    try:
+        body = json.loads(data.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError):
+        raise GateError('요청 내용을 읽지 못했습니다')
+    if not isinstance(body, dict):
+        raise GateError('요청 내용을 읽지 못했습니다')
+    return body
+
+
+# The test stand-ins count only for a run that is neither root nor the wa-gate account.
+def testing():
+    return bool(os.environ.get('WA_GATE_TEST_ACCOUNT')) and os.geteuid() != 0 and pwd.getpwuid(os.geteuid()).pw_name != GATE_USER
+
+
+def account_command(verb):
+    if testing():
+        return shlex.split(os.environ['WA_GATE_TEST_ACCOUNT']) + [verb]
+    return ['/usr/bin/sudo', '-n', WA_ACCOUNT, verb]
+
+
+# wa-account <verb> with `body` on stdin -> its JSON answer. Its own error ("wa-account: <reason>") is passed on.
+def account(verb, body, timeout=20):
+    try:
+        r = subprocess.run(account_command(verb), input=json.dumps(body).encode(), capture_output=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        raise GateError('서버가 요청을 처리하지 못했습니다. 잠시 뒤 다시 하세요')
+    if r.returncode != 0:
+        lines = [x.strip() for x in r.stderr.decode('utf-8', 'replace').splitlines() if x.strip()]
+        msg = lines[-1] if lines else ''
+        msg = msg[len('wa-account: '):] if msg.startswith('wa-account: ') else ''
+        raise GateError(msg[:300] or '서버가 요청을 처리하지 못했습니다')
+    for line in r.stdout.decode('utf-8', 'replace').splitlines():
+        if line.startswith('{'):
+            try:
+                v = json.loads(line)
+            except ValueError:
+                break
+            if isinstance(v, dict):
+                return v
+    raise GateError('서버의 답을 읽지 못했습니다')
+
+
+# Where the request came from (for the admin, and the per-address limits): sshd's SSH_CLIENT ("ip port port"),
+# never the PC's word.
+def source():
+    src = (os.environ.get('SSH_CLIENT') or '').split(' ')[0]
+    try:
+        return str(ipaddress.ip_address(src))
+    except ValueError:
+        return ''
+
+
+def do_request(body):
+    name, user, pwhash, pubkey = (body.get(k) for k in ('name', 'user', 'pwhash', 'pubkey'))
+    if not isinstance(name, str) or not name.strip() or len(name.strip()) > 40:
+        raise GateError('이름은 1~40자로 입력하세요')
+    if not full(USER_RE, user):
+        raise GateError('ID는 영문 소문자로 시작하고 소문자·숫자·_ 2~32자여야 합니다')
+    if not full(HASH_RE, pwhash):
+        raise GateError('비밀번호 정보가 올바르지 않습니다')
+    if not full(KEY_RE, pubkey):
+        raise GateError('이 PC의 SSH 공개키 형식이 올바르지 않습니다')
+    r = account('gate-request', {'name': name.strip(), 'user': user, 'pwhash': pwhash, 'pubkey': pubkey, 'from': source()})
+    if not full(ID_RE, r.get('id')) or not full(TOKEN_RE, r.get('token')):
+        raise GateError('서버의 답을 읽지 못했습니다')
+    return {'id': r['id'], 'token': r['token']}
+
+
+def do_status(body):
+    rid, token = body.get('id'), body.get('token')
+    if not full(ID_RE, rid) or not full(TOKEN_RE, token):
+        raise GateError('요청을 찾을 수 없습니다')
+    r = account('gate-status', {'id': rid, 'token': token})
+    if r.get('state') not in ('pending', 'approved', 'rejected'):
+        raise GateError('서버의 답을 읽지 못했습니다')
+    return {k: r[k] for k in ('state', 'user', 'created', 'decided', 'reason') if k in r}
+
+
+def do_sso(body):
+    code, verifier, redirect, pubkey = (body.get(k) for k in ('code', 'verifier', 'redirect', 'pubkey'))
+    if not full(CODE_RE, code) or not full(VERIFIER_RE, verifier):
+        raise GateError('SSO 로그인 정보가 올바르지 않습니다. 다시 로그인하세요')
+    m = REDIRECT_RE.fullmatch(redirect) if isinstance(redirect, str) else None
+    if not m or not 1024 <= int(m.group(1)) <= 65535:
+        raise GateError('SSO 로그인 정보가 올바르지 않습니다. 다시 로그인하세요')
+    if not full(KEY_RE, pubkey):
+        raise GateError('이 PC의 SSH 공개키 형식이 올바르지 않습니다')
+    # The SSO server's token and userinfo calls and, the first time, useradd: more than the 20 s of the others.
+    r = account('gate-sso', {'code': code, 'verifier': verifier, 'redirect': redirect, 'pubkey': pubkey, 'from': source()}, timeout=40)
+    if not full(USER_RE, r.get('user')) or not isinstance(r.get('name'), str) or not isinstance(r.get('created'), bool):
+        raise GateError('서버의 답을 읽지 못했습니다')
+    return {'user': r['user'], 'name': r['name'][:40], 'created': r['created']}
+
+
+VERBS = {'request': do_request, 'status': do_status, 'sso': do_sso}
+
+
+def main():
+    verb = (os.environ.get('SSH_ORIGINAL_COMMAND') or '').strip()
+    fn = VERBS.get(verb)
+    if fn is None:
+        emit({'error': '알 수 없는 요청입니다'}, 1)
+    try:
+        emit(fn(read_body()))
+    except GateError as e:
+        emit({'error': str(e)}, 1)
+
+
+if __name__ == '__main__':
+    main()

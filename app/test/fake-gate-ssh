@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Test stand-in for ssh to the account-less gate: drops the ssh options and runs server/wa-gate with the verb as
+# SSH_ORIGINAL_COMMAND (what sshd does for the forced command), against server/wa-account in its dry mode with
+# the requests and 24 h records in $WA_GATE_TEST_DIR (no spaces in it).
+set -u
+if [ -z "${WA_GATE_TEST_DIR:-}" ] || [ ! -d "$WA_GATE_TEST_DIR" ]; then
+  echo "fake-gate-ssh: WA_GATE_TEST_DIR must be an existing test directory" >&2
+  exit 255
+fi
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -t|-T) shift ;;
+    -p|-o|-i) shift 2 ;;
+    *@*) shift; break ;;
+    *) echo "fake-gate-ssh: unexpected argument $1" >&2; exit 255 ;;
+  esac
+done
+server=$(cd "$(dirname "$0")/../../server" && pwd)
+export SSH_ORIGINAL_COMMAND="$*" SSH_CLIENT='192.0.2.50 50000 22'
+export WA_GATE_TEST_ACCOUNT="env WA_ACCOUNT_DRY=1 SUDO_USER=wa-gate WA_ACCOUNT_REQ_DIR=$WA_GATE_TEST_DIR/requests WA_ACCOUNT_STATE_DIR=$WA_GATE_TEST_DIR/pending bash $server/wa-account"
+exec python3 "$server/wa-gate"

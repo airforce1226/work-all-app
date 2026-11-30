@@ -1,0 +1,830 @@
+#!/usr/bin/python3 -I
+# Logins and commands of chosen accounts (named at install), for work-all's 도구 > 접속·명령 기록. Runs as root
+# from wa-audit.timer (server/install-audit.sh), every minute:
+#   /usr/local/sbin/wa-audit --user NAME=UID [--user ...] [--retention-days N] [--min-free-mb N] [--max-total-mb N]
+# Source: auditd's /var/log/audit/audit.log*, where the rules of /etc/audit/rules.d/wa-audit.rules (key
+# wa-audit) record every execve of a process whose login uid (auid) is one of the accounts, and libpam /
+# sshd write their USER_START, USER_END and USER_LOGIN records (source address, terminal, session id).
+# sshd's "Accepted <method> for <user> from <ip> port <port>" lines in /var/log/auth.log add the method and
+# port (joined by the sshd pid). A command gets the address of its session (ses): a process keeps the
+# session of the login it descends from, so a command in tmux has the session that started tmux.
+# Output, append-only JSON lines per account and KST day: <state dir>/<account>/<YYYY-MM-DD>.jsonl
+#   {"t": ms, "type": "login", "ses", "ip", "port", "method", "via", "tty", "pid", "id"}  (login_failed, logout)
+#   {"t": ms, "type": "exec", "ses", "ip", "via", "tty", "cwd", "exe", "cmd", "argc", "pid", "ppid", "uid",
+#    "euid", "euser", "trunc"?, "id"}
+# Only the program and its arguments are kept, never the environment. <state dir>/status.json says what
+# was collected for the app. The state dir is root:wa-admin 2750 (made by the installer) and its files 0640,
+# so only wa-admin members read them; .state.json (0600) keeps the read positions. The account folders are
+# made 0750 and take the setgid bit (and so the group) from the state dir: the unit's RestrictSUIDSGID
+# refuses any mode with the bit, so this script never asks for it.
+# Space: nothing is written while the state dir's file system has less than --min-free-mb free, nor beyond
+# --max-total-mb of day files (0: no cap); the records are counted as dropped in status.json.
+# Incremental and idempotent: a read position per log (inode, offset, fingerprint of its start) follows
+# rotation (audit.log -> audit.log.1 ...); a partial last line waits for the next run; an event whose records
+# are not all written yet (no EOE) is read again next run, and the events already written after that point
+# are remembered so none is written twice; appended files are truncated back if a run dies half way.
+# Tests (unprivileged):  wa-audit --state-dir DIR --audit-dir DIR --auth-log FILE --user NAME=UID --now EPOCH
+import argparse
+import datetime
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import pwd
+import re
+import stat
+import sys
+import time
+
+STATE_VERSION = 1
+STATUS_VERSION = 1
+RETENTION_DAYS = 180
+KEY = 'wa-audit'
+MAX_LINE = 64 << 10           # longer log lines are skipped (an audit record is under 9 KB)
+READ_CAP = 64 << 20           # bytes read per log set and run; the rest comes next run
+FP_LEN = 1024                 # bytes at a log's start that must be unchanged for its read position to hold
+CMD_CAP = 4096                # characters of a command line kept (trunc: true beyond)
+EXECVE_CAP = CMD_CAP * 4      # bytes of EXECVE records held per event; later records are dropped (trunc)
+FIELD_CAP = 1024              # characters of cwd, exe, tty
+DAY_CAP = 256 << 20           # bytes per account and day; later lines are counted as dropped
+OPEN_CAP = 20000              # incomplete syscall events held at once (the oldest is written as it is)
+LINGER_S = 30                 # an incomplete event this old is written without waiting for its EOE
+MAX_SKIP = 50000              # remembered events after the read position
+MAX_SESSIONS = 5000           # sessions kept (ses -> address), the least recently used go
+MAX_SSHD = 2000               # sshd pids kept from auth.log
+SSHD_KEEP_S = 86400
+SSHD_SKEW_S = 120             # an Accepted line counts for a login this close in time (when its time is known)
+LINE_ERRORS_LOGGED = 5        # lines that fail to parse, logged one by one per run (then a count)
+MIN_FREE_MB = 10240
+UNSET = 4294967295
+USER_RE = re.compile(r'^[a-z_][a-z0-9_-]{0,31}$')
+DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}\.jsonl$')
+FRACTION_RE = re.compile(r'\.(\d+)')
+HEAD_RE = re.compile(r'^type=([A-Z_0-9]+) msg=audit\((\d+)\.(\d+):(\d+)\):\s?')
+FIELD_RE = re.compile(r"([A-Za-z0-9_\-\[\]]+)=(\"[^\"]*\"|'[^']*'|\S*)")
+# The whole line, from the syslog header on: a user name or text logged by someone else cannot carry an
+# "Accepted" further along the line. RFC 3339 (rsyslog's default on Ubuntu) or the classic header.
+ACCEPT_RE = re.compile(r'^(?:(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2}))'
+                       r'|[A-Z][a-z]{2} [ 0-9]\d \d{2}:\d{2}:\d{2}) [A-Za-z0-9._-]{1,64} sshd(?:-session)?\[(\d{1,10})\]: '
+                       r'Accepted ([a-z0-9/-]{1,32}) for ([a-z_][a-z0-9_-]{0,31}) from ([0-9A-Fa-f:.]{2,45}) '
+                       r'port (\d{1,5}) ssh2(?:: [^\n]{1,512})?$')
+IP_RE = re.compile(r'^[0-9A-Fa-f:.]{2,45}$')
+# Fields that auditd writes hex-encoded when they hold a space, a quote or a control character.
+ENCODED = re.compile(r'^(a\d+(\[\d+\])?|comm|exe|cwd|acct|key|name|cmd|proctitle|terminal|hostname)$')
+SYSCALL_TYPES = ('SYSCALL', 'EXECVE', 'CWD', 'EOE')
+USER_TYPES = ('LOGIN', 'USER_START', 'USER_END', 'USER_LOGIN')
+VIA = {'sshd': 'ssh', 'sshd-session': 'ssh', 'login': 'console', 'cron': 'cron'}
+LOGIN_VIAS = ('ssh', 'console')  # sessions that are logins of a person (cron's only tag their commands)
+
+
+def log(msg):
+    print(f'wa-audit: {msg}', file=sys.stderr, flush=True)
+
+
+def kst_day(ms):
+    return datetime.datetime.fromtimestamp(ms / 1000 + 9 * 3600, datetime.timezone.utc).strftime('%Y-%m-%d')
+
+
+SAFE_ARG = re.compile(r'^[^\s\'"\\$`|&;<>(){}*?\[\]#~!]+$')
+
+
+def shell_join(argv):
+    """The command line as a shell would take it back: an argument with a space or a shell character
+    single-quoted, anything else (Korean included) as it is. Only for reading."""
+    return ' '.join(a if SAFE_ARG.match(a) else "'" + a.replace("'", "'\"'\"'") + "'" for a in argv)
+
+
+def unhex(v):
+    try:
+        return bytes.fromhex(v).decode('utf-8', 'backslashreplace')
+    except ValueError:
+        return v
+
+
+def value(key, raw):
+    """A field's text: quoted values as they are, unquoted encodable ones hex-decoded."""
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in '"\'':
+        return raw[1:-1]
+    if ENCODED.match(key) and raw and len(raw) % 2 == 0 and re.fullmatch(r'[0-9A-Fa-f]+', raw):
+        return unhex(raw)
+    return raw
+
+
+def fields(text):
+    """key -> (raw, text). A user-space record's msg='...' runs to the LAST quote of the line (a value inside
+    may hold a quote), and the kernel's fields before it win over the same names inside it."""
+    out = {}
+    inner = None
+    i = text.find("msg='")
+    if i >= 0 and (i == 0 or text[i - 1] == ' '):
+        j = text.rfind("'")
+        if j > i + 4:
+            inner = text[i + 5:j]
+            text = text[:i]
+    for k, raw in FIELD_RE.findall(text):
+        out.setdefault(k, (raw, value(k, raw)))
+    for k, raw in FIELD_RE.findall(inner or ''):
+        out.setdefault(k, (raw, value(k, raw)))
+    return out
+
+
+def arg_text(raws):
+    """One execve argument from its raw chunk values (a1[0], a1[1] ... or a single a1): quoted chunks are
+    joined as they are, hex ones joined first and decoded once (a character may be split between chunks)."""
+    if all(len(r) >= 2 and r[0] == r[-1] == '"' for r in raws):
+        return ''.join(r[1:-1] for r in raws)
+    joined = ''.join(raws)
+    if len(joined) % 2 == 0 and re.fullmatch(r'[0-9A-Fa-f]*', joined):
+        return unhex(joined)
+    return ''.join(value('a0', r) for r in raws)
+
+
+def parse_record(line):
+    """(type, eid, ms, fields) of one audit.log line, or None. The enriched part (after \\x1d) is left out."""
+    try:
+        s = line.decode('utf-8', 'backslashreplace')
+    except Exception:
+        return None
+    s = s.split('\x1d', 1)[0].rstrip('\n')
+    m = HEAD_RE.match(s)
+    if not m:
+        return None
+    typ, sec, frac, serial = m.groups()
+    eid = f'{sec}.{frac}:{serial}'
+    ms = int(sec) * 1000 + int((frac + '000')[:3])
+    return typ, eid, ms, fields(s[m.end():])
+
+
+def num(f, k):
+    v = f.get(k)
+    if not v:
+        return None
+    try:
+        return int(v[0])
+    except ValueError:
+        return None
+
+
+def text(f, k, cap=FIELD_CAP):
+    v = f.get(k)
+    if not v:
+        return None
+    t = v[1]
+    if t in ('?', '(null)', '(none)', ''):
+        return None
+    return t[:cap]
+
+
+def norm_ip(v):
+    if not v or v in ('?', 'UNKNOWN'):
+        return None
+    if v.lower().startswith('::ffff:') and '.' in v:
+        v = v[7:]
+    return v if IP_RE.match(v) else None
+
+
+# --- reading logs ------------------------------------------------------------------------------------
+
+def fingerprint(path, n):
+    with open(path, 'rb') as fh:
+        return hashlib.sha256(fh.read(n)).hexdigest()
+
+
+def log_files(paths):
+    """[(path, stat)] of the existing regular files among paths (oldest first)."""
+    out = []
+    for p in paths:
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        if os.path.isfile(p):
+            out.append((p, st))
+    return out
+
+
+def audit_paths(d):
+    """audit.log.N ... audit.log.1, audit.log: auditd's rotation, oldest first."""
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return []
+    nums = sorted((int(n[10:]) for n in names if re.fullmatch(r'audit\.log\.\d{1,4}', n)), reverse=True)
+    return [os.path.join(d, f'audit.log.{n}') for n in nums] + [os.path.join(d, 'audit.log')]
+
+
+class Reader:
+    """Complete lines of a rotated log set from a saved position: (file index, offset, line bytes)."""
+
+    def __init__(self, files, cp, name):
+        self.files = files
+        self.name = name
+        self.gap = False
+        self.start = (0, 0)
+        if cp:
+            for i, (p, st) in enumerate(files):
+                if st.st_ino == cp.get('ino') and st.st_dev == cp.get('dev') and st.st_size >= cp.get('off', 0):
+                    try:
+                        if fingerprint(p, cp.get('fplen', 0)) == cp.get('fp'):
+                            self.start = (i, cp['off'])
+                            break
+                    except OSError:
+                        continue
+            else:
+                # The file of the saved position is gone (rotated out, or replaced): what is left is newer.
+                self.gap = bool(files)
+                if self.gap:
+                    log(f'{name}: the last read position is no longer in the logs; records may be missing')
+        self.pos = self.start  # after the last complete line handed out
+        self.read = 0
+
+    def lines(self):
+        for i in range(self.start[0], len(self.files)):
+            p, st = self.files[i]
+            off = self.start[1] if i == self.start[0] else 0
+            last = i == len(self.files) - 1
+            self.pos = (i, off)
+            try:
+                fh = open(p, 'rb')
+            except OSError as e:
+                log(f'{p}: {e.strerror}')
+                continue
+            with fh:
+                fh.seek(off)
+                while self.read < READ_CAP:
+                    line = fh.readline(MAX_LINE + 1)
+                    if not line:
+                        break
+                    if len(line) > MAX_LINE and not line.endswith(b'\n'):
+                        # Too long for a record: skipped up to its newline (a missing one: next run).
+                        rest = line
+                        while rest and not rest.endswith(b'\n'):
+                            rest = fh.readline(MAX_LINE + 1)
+                        if not rest and last:
+                            break
+                        log(f'{p}: a line over {MAX_LINE} bytes skipped')
+                        self.read += fh.tell() - off
+                        off = fh.tell()
+                        self.pos = (i, off)
+                        continue
+                    if not line.endswith(b'\n') and last:
+                        break  # still being written: next run
+                    start = off
+                    off += len(line)
+                    self.read += len(line)
+                    self.pos = (i, off)
+                    yield i, start, line
+            if self.read >= READ_CAP:
+                log(f'{self.name}: {READ_CAP >> 20} MB read; the rest next run')
+                return
+
+    def checkpoint(self, pos=None):
+        i, off = pos or self.pos
+        if not self.files:
+            return None
+        if i >= len(self.files):
+            i, off = len(self.files) - 1, self.files[-1][1].st_size
+        p, st = self.files[i]
+        n = min(FP_LEN, off) if off else min(FP_LEN, st.st_size)
+        try:
+            fp = fingerprint(p, n)
+        except OSError:
+            return None
+        return {'ino': st.st_ino, 'dev': st.st_dev, 'off': off, 'fplen': n, 'fp': fp}
+
+
+# --- the run -----------------------------------------------------------------------------------------
+
+class Collector:
+    def __init__(self, args, state, users):
+        self.args = args
+        self.state = state
+        self.users = users                         # uid -> name
+        self.names = {n: u for u, n in users.items()}
+        self.now = args.now
+        self.out = {}                              # path -> [line]
+        self.sessions = state.setdefault('sessions', {})
+        self.sshd = state.setdefault('sshd', {})
+        self.skip = set(state.get('skip', []))
+        self.done = []                             # (pos, eid) written this run
+        self.open = {}                             # eid -> {'pos', 'ms', 'recs': {type: [fields]}}
+        self.counts = {'login': 0, 'login_failed': 0, 'logout': 0, 'exec': 0}
+        self.euser = {}
+        self.errors = 0
+
+    def line_error(self, where, e):
+        self.errors += 1
+        if self.errors <= LINE_ERRORS_LOGGED:
+            log(f'{where}: a line skipped ({type(e).__name__}: {e})')
+
+    # auth.log: sshd's accepted logins, by pid (method and port for the audit login record)
+    def read_auth(self):
+        a = self.args
+        files = log_files([a.auth_log + '.1', a.auth_log])
+        r = Reader(files, self.state.get('auth_cp'), 'auth.log')
+        for _i, _off, line in r.lines():
+            try:
+                m = ACCEPT_RE.match(line.decode('utf-8', 'replace').rstrip('\n'))
+                if not m:
+                    continue
+                iso, pid, method, user, ip, port = m.groups()
+                port = int(port)
+                if user not in self.names or not 1 <= port <= 65535 or not norm_ip(ip):
+                    continue
+                t = None
+                if iso:
+                    try:
+                        # Python before 3.11 (RHEL 9 has 3.9) parses only 3 or 6 fraction digits: make it 6.
+                        iso = FRACTION_RE.sub(lambda m: '.' + (m.group(1) + '00000')[:6], iso.replace('Z', '+00:00'), 1)
+                        t = int(datetime.datetime.fromisoformat(iso).timestamp() * 1000)
+                    except ValueError:
+                        t = None
+                # The first Accepted line of a pid counts: a later one within the window (another line
+                # claiming the same pid) does not replace it; a pid reused later (out of the window) does.
+                old = self.sshd.get(pid)
+                if old is not None:
+                    if old.get('t') is not None and t is not None:
+                        if abs(old['t'] - t) <= SSHD_SKEW_S * 1000:
+                            continue
+                    elif self.now - old.get('seen', 0) <= SSHD_SKEW_S:
+                        continue
+                self.sshd[pid] = {'method': method, 'user': user, 'ip': norm_ip(ip), 'port': port, 't': t, 'seen': self.now}
+            except Exception as e:  # one odd line must not stop the run
+                self.line_error('auth.log', e)
+        cp = r.checkpoint()
+        if cp:
+            self.state['auth_cp'] = cp
+        old = [k for k, v in self.sshd.items() if self.now - v.get('seen', 0) > SSHD_KEEP_S]
+        for k in old:
+            del self.sshd[k]
+        for k in sorted(self.sshd, key=lambda k: self.sshd[k].get('seen', 0))[:max(0, len(self.sshd) - MAX_SSHD)]:
+            del self.sshd[k]
+
+    def read_audit(self):
+        files = log_files(audit_paths(self.args.audit_dir))
+        if not files:
+            return 'missing'
+        r = Reader(files, self.state.get('audit_cp'), 'audit.log')
+        if r.gap:
+            self.state['lost_at'] = int(self.now)
+            self.skip = set()
+            self.state['skip'] = []
+        for i, off, line in r.lines():
+            try:
+                self.audit_line(i, off, line)
+            except Exception as e:  # one odd line must not stop the run
+                self.line_error('audit.log', e)
+        # Events whose EOE has not come: old ones are written as they are, recent ones are read again.
+        carry = None
+        for eid in sorted(self.open, key=lambda k: self.open[k]['pos']):
+            ev = self.open[eid]
+            if self.now * 1000 - ev['ms'] > LINGER_S * 1000:
+                self.safe_finish(eid)
+            elif carry is None or ev['pos'] < carry:
+                carry = ev['pos']
+        if carry is not None:
+            # Read again from the oldest such event; every event with a record after it that was written
+            # now (or skipped as written before) is not written again.
+            self.state['audit_cp'] = r.checkpoint(carry)
+            skip = [e for e in self.state.get('skip', []) if e in self.skip] + [e for p, e in self.done if p >= carry]
+            self.state['skip'] = list(dict.fromkeys(skip))[-MAX_SKIP:]
+        else:
+            cp = r.checkpoint()
+            if cp:
+                self.state['audit_cp'] = cp
+            self.state['skip'] = []
+        return 'ok'
+
+    def audit_line(self, i, off, line):
+        rec = parse_record(line)
+        if not rec:
+            return
+        typ, eid, ms, f = rec
+        if eid in self.skip:
+            return
+        if typ not in SYSCALL_TYPES and eid in self.open:
+            self.open[eid]['last'] = (i, off)  # PATH, PROCTITLE ... of an event being read: not needed
+            return
+        if typ in SYSCALL_TYPES:
+            ev = self.open.get(eid)
+            if ev is None:
+                if typ == 'EOE':
+                    return
+                if len(self.open) >= OPEN_CAP:
+                    self.safe_finish(min(self.open, key=lambda k: self.open[k]['pos']))
+                ev = self.open[eid] = {'pos': (i, off), 'ms': ms, 'recs': {}, 'xbytes': 0}
+            ev['last'] = (i, off)
+            if typ == 'EOE':
+                self.safe_finish(eid)
+            elif typ == 'EXECVE':
+                # A huge argv arrives in many EXECVE records: only the first EXECVE_CAP bytes are held.
+                ev['xbytes'] += len(line)
+                if ev['xbytes'] > EXECVE_CAP:
+                    ev['trunc'] = True
+                else:
+                    ev['recs'].setdefault(typ, []).append(f)
+            else:
+                ev['recs'].setdefault(typ, []).append(f)
+            return
+        if typ in USER_TYPES:
+            self.user_record(typ, eid, ms, f)
+            self.done.append(((i, off), eid))
+
+    def safe_finish(self, eid):
+        """finish() of one event: an event that fails is logged and dropped, the run goes on."""
+        try:
+            self.finish(eid)
+        except Exception as e:
+            self.open.pop(eid, None)
+            self.line_error(f'audit.log event {eid}', e)
+
+    def finish(self, eid):
+        ev = self.open.pop(eid)
+        self.done.append((ev.get('last', ev['pos']), eid))
+        sc = (ev['recs'].get('SYSCALL') or [None])[0]
+        if not sc:
+            return
+        key = text(sc, 'key') or ''
+        if KEY not in key.split('\x01'):
+            return
+        if (text(sc, 'success') or '') != 'yes':
+            return
+        auid = num(sc, 'auid')
+        if auid not in self.users:
+            return
+        argv, argc = [], num((ev['recs'].get('EXECVE') or [{}])[0], 'argc') or 0
+        trunc = bool(ev.get('trunc')) or not ev['recs'].get('EXECVE')
+        chunks = {}
+        for ex in ev['recs'].get('EXECVE', []):
+            for k, (raw, _val) in ex.items():
+                m = re.fullmatch(r'a(\d{1,7})(?:\[(\d{1,7})\])?', k)
+                if m:
+                    chunks.setdefault(int(m.group(1)), {})[int(m.group(2) or -1)] = raw
+        size = 0
+        for n in range(min(argc, CMD_CAP)):
+            parts = chunks.get(n)
+            if parts is None:
+                trunc = True
+                break
+            a = arg_text([parts[k] for k in sorted(parts)])
+            argv.append(a)
+            size += len(a) + 1
+            if size > CMD_CAP:
+                break
+        cmd = shell_join(argv) if argv else (text(sc, 'comm') or '')
+        if len(cmd) > CMD_CAP or len(argv) < argc:
+            trunc = True
+            cmd = cmd[:CMD_CAP]
+        cwd = text((ev['recs'].get('CWD') or [{}])[0], 'cwd')
+        ses = num(sc, 'ses')
+        s = self.sessions.get(str(ses)) if ses not in (None, UNSET) else None
+        if s:
+            s['used'] = self.now
+        euid = num(sc, 'euid')
+        rec = {'t': ev['ms'], 'type': 'exec', 'ses': ses if ses != UNSET else None,
+               'ip': s.get('ip') if s else None, 'via': s.get('via') if s else None,
+               'tty': text(sc, 'tty'), 'cwd': cwd, 'exe': text(sc, 'exe'), 'cmd': cmd, 'argc': argc,
+               'pid': num(sc, 'pid'), 'ppid': num(sc, 'ppid'), 'uid': num(sc, 'uid'), 'euid': euid,
+               'euser': self.user_name(euid)}
+        if trunc:
+            rec['trunc'] = True
+        rec['id'] = eid
+        self.emit(self.users[auid], rec)
+
+    def user_name(self, uid):
+        if uid is None:
+            return None
+        if uid not in self.euser:
+            try:
+                self.euser[uid] = pwd.getpwuid(uid).pw_name
+            except KeyError:
+                self.euser[uid] = None
+        return self.euser[uid]
+
+    def user_record(self, typ, eid, ms, f):
+        auid, ses = num(f, 'auid'), num(f, 'ses')
+        if typ == 'LOGIN':
+            # The kernel gives a process its login uid and a new session id: a reused id (after a reboot)
+            # starts over, and a session of another account is not ours.
+            if ses in (None, UNSET):
+                return
+            if auid in self.users:
+                self.sessions[str(ses)] = {'auid': auid, 't': ms, 'used': self.now}
+            else:
+                self.sessions.pop(str(ses), None)
+            return
+        exe = os.path.basename(text(f, 'exe') or '')
+        via = VIA.get(exe)
+        res = text(f, 'res')
+        acct = text(f, 'acct')
+        ip = norm_ip(text(f, 'addr')) or norm_ip(text(f, 'hostname'))
+        pid = num(f, 'pid')
+        if typ == 'USER_LOGIN':
+            if res == 'failed':
+                uid = num(f, 'id')
+                name = acct if acct in self.names else self.users.get(uid)
+                if name:
+                    self.emit(name, {'t': ms, 'type': 'login_failed', 'ip': ip, 'via': via, 'tty': text(f, 'terminal'),
+                                     'pid': pid, 'id': eid})
+            elif auid in self.users and ses not in (None, UNSET):
+                s = self.sessions.get(str(ses))
+                if s is not None and text(f, 'terminal'):
+                    s['tty'] = text(f, 'terminal')
+            return
+        if auid not in self.users or ses in (None, UNSET) or res != 'success' or acct != self.users[auid]:
+            return  # sudo / su inside a session open their own PAM session as another account
+        s = self.sessions.setdefault(str(ses), {'auid': auid, 't': ms})
+        s['used'] = self.now
+        if typ == 'USER_START':
+            if s.get('via'):
+                return
+            s['via'] = via or exe or None
+            s['ip'] = ip
+            if via not in LOGIN_VIAS:
+                return
+            rec = {'t': ms, 'type': 'login', 'ses': ses, 'ip': ip, 'via': via, 'tty': text(f, 'terminal'), 'pid': pid}
+            # The method and port only from sshd's line of the same pid, account and address, near in time:
+            # any account can write auth.log lines through syslog, so an unmatched line adds nothing.
+            a = self.sshd.get(str(pid)) if pid is not None else None
+            if a and a.get('user') == acct and ip and a.get('ip') == ip and (a.get('t') is None or abs(a['t'] - ms) <= SSHD_SKEW_S * 1000):
+                rec['method'] = a['method']
+                rec['port'] = a['port']
+            rec['id'] = eid
+            self.emit(acct, rec)
+        elif typ == 'USER_END' and s.get('via') in LOGIN_VIAS and via in LOGIN_VIAS:
+            self.emit(acct, {'t': ms, 'type': 'logout', 'ses': ses, 'ip': s.get('ip'), 'via': s.get('via'),
+                             'tty': text(f, 'terminal'), 'pid': pid, 'id': eid})
+
+    def emit(self, account, rec):
+        path = os.path.join(self.args.state_dir, account, kst_day(rec['t']) + '.jsonl')
+        self.out.setdefault(path, []).append(json.dumps(rec, ensure_ascii=False, separators=(',', ':')))
+        self.counts[rec['type']] = self.counts.get(rec['type'], 0) + 1
+
+    def prune_sessions(self):
+        if len(self.sessions) <= MAX_SESSIONS:
+            return
+        for k in sorted(self.sessions, key=lambda k: self.sessions[k].get('used', 0))[:len(self.sessions) - MAX_SESSIONS]:
+            del self.sessions[k]
+
+
+# --- files -------------------------------------------------------------------------------------------
+
+def write_atomic(path, data, mode):
+    tmp = f'{path}.tmp{os.getpid()}'
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, mode)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+            fd = None
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+    finally:
+        if fd is not None:
+            os.close(fd)
+    os.replace(tmp, path)
+
+
+def save_state(args, state):
+    write_atomic(os.path.join(args.state_dir, '.state.json'), json.dumps(state, separators=(',', ':')), 0o600)
+
+
+def account_dir(args, account, warnings):
+    """<state dir>/<account>, made 0750: it takes the setgid bit and the group (wa-admin) from the state dir.
+    A mode with the setgid bit is never asked for (RestrictSUIDSGID refuses it); a folder without the bit
+    or with another group than the state dir's is reported (the installer fixes it), not changed."""
+    d = os.path.join(args.state_dir, account)
+    try:
+        os.mkdir(d, 0o750)
+    except FileExistsError:
+        pass
+    st = os.lstat(d)
+    if not stat.S_ISDIR(st.st_mode):
+        raise OSError(errno.ENOTDIR, f'{d} is not a directory')
+    top = os.stat(args.state_dir)
+    if top.st_mode & stat.S_ISGID and (not st.st_mode & stat.S_ISGID or st.st_gid != top.st_gid):
+        w = f'{account}/: not setgid or another group than the state dir (run server/install-audit.sh again)'
+        if w not in warnings:
+            warnings.append(w)
+            log(w)
+    return d
+
+
+def undo_journal(state):
+    """A run that died between appending and saving: cut the files back to their size before it."""
+    for path, size in (state.pop('journal', None) or {}).items():
+        try:
+            if os.path.getsize(path) > size:
+                os.truncate(path, size)
+                log(f'{path}: cut back to {size} bytes (an interrupted run)')
+        except FileNotFoundError:
+            pass
+
+
+def day_files_size(args):
+    total = 0
+    try:
+        names = os.listdir(args.state_dir)
+    except OSError:
+        return 0
+    for acct in names:
+        d = os.path.join(args.state_dir, acct)
+        if not USER_RE.match(acct) or os.path.islink(d) or not os.path.isdir(d):
+            continue
+        for f in os.listdir(d):
+            if DATE_RE.match(f):
+                try:
+                    total += os.lstat(os.path.join(d, f)).st_size
+                except OSError:
+                    pass
+    return total
+
+
+def append_all(args, state, before, out, warnings):
+    """Appends out ({path: [line]}). First the state as it was before this run (before, JSON) is saved with
+    the sizes of the files, so a run that dies while appending is undone and read again by the next one.
+    Nothing is written under the free-space floor, nor over the total cap: those records count as dropped."""
+    dropped = state.setdefault('dropped', {})
+    space = state.setdefault('space', {})
+    vfs = os.statvfs(args.state_dir)
+    free = vfs.f_bavail * vfs.f_frsize
+    total = day_files_size(args)
+    cap = args.max_total_mb << 20
+    space.update({'free': free, 'floor': args.min_free_mb << 20, 'total': total, 'cap': cap})
+    if not out:
+        return
+    pending = sum(len(ln.encode('utf-8')) + 1 for lines in out.values() for ln in lines)
+    if free - pending < args.min_free_mb << 20:
+        for path, lines in out.items():
+            k = os.path.relpath(path, args.state_dir)
+            dropped[k] = dropped.get(k, 0) + len(lines)
+        space['low_at'] = int(args.now)
+        log(f'{len(out)} files: {pending} bytes not written, {free >> 20} MB free (floor {args.min_free_mb} MB)')
+        return
+    sizes = {}
+    for path in out:
+        account_dir(args, os.path.basename(os.path.dirname(path)), warnings)
+        try:
+            sizes[path] = os.path.getsize(path)
+        except FileNotFoundError:
+            sizes[path] = 0
+    journal = json.loads(before)
+    journal['journal'] = sizes
+    save_state(args, journal)
+    for path, lines in out.items():
+        size = sizes[path]
+        keep = []
+        for ln in lines:
+            n = len(ln.encode('utf-8')) + 1
+            over_cap = cap and total + n > cap
+            if size + n > DAY_CAP or over_cap:
+                k = os.path.relpath(path, args.state_dir)
+                dropped[k] = dropped.get(k, 0) + 1
+                if over_cap:
+                    space['cap_at'] = int(args.now)
+                continue
+            size += n
+            total += n
+            keep.append(ln)
+        if not keep:
+            continue
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o640)
+        try:
+            if os.fstat(fd).st_mode & 0o777 != 0o640:
+                os.fchmod(fd, 0o640)
+            data = ('\n'.join(keep) + '\n').encode('utf-8')
+            while data:
+                data = data[os.write(fd, data):]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    for k, n in dropped.items():
+        if any(k == os.path.relpath(p, args.state_dir) for p in out):
+            log(f'{k}: {n} records dropped so far (over {DAY_CAP >> 20} MB that day or the total cap)')
+
+
+def retention(args, state, today):
+    cut = (datetime.date.fromisoformat(today) - datetime.timedelta(days=args.retention_days)).isoformat()
+    days = {}
+    try:
+        names = sorted(os.listdir(args.state_dir))
+    except OSError:
+        return days
+    for acct in names:
+        d = os.path.join(args.state_dir, acct)
+        if not USER_RE.match(acct) or os.path.islink(d) or not os.path.isdir(d):
+            continue
+        rows = []
+        for f in sorted(os.listdir(d)):
+            if not DATE_RE.match(f):
+                continue
+            p = os.path.join(d, f)
+            if f[:10] < cut:
+                os.unlink(p)
+                state.get('dropped', {}).pop(f'{acct}/{f}', None)
+                continue
+            try:
+                rows.append({'date': f[:10], 'size': os.path.getsize(p)})
+            except OSError:
+                pass
+        days[acct] = rows
+    return days
+
+
+def main():
+    ap = argparse.ArgumentParser(description='work-all access and command audit collector')
+    ap.add_argument('--user', action='append', default=[], help='NAME=UID of an account to record')
+    ap.add_argument('--state-dir', default='/var/lib/wa-audit')
+    ap.add_argument('--audit-dir', default='/var/log/audit')
+    ap.add_argument('--auth-log', default='/var/log/auth.log')
+    ap.add_argument('--retention-days', type=int, default=RETENTION_DAYS)
+    ap.add_argument('--min-free-mb', type=int, default=MIN_FREE_MB, help='write nothing with less free space')
+    ap.add_argument('--max-total-mb', type=int, default=0, help='cap of all day files together (0: none)')
+    ap.add_argument('--boot-id-file', default='/proc/sys/kernel/random/boot_id')
+    ap.add_argument('--now', type=float, default=None, help='tests: the current time (epoch seconds)')
+    args = ap.parse_args()
+    if args.now is None:
+        args.now = time.time()
+    if not 1 <= args.retention_days <= 3650:
+        sys.exit('wa-audit: --retention-days must be 1..3650')
+    if not 0 <= args.min_free_mb <= 1 << 24 or not 0 <= args.max_total_mb <= 1 << 24:
+        sys.exit('wa-audit: --min-free-mb and --max-total-mb must be 0..16777216')
+    users = {}
+    for u in args.user:
+        m = re.fullmatch(r'([a-z_][a-z0-9_-]{0,31})=(\d{1,10})', u)
+        if not m or int(m.group(2)) in (0, UNSET):
+            sys.exit(f'wa-audit: not NAME=UID: {u}')
+        users[int(m.group(2))] = m.group(1)
+    if not users:
+        sys.exit('wa-audit: no --user')
+    if not os.path.isdir(args.state_dir):
+        sys.exit(f'wa-audit: {args.state_dir} is missing (run server/install-audit.sh)')
+    os.umask(0o027)
+    lock = os.open(os.path.join(args.state_dir, '.lock'), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        log('another run is going; skipped')
+        return
+    try:
+        with open(os.path.join(args.state_dir, '.state.json'), encoding='utf-8') as fh:
+            state = json.load(fh)
+        if state.get('version') != STATE_VERSION:
+            raise ValueError('version')
+    except FileNotFoundError:
+        state = {'version': STATE_VERSION}
+    except (ValueError, OSError) as e:
+        log(f'.state.json unusable ({e}); reading the logs from their start')
+        state = {'version': STATE_VERSION, 'lost_at': int(args.now)}
+    undo_journal(state)
+    # Session ids start over after a reboot: the sessions of the last boot are dropped.
+    try:
+        with open(args.boot_id_file, encoding='ascii') as fh:
+            boot = fh.read(64).strip()
+    except OSError:
+        boot = None
+    if boot and state.get('boot_id') and state['boot_id'] != boot:
+        log('a new boot: the sessions of the last one are dropped')
+        state['sessions'] = {}
+    if boot:
+        state['boot_id'] = boot
+    before = json.dumps(state)
+    warnings = []
+    for uid, name in users.items():
+        try:
+            real = pwd.getpwnam(name).pw_uid
+        except KeyError:
+            real = None
+        if real != uid:
+            warnings.append(f'{name}: uid {uid} in the service, {real} on the system (reinstall)')
+    for w in warnings:
+        log(w)
+    c = Collector(args, state, users)
+    c.read_auth()
+    auditd = c.read_audit()
+    c.prune_sessions()
+    state['sessions'] = c.sessions
+    append_all(args, state, before, c.out, warnings)
+    save_state(args, state)
+    today = kst_day(args.now * 1000)
+    days = retention(args, state, today)
+    status = {
+        'version': STATUS_VERSION, 'generated_at': int(args.now), 'tz': 'Asia/Seoul',
+        'users': [{'name': n, 'uid': u} for u, n in sorted(users.items(), key=lambda x: x[1])],
+        'retention_days': args.retention_days, 'auditd': auditd, 'lost_at': state.get('lost_at'),
+        'warnings': warnings, 'days': days, 'dropped': state.get('dropped', {}), 'space': state.get('space', {}),
+        'last_run': c.counts, 'line_errors': c.errors,
+    }
+    write_atomic(os.path.join(args.state_dir, 'status.json'), json.dumps(status, ensure_ascii=False, indent=1), 0o640)
+    if auditd == 'missing':
+        log(f'no audit log in {args.audit_dir}: is auditd running? (systemctl status auditd)')
+    if c.errors > LINE_ERRORS_LOGGED:
+        log(f'{c.errors} lines skipped in all')
+    n = sum(len(v) for v in c.out.values())
+    if n:
+        log(f'{n} records: ' + ', '.join(f'{k} {v}' for k, v in c.counts.items() if v))
+
+
+if __name__ == '__main__':
+    main()

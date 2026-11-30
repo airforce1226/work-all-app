@@ -1,0 +1,11 @@
+node_modules
+dist/
+__pycache__/
+tools/forbidden.txt
+# Site settings are never committed (app/README.md, 사내용 빌드)
+app/tools/site/
+app/tools/site.json
+app/site/
+app/deploy/
+server/agent.site/
+sso.json

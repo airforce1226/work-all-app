@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# managed by work-all
+# /usr/local/bin/work of a work-all work server (server/work, installed by bootstrap.sh, which replaces it on
+# every run while the line above is in it).
+# work                     -> attach to session "claude" (created in ~/project if missing)
+# work <session> [dir]     -> attach to (or create) a session; dir defaults to ~/project/<session> if it exists
+# work all                 -> create one session per directory under ~/project (detached)
+# work ls                  -> list sessions
+# Each new session gets windows: claude / shell / logs.
+set -euo pipefail
+
+PROJECT_ROOT="$HOME/project"
+
+# Resume the saved Claude conversations once after a VM reboot, before attaching.
+RECOVERY="$HOME/.local/bin/claude-reboot-recovery"
+if [[ -x "$RECOVERY" ]]; then
+  "$RECOVERY" auto >/dev/null || echo "Claude recovery failed; see ~/.local/bin/claude-reboot-recovery restore" >&2
+fi
+
+ensure_session() {        # ensure_session <name> <dir>
+  local s="$1" d="$2"
+  if tmux has-session -t "$s" 2>/dev/null; then
+    return 0
+  fi
+  tmux new-session -d -s "$s" -n claude -c "$d"
+  tmux new-window -t "$s:" -n shell -c "$d"
+  tmux new-window -t "$s:" -n logs -c "$d"
+  tmux select-window -t "$s:claude"
+  echo "created session $s ($d)"
+}
+
+case "${1:-}" in
+  ls)
+    tmux ls 2>/dev/null || echo "no tmux sessions"
+    exit 0 ;;
+  all)
+    for d in "$PROJECT_ROOT"/*/; do
+      d="${d%/}"
+      name="$(basename "$d")"
+      [[ "$name" == *-wt-* ]] && continue          # worktrees ride in the parent's session
+      [[ "$name" =~ ^[A-Za-z0-9_-]+$ ]] || continue # tmux rejects '.' and ':' in names
+      ensure_session "$name" "$d"
+    done
+    exit 0 ;;
+esac
+
+session="${1:-claude}"
+if [[ -n "${2:-}" ]]; then
+  dir="$2"
+elif [[ -d "$PROJECT_ROOT/$session" ]]; then
+  dir="$PROJECT_ROOT/$session"
+else
+  dir="$PROJECT_ROOT"
+fi
+[[ -d "$dir" ]] || { echo "no such directory: $dir" >&2; exit 1; }
+
+ensure_session "$session" "$dir"
+
+if [[ -n "${TMUX:-}" ]]; then
+  tmux switch-client -t "$session"
+else
+  tmux attach-session -t "$session"
+fi

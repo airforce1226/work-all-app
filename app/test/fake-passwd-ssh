@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Test stand-in for ssh in a password change (test/passwd.test.js), on a pty: no real account is touched.
+# State in $WA_TEST_HOME: password (the account's), expired (present: PAM forces a change at login, as sshd
+# does after `chage -d 0`), nokey (present: no key works, ssh asks for the login password). The PAM dialog
+# follows passwd on Ubuntu 24.04: Current, New (asked again after a BAD PASSWORD, three tries), Retype.
+set -u
+st=${WA_TEST_HOME:?}
+while [ $# -gt 0 ]; do
+  case "$1" in -t|-T) shift ;; -p|-o|-i) shift 2 ;; *@*) shift; break ;; *) shift ;; esac
+done
+cmd="$*"
+cur=$(cat "$st/password")
+if [ -f "$st/nokey" ]; then
+  printf "tester@localhost's password: "; IFS= read -rs pw; echo
+  if [ "$pw" != "$cur" ]; then
+    echo 'Permission denied, please try again.'
+    echo 'tester@localhost: Permission denied (publickey,password).' >&2
+    exit 255
+  fi
+fi
+pam() {
+  printf 'Current password: '; IFS= read -rs c; echo
+  if [ "$c" != "$cur" ]; then echo 'passwd: Authentication token manipulation error'; echo 'passwd: password unchanged'; return 10; fi
+  for _ in 1 2 3; do
+    printf 'New password: '; IFS= read -rs n; echo
+    if [ "${#n}" -lt 8 ]; then echo 'BAD PASSWORD: The password is shorter than 8 characters'; continue; fi
+    printf 'Retype new password: '; IFS= read -rs n2; echo
+    if [ "$n" != "$n2" ]; then echo 'Sorry, passwords do not match.'; echo 'passwd: Authentication token manipulation error'; echo 'passwd: password unchanged'; return 10; fi
+    printf '%s' "$n" > "$st/password"
+    echo 'passwd: password updated successfully'
+    return 0
+  done
+  echo 'passwd: Have exhausted maximum number of retries for service'; echo 'passwd: password unchanged'; return 10
+}
+if [ -f "$st/expired" ]; then
+  echo 'WARNING: Your password has expired.'
+  echo 'You must change your password now and login again!'
+  echo 'Changing password for tester.'
+  if pam; then rm -f "$st/expired"; fi
+  echo 'Connection to localhost closed.'
+  exit 1
+fi
+case "$cmd" in
+  'LC_ALL=C passwd') echo 'Changing password for tester.'; pam; exit $? ;;
+  *) exec bash -c "$cmd" ;;
+esac

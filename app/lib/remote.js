@@ -1,0 +1,514 @@
+// Pure helpers for the remote side: ssh arguments, the session probe and its output, notify.log lines.
+// Mirrors lib/common.ps1 (Test-WaSafeName, Get-WaProbeScript, ConvertFrom-WaProbeOutput).
+'use strict';
+
+// Same safe set as Test-WaSafeName: anything put into a remote command must match it.
+function isSafeName(s) {
+  return typeof s === 'string' && /^[A-Za-z0-9._/-]+$/.test(s);
+}
+
+function isSafeHost(s) {
+  return typeof s === 'string' && /^[A-Za-z0-9._-]+$/.test(s) && !s.startsWith('-'); // _ for ssh_config aliases
+}
+
+// A path as the value of an ssh -o option: OpenSSH splits such values on spaces (C:\Users\John Smith\...), so
+// it goes in double quotes, where a backslash is kept as \\. A path with a quote or a line break is refused.
+function sshConfigPath(p) {
+  const s = String(p);
+  if (!s || /["\r\n]/.test(s)) throw new Error('the path has characters ssh options cannot take');
+  return `"${s.replace(/\\/g, '\\\\')}"`;
+}
+
+// ssh options shared by every connection. tty=true asks for a terminal (interactive tabs).
+// Background channels (tty=false) use BatchMode: nobody can answer a password prompt there,
+// and a hidden prompt would hang instead of failing with "Permission denied".
+function sshArgs(profile, { tty }) {
+  const ssh = profile.ssh || {};
+  if (!isSafeHost(ssh.host)) throw new Error('ssh.host is not a valid host name');
+  if (!isSafeName(ssh.user) || ssh.user.startsWith('-')) throw new Error('ssh.user has characters outside the safe set');
+  const port = Number(ssh.port || 22);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('ssh.port is out of range');
+  // ssh.knownHostsFile (an internal build's pinned server keys, lib/edition.js): only those keys are trusted, not
+  // the system's known hosts either. Otherwise a server seen for the first time is trusted and remembered
+  // (accept-new), a changed key refused.
+  const hostKeys = ssh.knownHostsFile ? ['-o', 'StrictHostKeyChecking=yes', '-o', `UserKnownHostsFile=${sshConfigPath(ssh.knownHostsFile)}`,
+    '-o', 'GlobalKnownHostsFile=none', '-o', 'UpdateHostKeys=no'] : ['-o', 'StrictHostKeyChecking=accept-new'];
+  const args = [tty ? '-t' : '-T', '-p', String(port),
+    '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3',
+    ...hostKeys, '-o', 'ConnectTimeout=10'];
+  if (!tty) args.push('-o', 'BatchMode=yes');
+  if (ssh.identityFile) args.push('-i', ssh.identityFile, '-o', 'IdentitiesOnly=yes');
+  args.push(ssh.user + '@' + ssh.host);
+  return args;
+}
+
+// Every pane on the server, one line each: P<TAB>session<TAB>window index<TAB>window name<TAB>command<TAB>active (1 for
+// the window's active pane)<TAB>pane id<TAB>path.
+// withWorkAll runs `work all` first when the server has no sessions yet.
+function probeScript(profile, { withWorkAll }) {
+  const work = profile.paths && profile.paths.work;
+  let s = '';
+  if (withWorkAll && work && isSafeName(work)) s += `tmux ls >/dev/null 2>&1 || '${work}' all >/dev/null 2>&1\n`;
+  s += "tmux list-panes -a -F 'P\t#{session_name}\t#{window_index}\t#{window_name}\t#{pane_current_command}\t#{pane_active}\t#{pane_id}\t#{window_id}\t#{pane_current_path}' 2>/dev/null\n";
+  return s;
+}
+
+// -> [{ session, windows: [{ index, id, name, claude, codex, claudePanes, codexPanes, activePane, paths: [...] }] }] in tmux order.
+// id: tmux's window id ('@7'), kept for the window's life whatever its index (renumber-windows); null from an
+// older probe line without it.
+// activePane: the id of the window's active pane ('%12'), null when the probe did not name one.
+// claudePanes / codexPanes: how many of the window's panes run it (Hub reads the logins again when they change).
+function parseProbe(text) {
+  const sessions = new Map();
+  for (const raw of String(text).split('\n')) {
+    const p = raw.replace(/\r$/, '').split('\t');
+    if (p[0] !== 'P' || p.length < 8 || !isSafeName(p[1]) || !/^\d+$/.test(p[2]) || isGroup(p[1])) continue;
+    let s = sessions.get(p[1]);
+    if (!s) { s = { session: p[1], windows: [] }; sessions.set(p[1], s); }
+    const index = Number(p[2]);
+    let w = s.windows.find((x) => x.index === index);
+    const hasId = /^@\d+$/.test(p[7] || '') && p.length >= 9;
+    if (!w) { w = { index, id: hasId ? p[7] : null, name: p[3], claude: false, codex: false, claudePanes: 0, codexPanes: 0, activePane: null, paths: [] }; s.windows.push(w); }
+    if (p[4] === 'claude') { w.claude = true; w.claudePanes++; }
+    if (p[4] === 'codex') { w.codex = true; w.codexPanes++; }
+    if (p[5] === '1' && /^%\d+$/.test(p[6])) w.activePane = p[6];
+    const path = p.slice(hasId ? 8 : 7).join('\t');
+    if (!w.paths.includes(path)) w.paths.push(path);
+  }
+  return [...sessions.values()];
+}
+
+// sh test: folder "$d" is git: it has a .git (repo, worktree, --separate-git-dir checkout), or is a git dir
+// itself (a bare repo, a --separate-git-dir target). git's own search stops at the parent, so a repo around
+// ~/project does not make every folder git; the bare layout counts as well (no git installed, an unsafe owner).
+const GIT_TEST = '{ [ -e "$d/.git" ] || [ -L "$d/.git" ] || { [ -f "$d/HEAD" ] && [ -d "$d/objects" ] && [ -d "$d/refs" ]; } || ' +
+  '{ command -v git >/dev/null 2>&1 && GIT_CEILING_DIRECTORIES="${d%/*}" git -C "$d" rev-parse --git-dir >/dev/null 2>&1; }; }';
+
+// Folders under ~/project with the repo they belong to: D<TAB>dir<TAB>main repo dir<TAB>origin url<TAB>git (1 when
+// the folder is git, GIT_TEST; 0 for a plain folder), after R<TAB>~/project itself (resolved).
+// A worktree's .git file points into <main>/.git/worktrees/, or <bare repo>/worktrees/; a folder without git, or
+// with a .git file pointing elsewhere (--separate-git-dir), is its own project.
+function projectsScript() {
+  // pwd -P: pane paths are resolved, so a symlinked ~/project or a relative gitdir must be too.
+  return "r=$(cd \"$HOME/project\" 2>/dev/null && pwd -P) && printf 'R\\t%s\\n' \"$r\"\n" +
+    'for d in "$HOME/project"/*/; do d=$(cd "$d" && pwd -P) || continue\n' +
+    '  if [ -d "$d/.git" ]; then m=$d\n' +
+    "  elif [ -f \"$d/.git\" ]; then g=$(sed -n 's/^gitdir: //p' \"$d/.git\"); m=${g%/.git/worktrees/*}\n" +
+    '    [ "$m" = "$g" ] && m=${g%/worktrees/*}\n' +
+    '    if [ "$m" = "$g" ]; then m=$d\n' + // a --separate-git-dir checkout: its own project
+    '    else m=$(cd "$d" && cd "$m" && pwd -P) || continue; fi\n' +
+    '  else m=$d; fi\n' +
+    '  c=$m/.git/config; [ -f "$m/HEAD" ] && [ -d "$m/objects" ] && c=$m/config\n' + // a bare main keeps it at the top
+    '  o=$(git config -f "$c" --get remote.origin.url 2>/dev/null)\n' +
+    `  if ${GIT_TEST}; then t=1; else t=0; fi\n` +
+    "  printf 'D\\t%s\\t%s\\t%s\\t%s\\n' \"$d\" \"$m\" \"$o\" \"$t\"\n" +
+    'done\n';
+}
+
+function parseProjects(text) {
+  const out = [];
+  for (const raw of String(text).split('\n')) {
+    const p = raw.replace(/\r$/, '').split('\t');
+    if (p[0] !== 'D' || p.length !== 5 || !isSafeName(p[1]) || !isSafeName(p[2]) || !/^[01]$/.test(p[4])) continue;
+    out.push({ dir: p[1], main: p[2], origin: p[3], git: p[4] === '1' });
+  }
+  return out;
+}
+
+// ~/project as projectsScript resolved it, or null.
+function parseProjectRoot(text) {
+  const m = /^R\t(\/[^\t\r\n]*?)\r?$/m.exec(String(text));
+  return m && isSafeName(m[1]) ? m[1].replace(/\/+$/, '') : null;
+}
+
+const base = (p) => p.replace(/\/+$/, '').split('/').pop();
+
+// Separate clones of one repository (a CI checkout "shop-api-ci-source-T-1" beside "shop-api") would show as
+// two rows of the same name. The clone named like the project (else the first by folder) keeps the row and
+// the others join its worktree list, labelled by what follows "<name>-". A clone with a tmux session of its
+// own stays a row of its own (its windows are that session's), named by its folder so the names differ.
+function mergeClones(projects, sessions) {
+  const live = new Set(sessions.map((s) => s.session));
+  const byName = new Map();
+  for (const pr of projects) {
+    if (!pr.git) continue;
+    if (!byName.has(pr.name)) byName.set(pr.name, []);
+    byName.get(pr.name).push(pr);
+  }
+  const gone = new Set();
+  for (const [name, list] of byName) {
+    if (list.length < 2) continue;
+    const head = list.find((x) => x.key === name) || [...list].sort((a, b) => a.main.localeCompare(b.main))[0];
+    for (const pr of list) {
+      if (pr === head) continue;
+      if (live.has(pr.session)) { pr.name = pr.key; continue; }
+      const b = base(pr.main);
+      head.worktrees.push({ dir: pr.main, label: b.startsWith(name + '-') ? b.slice(name.length + 1) : b }, ...pr.worktrees);
+      gone.add(pr);
+    }
+  }
+  return projects.filter((pr) => !gone.has(pr));
+}
+
+// Groups tmux windows and worktrees by repository. The tmux session of a repo is named after its main
+// folder (the work script makes one per folder); the project name is the origin's, so a clone in
+// "shop-api-ci-source-T-123" and its "shop-api-wt-T-123" both show as shop-api.
+// git: the repo's folder (or one of its worktrees) has a .git. deletable: a plain folder right under `root`
+// (~/project, resolved) without worktrees, which 삭제… may move to ~/.wa-trash.
+function buildTree(sessions, dirs, root) {
+  const byMain = new Map();
+  for (const d of dirs) {
+    let pr = byMain.get(d.main);
+    if (!pr) {
+      const origin = d.origin ? base(d.origin).replace(/\.git$/, '') : '';
+      pr = { key: base(d.main), name: (isSafeName(origin) && origin) || base(d.main), main: d.main, session: base(d.main), git: false, windows: [], worktrees: [] };
+      byMain.set(d.main, pr);
+    }
+    if (d.git) pr.git = true;
+    if (d.dir !== d.main) {
+      const b = base(d.dir);
+      const label = [pr.name + '-wt-', base(d.main) + '-wt-'].reduce((l, pre) => (l === b && b.startsWith(pre) ? b.slice(pre.length) : l), b);
+      pr.worktrees.push({ dir: d.dir, label });
+    }
+  }
+  const projects = mergeClones([...byMain.values()], sessions);
+  for (const s of sessions) {
+    let pr = projects.find((x) => x.session === s.session);
+    if (!pr) { pr = { key: s.session, name: s.session, main: null, session: s.session, git: false, windows: [], worktrees: [] }; projects.push(pr); }
+    pr.windows = s.windows.map((w) => ({ ...w, paths: [...w.paths] })); // callers may change the copy
+  }
+  for (const pr of projects) {
+    pr.deletable = !!(root && pr.main && !pr.git && !pr.worktrees.length && isFolderName(base(pr.main)) && pr.main === `${root}/${base(pr.main)}`);
+    pr.worktrees.sort((a, b) => a.label.localeCompare(b.label));
+    for (const wt of pr.worktrees) {
+      const w = pr.windows.find((x) => x.paths.some((p) => p === wt.dir || p.startsWith(wt.dir + '/')));
+      wt.window = w ? w.index : null;
+    }
+  }
+  return projects.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+// Remote command for the shared tmux tab. WA_ID marks the tmux client so findClientScript can tell
+// its tty (switch-client needs it) without parsing terminal output, which ConPTY re-renders.
+// No double quotes: they would need escaping on the Windows command line node-pty builds for ssh.exe.
+function attachCommand(profile, session, id) {
+  if (!isSafeName(session)) throw new Error('session name has characters outside the safe set');
+  if (!/^[0-9a-f]{16}$/.test(id)) throw new Error('client id must be 16 hex digits');
+  const work = profile.paths && profile.paths.work;
+  const attach = work && isSafeName(work) ? `exec '${work}' ${session}` : `exec tmux new -A -s ${session}`;
+  return `export WA_ID=${id}; ${attach}`;
+}
+
+// A split main area shows several windows at once. Two clients of one session always show its single
+// current window, so every cell but the first has a client of its own on a session grouped with the
+// project's: the same windows, its own current window. It is named <session>__wa<first 8 hex digits of the
+// client id>, made with destroy-unattached (tmux removes it once its client leaves or ends) and never shows
+// as a project; names read back from tmux are mapped to the real session.
+const GROUP_RE = /^([A-Za-z0-9_-]+)__wa[0-9a-f]{8}$/;
+const isGroup = (name) => GROUP_RE.test(String(name));
+const realSession = (name) => { const m = GROUP_RE.exec(String(name)); return m ? m[1] : name; };
+
+function groupName(session, id) {
+  checkTarget(session);
+  if (!/^[0-9a-f]{16}$/.test(id)) throw new Error('client id must be 16 hex digits');
+  return `${session}__wa${id.slice(0, 8)}`;
+}
+
+// Remote command for another cell's client: makes the grouped session and attaches to it in one tmux
+// command. destroy-unattached is set once the client is in: on a detached session tmux removes it at once.
+// The project's session must still be there: `new-session -t` with a missing target makes a new group
+// with a bare shell instead.
+function attachGroupCommand(session, window, id) {
+  const g = groupName(session, id);
+  return `export WA_ID=${id}; tmux has-session -t '${checkTarget(session)}' || exit 1; exec tmux new-session -t '${checkTarget(session)}' -s '${g}' \\; ` +
+    `set-option destroy-unattached on \\; select-window -t '${checkTarget(g, window)}'`;
+}
+
+// Moves another cell's client to a window of any project through that project's grouped session (made
+// when missing). The group it leaves goes by itself (destroy-unattached); one made here for a switch that
+// failed is removed again. A subshell: exit there must not end the control channel's shell.
+function groupSwitchScript(clientTty, session, window, id) {
+  if (!/^\/dev\/[A-Za-z0-9/]+$/.test(clientTty)) throw new Error('client tty is not a device path');
+  const g = groupName(session, id);
+  return `(tmux has-session -t '${checkTarget(session)}' 2>/dev/null || exit 1\n` +
+    `tmux has-session -t '=${g}' 2>/dev/null || tmux new-session -d -t '${checkTarget(session)}' -s '${g}' || exit 1\n` +
+    `if ! tmux switch-client -c '${clientTty}' -t '${checkTarget(g, window)}'; then\n` +
+    `  [ "$(tmux display-message -p -t '=${g}:' '#{session_attached}')" = 0 ] && tmux kill-session -t '=${g}'\n` +
+    '  exit 1\n' +
+    'fi\n' +
+    `tmux set-option -t '=${g}:' destroy-unattached on)\n`;
+}
+
+// Removes the grouped sessions of one client (id given) or every one no client is attached to: left by a
+// client that ended between making its group and moving into it.
+function groupCleanupScript(id) {
+  if (id != null && !/^[0-9a-f]{16}$/.test(id)) throw new Error('client id must be 16 hex digits');
+  const pattern = id != null ? `^[0-9]+ [A-Za-z0-9_-]+__wa${id.slice(0, 8)}$` : '^0 [A-Za-z0-9_-]+__wa[0-9a-f]{8}$';
+  return `tmux list-sessions -F '#{session_attached} #{session_name}' 2>/dev/null | grep -E '${pattern}' | ` +
+    'while read -r a s; do tmux kill-session -t "=$s"; done\n';
+}
+
+// Prints WA_TTY=<tty> for the tmux client started with WA_ID=<id> (Linux /proc).
+function findClientScript(id) {
+  if (!/^[0-9a-f]{16}$/.test(id)) throw new Error('client id must be 16 hex digits');
+  return "tmux list-clients -F '#{client_pid} #{client_tty}' 2>/dev/null | while read -r pid tty; do\n" +
+    `  tr '\\0' '\\n' < /proc/$pid/environ 2>/dev/null | grep -qx 'WA_ID=${id}' && echo WA_TTY=$tty\n` +
+    'done\n';
+}
+
+// Same rule as `work all`: tmux turns '.' into '_' and ':' / '.' separate window and pane in targets.
+function checkTarget(session, window) {
+  if (!/^[A-Za-z0-9_-]+$/.test(String(session))) throw new Error('session name is not a valid tmux session name');
+  if (window != null && !Number.isInteger(window)) throw new Error('window index must be an integer');
+  return window == null ? `=${session}` : `=${session}:${window}`;
+}
+
+// Moves the client to a session, or to one window of it (which becomes the session's current window).
+function switchCommand(clientTty, session, window) {
+  if (!/^\/dev\/[A-Za-z0-9/]+$/.test(clientTty)) throw new Error('client tty is not a device path');
+  return `tmux switch-client -c '${clientTty}' -t '${checkTarget(session, window)}'`;
+}
+
+const checkTty = (tty) => { if (!/^\/dev\/[A-Za-z0-9/]+$/.test(tty)) throw new Error('client tty is not a device path'); return tty; };
+
+// The pane client `clientTty` shows (its window's active pane): 'WA_PANE=<id> <panes in the window> <command>'.
+function paneInfoCommand(clientTty) {
+  return `tmux display-message -p -c '${checkTty(clientTty)}' 'WA_PANE=#{pane_id} #{window_panes} #{pane_current_command}'`;
+}
+
+// Splits the pane client `clientTty` shows, the new pane in that pane's folder and active (as the tmux.conf
+// bindings | and - do): 'h' side by side, 'v' one above the other.
+function splitPaneScript(clientTty, dir) {
+  if (dir !== 'h' && dir !== 'v') throw new Error('split direction must be h or v');
+  return `p=$(tmux display-message -p -c '${checkTty(clientTty)}' '#{pane_id}') && tmux split-window -${dir} -t "$p" -c '#{pane_current_path}'`;
+}
+
+// Closes one pane (and what runs in it); `paneId` from paneInfoCommand. Only while its window keeps another pane,
+// checked in the same command: the last pane would take the window with it. Prints WA_LAST when it was.
+function killPaneCommand(paneId) {
+  if (!/^%\d+$/.test(String(paneId))) throw new Error('pane id must look like %12');
+  return `n=$(tmux display-message -p -t '${paneId}' '#{window_panes}') || exit 1; [ "$n" -ge 2 ] || { echo WA_LAST; exit 1; }; tmux kill-pane -t '${paneId}'`;
+}
+
+// Makes `window` current before a client attaches to its session.
+function selectWindowCommand(session, window) {
+  return `tmux select-window -t '${checkTarget(session, window)}'`;
+}
+
+// A shell window in a worktree; prints its index. Creates the repo's session when it has none.
+function newWindowScript(session, mainDir, dir, name) {
+  checkTarget(session);
+  for (const v of [mainDir, dir, name]) if (!isSafeName(v)) throw new Error('path or name has characters outside the safe set');
+  return `tmux has-session -t '=${session}' 2>/dev/null || tmux new-session -d -s '${session}' -n shell -c '${mainDir}'\n` +
+    `tmux new-window -d -P -F 'WA_WIN=#{window_index}' -t '=${session}:' -n '${name}' -c '${dir}'\n`;
+}
+
+// Name of a project made from the app (프로젝트 추가): the folder ~/project/<name> and its tmux session.
+// tmux rejects '.' and ':' in session names, a "-wt-" folder would be read as a worktree and a "__wa"
+// name as a split cell's grouped session.
+function isProjectName(s) {
+  return typeof s === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(s) && !s.includes('-wt-') && !s.includes('__wa');
+}
+
+// A folder ~/project/<name> with a tmux session <name> (one shell window there). Prints WA_WIN=<index>,
+// or WA_ERR=exists when the folder or the session is already there: nothing that exists is touched.
+// In a subshell: the control channel is one long-lived sh, which an exit here would end.
+function newProjectScript(name) {
+  if (!isProjectName(name)) throw new Error('project name has characters outside the safe set');
+  return `(d="$HOME/project/${name}"\n` +
+    `if [ -e "$d" ] || tmux has-session -t '=${name}' 2>/dev/null; then echo WA_ERR=exists; exit 1; fi\n` +
+    `mkdir -p "$HOME/project" || exit 1\n` +
+    `mkdir "$d" 2>/dev/null || { echo WA_ERR=exists; exit 1; }\n` + // made meanwhile by another client
+    `tmux new-session -d -s '${name}' -n shell -c "$d" || { rmdir "$d"; exit 1; }\n` + // our own empty folder
+
+    `tmux display -p -t '=${name}:' 'WA_WIN=#{window_index}')\n`;
+}
+
+// A folder name right under ~/project that 삭제… may take: no '/', no leading '-' or '.'.
+function isFolderName(s) {
+  return typeof s === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(s);
+}
+
+// 삭제…: moves the plain folder ~/project/<name> to ~/.wa-trash/<name>-<time> (mv back restores it), then ends
+// its tmux session and the split cells' grouped sessions of it. A name with '.' has no session of its own (tmux
+// would make it <a_b>, which may be another folder's), so no session is touched. Prints WA_TRASH=<path>, or
+// WA_ERR=missing (not a folder, or a symlink), git (GIT_TEST), xdev (the trash is on another file system: mv
+// would copy it all) or exists (that trash name is taken); nothing is touched then.
+// In a subshell: the control channel is one long-lived sh, which an exit here would end.
+function deleteProjectScript(name) {
+  if (!isFolderName(name)) throw new Error('folder name has characters outside the safe set');
+  let s = `(d="$HOME/project/${name}"\n` +
+    'if [ -L "$d" ] || [ ! -d "$d" ]; then echo WA_ERR=missing; exit 1; fi\n' +
+    `if ${GIT_TEST}; then echo WA_ERR=git; exit 1; fi\n` +
+    'mkdir -p "$HOME/.wa-trash" || exit 1\n' +
+    'a=$(stat -c %d "$d") && b=$(stat -c %d "$HOME/.wa-trash") && [ "$a" = "$b" ] || { echo WA_ERR=xdev; exit 1; }\n' +
+    `t="$HOME/.wa-trash/${name}-$(date +%Y%m%d%H%M%S)"\n` +
+    'if [ -e "$t" ] || [ -L "$t" ]; then echo WA_ERR=exists; exit 1; fi\n' +
+    'mv -T "$d" "$t" || exit 1\n';
+  if (/^[A-Za-z0-9_-]+$/.test(name)) { // a valid tmux session name (checkTarget)
+    s += `tmux list-sessions -F '#{session_name}' 2>/dev/null | grep -E '^${name}__wa[0-9a-f]{8}$' | while read -r g; do tmux kill-session -t "=$g"; done\n` +
+      `tmux has-session -t '=${name}' 2>/dev/null && tmux kill-session -t '=${name}'\n`;
+  }
+  return s + 'echo "WA_TRASH=$t")\n';
+}
+
+// 세션 종료…: ends a tmux session and the split cells' grouped sessions of it (<name>__wa…, which would be
+// left showing it). Prints WA_OK, or WA_ERR=missing when there is no such session. In a subshell (control channel).
+function killSessionScript(name) {
+  checkTarget(name);
+  return `(tmux has-session -t '=${name}' 2>/dev/null || { echo WA_ERR=missing; exit 1; }\n` +
+    `tmux list-sessions -F '#{session_name}' 2>/dev/null | grep -E '^${name}__wa[0-9a-f]{8}$' | while read -r g; do tmux kill-session -t "=$g"; done\n` +
+    `tmux kill-session -t '=${name}' || exit 1\n` +
+    'echo WA_OK)\n';
+}
+
+// A window of the sidebar, by its tmux id ('@7': an index may have moved under renumber-windows), checked to
+// still belong to `session` before anything is done to it. Prints WA_ERR=missing when it does not.
+function windowGuard(session, id) {
+  checkTarget(session);
+  if (!/^@\d{1,9}$/.test(String(id))) throw new Error('window id must look like @7');
+  return `[ "$(tmux display -p -t '${id}' '#{session_name}' 2>/dev/null)" = '${session}' ] || { echo WA_ERR=missing; exit 1; }\n`;
+}
+
+// 창 이름 변경…: any name (한글, spaces); it reaches tmux base64-decoded, never as shell text. tmux's automatic
+// rename stops for that window, so the name stays.
+function renameWindowScript(session, id, name) {
+  const clean = String(name || '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!clean || Array.from(clean).length > 40) throw new Error('창 이름은 1~40자로 씁니다');
+  const b64 = Buffer.from(clean, 'utf8').toString('base64');
+  return '(' + windowGuard(session, id) +
+    `n=$(printf '%s' '${b64}' | base64 -d) && tmux rename-window -t '${id}' "$n" && tmux set-window-option -t '${id}' automatic-rename off >/dev/null 2>&1; ` +
+    'echo WA_OK)\n';
+}
+
+// 창 닫기…: ends one window (what runs in it ends too).
+function killWindowScript(session, id) {
+  return '(' + windowGuard(session, id) + `tmux kill-window -t '${id}' || exit 1\necho WA_OK)\n`;
+}
+
+// 세션 이름 변경…: renames a tmux session. Its grouped sessions are ended first: their names carry the old one
+// (realSession maps them back by it) and their cells reopen on the new name. Prints WA_OK, or WA_ERR=missing
+// (no session `from`) / exists (a session `to` already). Both names must be valid tmux session names.
+function renameSessionScript(from, to) {
+  checkTarget(from);
+  checkTarget(to);
+  if (isGroup(to)) throw new Error('session name is reserved for split cells');
+  return `(tmux has-session -t '=${from}' 2>/dev/null || { echo WA_ERR=missing; exit 1; }\n` +
+    `tmux has-session -t '=${to}' 2>/dev/null && { echo WA_ERR=exists; exit 1; }\n` +
+    `tmux list-sessions -F '#{session_name}' 2>/dev/null | grep -E '^${from}__wa[0-9a-f]{8}$' | while read -r g; do tmux kill-session -t "=$g"; done\n` +
+    `tmux rename-session -t '=${from}' '${to}' || exit 1\n` +
+    'echo WA_OK)\n';
+}
+
+// Agents started from the app (fixed commands; nothing from the user reaches the shell).
+const AGENT_COMMANDS = {
+  claude: 'claude --dangerously-skip-permissions',
+  codex: 'codex --dangerously-bypass-approvals-and-sandbox',
+  shell: null,
+};
+
+// An agent's config folder under the account's home (registry.js checks the same): ~/.claude and ~/.codex
+// by default, another folder holds a second subscription account.
+const DEFAULT_DIRS = { claude: '.claude', codex: '.codex' };
+const DIR_ENV = { claude: 'CLAUDE_CONFIG_DIR', codex: 'CODEX_HOME' };
+const isConfigDir = (s) => typeof s === 'string' && /^\.[A-Za-z0-9._-]{1,40}$/.test(s) && !/^\.+$/.test(s);
+
+// 'CLAUDE_CONFIG_DIR="$HOME/.claude-2" ' for a folder other than the default, else ''. Never for the
+// default: CLAUDE_CONFIG_DIR even set to ~/.claude moves ~/.claude.json into it.
+function configEnv(kind, dir) {
+  if (!(kind in DIR_ENV)) throw new Error('unknown agent');
+  if (dir == null || dir === '' || dir === DEFAULT_DIRS[kind]) return '';
+  if (!isConfigDir(dir)) throw new Error('config folder is not a folder name under the home');
+  return `${DIR_ENV[kind]}="$HOME/${dir}" `;
+}
+
+// A new window in `dir` (the repo or a worktree) that types the agent command into its shell, so the
+// window stays as a shell after the agent exits. configDir: the config folder of the account to start with
+// (a second subscription), empty for the default. Prints WA_WIN=<index>. In a subshell: exit there must not
+// end the control channel's shell.
+// mainDir null: a tmux session with no project folder (one the user made, e.g. named after the account). The
+// window opens in the session's own start folder, and a session that is gone is not made again (WA_ERR=gone).
+function agentWindowScript(session, mainDir, dir, kind, configDir) {
+  if (!(kind in AGENT_COMMANDS)) throw new Error('unknown agent');
+  checkTarget(session);
+  if (mainDir == null) { if (dir != null) throw new Error('a folder needs the project folder'); } else {
+    for (const v of [mainDir, dir]) if (!isSafeName(v)) throw new Error('path has characters outside the safe set');
+  }
+  const cmd = AGENT_COMMANDS[kind] && configEnv(kind, configDir) + AGENT_COMMANDS[kind];
+  const ensure = mainDir == null ? `{ echo WA_ERR=gone; exit 1; }` : `tmux new-session -d -s '${session}' -n shell -c '${mainDir}'`;
+  let s = `(tmux has-session -t '=${session}' 2>/dev/null || ${ensure}\n` +
+    `w=$(tmux new-window -d -P -F '#{window_index}' -t '=${session}:' -n '${kind}' -c '${mainDir == null ? '#{session_path}' : dir}') || exit 1\n` +
+    `echo WA_WIN=$w\n`;
+  if (cmd) s += `tmux send-keys -t "=${session}:$w" -l '${cmd}' && tmux send-keys -t "=${session}:$w" Enter\n`;
+  return s + ')\n';
+}
+
+// 사용량 card click on a window whose pane is a plain shell: types that agent's fixed command (with the
+// account's config folder) into the window's active pane, only while that pane's shell sits at its prompt:
+// not in copy mode, a shell by name, run by this account (not a root shell of sudo -i / su), and itself the
+// terminal's foreground process group (no program, nested shell or su running in front of it). The pane is
+// named once by its id (%N) and every send-keys goes to that id, so a pane switch meanwhile cannot redirect
+// the keys. A half-typed line at the prompt is cleared first (C-e C-u). Prints WA_OK, or WA_ERR=busy
+// <command> / WA_ERR=user / WA_ERR=gone. In a subshell.
+const SHELLS = ['bash', 'zsh', 'sh', 'dash', 'fish', 'ksh', 'tcsh', 'csh', '-bash', '-zsh', '-sh'];
+function runHereScript(session, window, kind, configDir) {
+  if (!AGENT_COMMANDS[kind]) throw new Error('unknown agent');
+  const t = checkTarget(session, window);
+  const cmd = configEnv(kind, configDir) + AGENT_COMMANDS[kind];
+  return `(s=$(tmux display-message -p -t '${t}' '#{pane_id} #{pane_pid} #{pane_in_mode} #{pane_current_command}' 2>/dev/null) || { echo WA_ERR=gone; exit 0; }\n` +
+    'set -- $s; p=$1; pid=$2; mode=$3; c=$4\n' +
+    `case "$p" in %[0-9]*) ;; *) echo WA_ERR=gone; exit 0;; esac\n` +
+    `[ "$mode" = 0 ] || { echo "WA_ERR=busy copy-mode"; exit 0; }\n` +
+    `case "$c" in ${SHELLS.map((x) => `'${x}'`).join('|')}) ;; *) echo "WA_ERR=busy $c"; exit 0;; esac\n` +
+    'u=$(ps -o uid= -p "$pid" 2>/dev/null | tr -d " "); [ "$u" = "$(id -u)" ] || { echo WA_ERR=user; exit 0; }\n' +
+    'pg=$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d " "); tp=$(ps -o tpgid= -p "$pid" 2>/dev/null | tr -d " ")\n' +
+    '[ -n "$pg" ] && [ "$pg" = "$tp" ] || { echo "WA_ERR=busy $(ps -o comm= -p "$tp" 2>/dev/null || echo ?)"; exit 0; }\n' +
+    `tmux send-keys -t "$p" C-e C-u && tmux send-keys -t "$p" -l '${cmd}' && tmux send-keys -t "$p" Enter && echo WA_OK)\n`;
+}
+
+// notify.log line (server/toast-log.py): "Claude · name (#4s%12 base)<TAB>body" -> { app, session, window, event, pane, body }.
+// pane: the tmux pane id the hook ran in (newer hooks), else null.
+// window is null for lines from an older hook without the index. event: 'stop' (#4s, the turn ended),
+// 'prompt' (#4n, a question or permission prompt) or null (a hook without the kind: never auto-compacted).
+function parseNotifyLine(line) {
+  const tab = line.indexOf('\t');
+  if (tab < 0) return null;
+  const title = line.slice(0, tab);
+  const body = line.slice(tab + 1).replace(/\r$/, '');
+  const m = /^(Claude|Codex) · ([^ ]+)(?: \(#(\d+)(?:([sn])(%\d+)?)?)?/.exec(title);
+  if (!m) return null;
+  const event = m[4] === 's' ? 'stop' : m[4] === 'n' ? 'prompt' : null;
+  return { app: m[1], session: realSession(m[2]), window: m[3] ? Number(m[3]) : null, event, pane: m[5] || null, body };
+}
+
+// Same classes as Get-WaProbeError: 'hostkey', 'nokey', 'unreachable' or null, and 'expired': the account's
+// password must be changed first (a new account, an admin reset), which a key login without a terminal cannot.
+function classifySshError(stderr) {
+  const e = String(stderr || '');
+  if (/Password change required but no TTY available|Your password has expired|You are required to change your password immediately/i.test(e)) return 'expired';
+  if (/REMOTE HOST IDENTIFICATION HAS CHANGED|Host key verification failed/i.test(e)) return 'hostkey';
+  if (/Permission denied/i.test(e)) return 'nokey';
+  if (/Could not resolve|Connection refused|timed out|No route to host|Network is unreachable/i.test(e)) return 'unreachable';
+  return null;
+}
+
+// btop on the server: the configured path when it is there, else btop on PATH (apt and dnf put it in
+// /usr/bin), else the snap one (/snap/bin is not on a non-interactive ssh's PATH).
+function btopCommand(configured) {
+  const own = configured && isSafeName(configured) ? `[ -x '${configured}' ] && exec '${configured}'; ` : '';
+  return `${own}command -v btop >/dev/null 2>&1 && exec btop || exec /snap/bin/btop`;
+}
+
+// The grouped-session suffix of client id `id` (see groupName).
+const groupSuffix = (id) => `__wa${String(id).slice(0, 8)}`;
+
+module.exports = {
+  groupSuffix,
+  sshConfigPath,
+  renameWindowScript, killWindowScript,
+  isSafeName, isSafeHost, sshArgs, probeScript, parseProbe, projectsScript, parseProjects, parseProjectRoot, buildTree,
+  checkTarget, attachCommand, findClientScript, switchCommand, paneInfoCommand, splitPaneScript, killPaneCommand, isGroup, realSession, groupName, attachGroupCommand, groupSwitchScript, groupCleanupScript, selectWindowCommand, newWindowScript, agentWindowScript, runHereScript, AGENT_COMMANDS,
+  DEFAULT_DIRS, isConfigDir, configEnv,
+  isProjectName, newProjectScript, isFolderName, deleteProjectScript, killSessionScript, renameSessionScript,
+  parseNotifyLine, classifySshError, btopCommand,
+};
