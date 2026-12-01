@@ -11,7 +11,7 @@ Windows PC에서 Linux 작업 서버의 tmux 세션과 Claude Code·Codex를 한
 
 ## 준비물
 
-- 작업 서버: Ubuntu 22.04·24.04, Debian 12·13, RHEL·Rocky Linux·AlmaLinux 9 가운데 하나, sudo 권한, PC에서 SSH(22번)로 닿는 주소
+- 작업 서버: Ubuntu 22.04·24.04·26.04, Debian 12·13, RHEL·Rocky Linux·AlmaLinux 9 가운데 하나, sudo 권한, PC에서 SSH(22번)로 닿는 주소
 - PC: Windows 10 또는 11. OpenSSH 클라이언트가 필요합니다(최신 Windows에는 기본으로 들어 있고, 없으면 설정 > 앱 > 선택적 기능에서 켭니다).
 
 ## 1. 작업 서버 준비 (관리자, 한 번)

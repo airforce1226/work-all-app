@@ -81,7 +81,7 @@ test('a failing server command ends the upload instead of hanging', async () => 
   const big = path.join(root, 'big.bin');
   fs.writeFileSync(big, Buffer.alloc(4 * 1024 * 1024, 7));
   const started = Date.now();
-  await assert.rejects(files.upload(fakeSsh, profile, [big]), /File exists|Not a directory|exited/);
+  await assert.rejects(files.upload(fakeSsh, profile, [big]), /File exists|Already exists|Not a directory|exited/);
   assert.ok(Date.now() - started < 10000);
 });
 

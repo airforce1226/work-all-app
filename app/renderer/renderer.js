@@ -2,10 +2,10 @@
 // Terminal ids: 'tmux' (one client shared by every window), 'tmux-2'... (the own clients of further cells of a
 // split main area), 'btop', 'local', 'ssh-…' (saved sessions).
 'use strict';
-/* global Terminal, FitAddon, wa, askYesBox, WaAttention, memGuardSetup, memGuardBadge, openMemGuard, memGuardSettingsCard, opHostsView, WA_TERM_THEME, WA_THEMES, WA_THEME_DEFAULT, waTheme, WaLayout, el, load, save, errText, fmtSize, fmtTime, isAppMouse, resetClock, setupIme, setupSecret, setupLinks, docsView */
+/* global Terminal, FitAddon, wa, askYesBox, WaAttention, memGuardSetup, memGuardBadge, openMemGuard, memGuardSettingsCard, assistantSetup, assistantBadge, assistantChanged, openAssistant, opHostsView, WA_TERM_THEME, WA_THEMES, WA_THEME_DEFAULT, waTheme, WaLayout, el, load, save, errText, fmtSize, fmtTime, isAppMouse, resetClock, setupIme, setupSecret, setupLinks, docsView */
 
 const TOOL_LABELS = { btop: '서버 모니터링 (새 창)', local: '내 PC 터미널' };
-const SUB_LABELS = { notes: '메모', todo: '할 일', chat: '채팅', local: '내 PC 터미널', files: '파일', deploy: '배포', docs: 'MD', multi: '일괄 명령', tmuxhelp: '단축키 도움말', teamusage: '사용량 현황', audit: '접속·명령 기록', memguard: '서버 메모리', mr: '내 MR', alerts: '알림 기록' };
+const SUB_LABELS = { notes: '메모', todo: '할 일', chat: '채팅', local: '내 PC 터미널', files: '파일', deploy: '배포', docs: 'MD', multi: '일괄 명령', tmuxhelp: '단축키 도움말', teamusage: '사용량 현황', audit: '접속·명령 기록', memguard: '서버 메모리', assistant: '비서', mr: '내 MR', alerts: '알림 기록' };
 const STATUS_TEXT = {
   nokey: 'SSH 키가 등록되지 않았습니다. 설정 > 접속 > SSH 키 설정',
   hostkey: '서버의 호스트 키가 바뀌었거나 확인할 수 없습니다. known_hosts를 확인하세요.',
@@ -4044,6 +4044,8 @@ function render() {
     ...tools.filter((id) => server || id === 'local').map((id) => [id, row(on(id), [el('span', 'name', TOOL_LABELS[id] || id)], () => selectTool(id))]),
     ...(ready && server ? [['files', row(on('files'), [el('span', 'name', '파일 주고받기')], () => openFiles(), '서버로 보내기, ~/outbox·~/inbox·공유 폴더')]] : []),
     ...(ready ? [
+      ...(server ? [['assistant', row(on('assistant'), [el('span', 'name', '비서'), assistantBadge()], () => openAssistant(),
+        '내 프로젝트에서 하다 만 일: push 안 한 커밋, 오래 둔 변경, 머지 뒤 남은 작업 폴더, 오래 기다리는 AI')]] : []),
       ...(deployShown ? [['deploy', row(on('deploy'), [el('span', 'name', '배포 현황')], () => openDeploy(), 'GitLab 배포 가능 프로젝트, 미배포 변경, 파이프라인')]] : []),
       ...(deployShown || mrSt.connected ? [['mr', row(on('mr'), [el('span', 'name', '내 MR'), mrSt.unseen ? el('span', 'count', String(mrSt.unseen)) : null], () => openMr(),
         '내가 올린 MR과 병합 뒤 파이프라인 (읽기 전용). 끝나면 알림')]] : []),
@@ -4260,6 +4262,7 @@ function onTree(t) {
   if (!loaded) wa.shown(); // the first tree: the windows are there, the splash can go
   tree = t;
   loaded = true;
+  if (mode === 'tmux') assistantChanged(); // renderer/assistant.js: AI waiting long, names from the tree
   // A cell's client may have moved inside tmux (prefix s/n); follow it in its cell and the sidebar.
   let moved = false;
   for (const c of allCells()) {
@@ -4426,6 +4429,7 @@ async function main() {
   });
   setupUpdateButton();
   if (mode === 'tmux') memGuardSetup(); // renderer/memguard.js: the footer line, warnings, the 도구 row's count
+  if (mode === 'tmux') assistantSetup(); // renderer/assistant.js: 비서, the 도구 row's count
   // Restarted into a new build: what changed since the one this PC ran before.
   wa.updateNews().then((n) => { if (n) showChanges('새 버전으로 업데이트했습니다', n.items, `${buildLabel(n.from)} 버전 이후 달라진 점입니다.`, '닫은 뒤에도 설정 > 업데이트 > 업데이트 내역에서 다시 볼 수 있습니다.'); }).catch(() => {});
   if (info.ui && info.ui.fontSize) fontSize = info.ui.fontSize;
@@ -6945,11 +6949,11 @@ function setupNotes() {
   // The tabs that were open last time come back (terminals start fresh), the panel as it was.
   const openers = { notes: openNotes, todo: () => openTodo(), chat: () => openChat(), local: () => openSubTerm('local'),
     tmuxhelp: () => openTmuxHelp(), teamusage: () => openTeamUsage(), files: () => openFiles(), deploy: () => { if (deployShown) openDeploy(); else deployRestore = true; }, docs: () => openDocs(), multi: () => openMulti(), memguard: () => openMemGuard(),
-    mr: () => openMr(), alerts: () => openAlerts() };
+    assistant: () => openAssistant(), mr: () => openMr(), alerts: () => openAlerts() };
   const tabs = load('wa.subTabs', load('wa.notesOpen', false) ? ['notes'] : []);
   const active = load('wa.subActive', null);
   const wasOpen = load('wa.notesOpen', false);
-  Promise.all(tabs.filter((t) => openers[t] && (t !== 'local' || tools.includes(t)) && (mode === 'tmux' || !['chat', 'files', 'docs', 'tmuxhelp', 'teamusage', 'memguard', 'alerts'].includes(t)))
+  Promise.all(tabs.filter((t) => openers[t] && (t !== 'local' || tools.includes(t)) && (mode === 'tmux' || !['chat', 'files', 'docs', 'tmuxhelp', 'teamusage', 'memguard', 'assistant', 'alerts'].includes(t)))
     .map((t) => openers[t]())).then(() => {
     if (active && sub.open.has(active)) activateSub(active);
     if (!wasOpen && subShown()) showSubPanel(false);

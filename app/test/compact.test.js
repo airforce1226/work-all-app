@@ -4,6 +4,7 @@ const assert = require('node:assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { fakeAgent } = require('./fake-agent');
 const rmTree = require('./rmtree');
 const { execFileSync } = require('child_process');
 const c = require('../lib/compact');
@@ -83,10 +84,17 @@ function until(fn, ms = 8000) {
 }
 
 // pid of the fake claude in a window: the pane process itself, or its child when a shell runs it.
+// The pane's claude: its own process once that has become claude (right after new-window it may still be
+// tmux's fork), else its first child. Waits up to 5 s for either.
 function claudePid(target) {
   const pid = tmux('display', '-p', '-t', target, '#{pane_pid}').trim();
-  if (fs.readFileSync(`/proc/${pid}/comm`, 'utf8').trim() === 'claude') return pid;
-  return fs.readFileSync(`/proc/${pid}/task/${pid}/children`, 'utf8').trim().split(/\s+/)[0];
+  for (let i = 0; i < 100; i++) {
+    if (fs.readFileSync(`/proc/${pid}/comm`, 'utf8').trim() === 'claude') return pid;
+    const child = fs.readFileSync(`/proc/${pid}/task/${pid}/children`, 'utf8').trim().split(/\s+/)[0];
+    if (child) return child;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+  }
+  throw new Error(`no claude in ${target}`);
 }
 
 const line = (o) => JSON.stringify(o) + '\n';
@@ -96,7 +104,7 @@ const assistant = (used, extra = {}) => line({ type: 'assistant', ...extra,
 test('a finished turn over the threshold gets /compact; a prompt, a waiting prompt or a small context does not', async (t) => {
   for (const d of ['tmux', 'bin', '.claude/sessions', '.claude/projects/-h-proj', 'project/proj/.omc/state']) fs.mkdirSync(path.join(home, d), { recursive: true });
   fs.mkdirSync(path.dirname(sock), { recursive: true, mode: 0o700 });
-  fs.copyFileSync('/bin/sleep', path.join(home, 'bin', 'claude')); // pane_current_command = claude
+  fakeAgent(path.join(home, 'bin', 'claude')); // pane_current_command = claude
   process.env.WA_TEST_HOME = home;
   const dir = path.join(home, 'project', 'proj');
 

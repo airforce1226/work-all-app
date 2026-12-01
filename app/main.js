@@ -146,6 +146,7 @@ function startHub() {
     last.status = s;
     send('wa:status', s);
     if (s.ok) probeDocker(hub);
+    if (s.ok && assist.first !== hub) { assist.first = hub; setTimeout(runAssistant, 3000); } // 비서: the first read, once per connection
     if (!s.ok && s.error === 'nokey') repairKey(hub.profile); // the next poll connects with the key
   });
   // btop lives in its own window; everything else in the main one.
@@ -290,8 +291,10 @@ function createWindow() {
     backgroundColor: '#1e1e1e', show: false, icon: path.join(__dirname, 'assets', 'work-all.ico'),
     title: 'work-all', webPreferences: webPreferences(path.join(__dirname, 'preload.js')),
   });
+  require('./lib/winplace').placeAgain(win, b); // a monitor with another scale: the size right (lib/winplace.js)
   // Opens where it was closed: normal bounds plus the maximized state.
-  win.on('close', () => { try { saveUi({ mainBounds: { ...win.getNormalBounds(), maximized: win.isMaximized() } }); } catch { /* closing */ } });
+  // The btop windows too: they close after this one, while the app quits, and are not written then.
+  win.on('close', () => { try { saveUi({ mainBounds: { ...require('./lib/winplace').windowPlace(win), maximized: win.isMaximized() } }); saveBtopWindows(); } catch { /* closing */ } });
   Menu.setApplicationMenu(null);
   if (firstRunTest) win.on('page-title-updated', (e, t) => { e.preventDefault(); win.setTitle(`${t} (처음 화면 시험)`); });
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
@@ -338,7 +341,7 @@ function openBtopWindow(from, restore) {
   let want = restore ? restore.server : null;
   if (from) {
     // 30 px down and right of the sender; back to the display's top left once that would leave the screen.
-    const f = from.getNormalBounds();
+    const f = require('./lib/winplace').windowPlace(from);
     const a = screen.getDisplayMatching(f).workArea;
     b = { x: f.x + 30, y: f.y + 30, width: Math.min(f.width, a.width), height: Math.min(f.height, a.height) };
     if (b.x + b.width > a.x + a.width || b.y + b.height > a.y + a.height) { b.x = a.x; b.y = a.y; }
@@ -349,20 +352,33 @@ function openBtopWindow(from, restore) {
     ...b, minWidth: 400, minHeight: 250, backgroundColor: '#1e1e1e', title: `서버 모니터링 · ${hub.profile.name}`,
     autoHideMenuBar: true, webPreferences: webPreferences(path.join(__dirname, 'preload.js')),
   });
+  require('./lib/winplace').placeAgain(w, b); // a monitor with another scale: the size right (lib/winplace.js)
   const id = w.webContents.id; // webContents is gone by 'closed'
-  btops.set(id, { win: w, pty: null, size: { cols: 100, rows: 30 }, server: null, want, timer: null });
+  btops.set(id, { win: w, pty: null, size: { cols: 100, rows: 30 }, server: null, want, timer: null, place: null });
   w.setMenu(null);
   w.loadFile(path.join(__dirname, 'renderer', 'btop.html'));
   w.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   w.webContents.on('will-navigate', (e) => e.preventDefault());
   if (restore && restore.maximized && visibleBounds(restore.bounds)) w.maximize();
-  const keep = () => saveBtopWindows(!w.isDestroyed() && !w.isMinimized() ? { btopBounds: w.getBounds() } : {});
-  w.on('resized', keep);
-  w.on('moved', keep);
+  // The place while shown (lib/winplace.js): a snapped window's own, not its restore rectangle.
+  // Kept on every move and resize, half a second after the last: 'moved' and 'resized' come only at the end of a drag
+  // with the mouse, never for Win+arrow or a Snap layout, so a snapped window's place was never written.
+  let placeTimer = null;
+  const keep = () => {
+    placeTimer = null;
+    if (w.isDestroyed() || !btops.has(id)) return;
+    const shown = !w.isMinimized() && !w.isMaximized() && !w.isFullScreen();
+    if (shown) btops.get(id).place = w.getBounds();
+    saveBtopWindows(shown ? { btopBounds: w.getBounds() } : {});
+  };
+  const keepSoon = () => { clearTimeout(placeTimer); placeTimer = setTimeout(keep, 500); };
+  w.on('move', keepSoon);
+  w.on('resize', keepSoon);
   w.on('maximize', () => saveBtopWindows());
   w.on('unmaximize', () => saveBtopWindows());
+  w.once('ready-to-show', () => { if (restore) log(`btop window restored: saved ${JSON.stringify(restore.bounds)} now ${JSON.stringify(w.getBounds())}`); });
   w.on('query-session-end', () => { quitting = true; }); // Windows logging off closes the windows, no app.quit
-  w.on('closed', () => { stopBtop(id); btops.delete(id); saveBtopWindows(); });
+  w.on('closed', () => { clearTimeout(placeTimer); stopBtop(id); btops.delete(id); saveBtopWindows(); });
   saveBtopWindows();
 }
 
@@ -379,7 +395,7 @@ function saveBtopWindows(extra = {}) {
   for (const b of btops.values()) {
     if (b.win.isDestroyed()) continue;
     const server = b.server || b.want;
-    if (server) list.push({ server, bounds: b.win.getNormalBounds(), maximized: b.win.isMaximized() });
+    if (server) list.push({ server, bounds: require('./lib/winplace').windowPlace(b.win, b.place), maximized: b.win.isMaximized() });
   }
   try { saveUi({ ...extra, btopWindows: list }); } catch (err) { log(`btop windows not saved: ${err.message}`); }
 }
@@ -2372,6 +2388,75 @@ ipcMain.handle('wa:memguard-kill', async (_e, pid, start, sum) => {
   return r;
 });
 
+// 비서 (lib/assistant.js), step 1: what the user's checkouts under ~/project leave undone, read every 5 minutes over an
+// ssh of its own while the app runs (tmux mode, connected), and once at the first good status. Read only. A warning
+// that was not there at the previous read is a Windows notification, once per key; the first read after connecting
+// is only remembered.
+const assist = { hub: null, first: null, snap: null, at: 0, error: null, known: null, reading: null };
+let assistTimer = null;
+function assistPublic() {
+  const A = require('./lib/assistant');
+  const s = assist.hub === hub ? assist.snap : null;
+  return { at: s ? assist.at : 0, error: assist.error, host: hub ? hub.profile.ssh.host : '', root: s ? s.root : '', partial: !!(s && s.partial),
+    checkouts: s ? s.checkouts.length : 0, findings: s ? A.findings(s) : [], connected: !!(hub && last.status && last.status.ok) };
+}
+function assistNotify(fresh) {
+  log(`assistant: ${fresh.length} new: ${fresh.map((f) => f.kind).join(', ')}`);
+  if (!hub || (hub.profile.notify && hub.profile.notify.enabled === false) || !Notification.isSupported()) return;
+  const name = (f) => String(f.dir || '').replace(/\/+$/, '').split('/').pop();
+  const n = new Notification({ title: `비서: 확인할 작업 ${fresh.length}건`,
+    body: `${fresh.slice(0, 3).map((f) => `${name(f)} · ${f.title}`).join('\n')}${fresh.length > 3 ? `\n외 ${fresh.length - 3}건` : ''}\n누르면 비서를 엽니다`.slice(0, 300) });
+  toasts.add(n);
+  n.on('close', () => toasts.delete(n));
+  n.on('click', () => {
+    toasts.delete(n);
+    if (!win) return;
+    if (win.isMinimized()) win.restore();
+    win.focus();
+    send('wa:assistant-open');
+  });
+  n.show();
+}
+function readAssistant() {
+  if (!hub || userMode() !== 'tmux' || !last.status || !last.status.ok) return Promise.resolve(null);
+  if (assist.reading) return assist.reading;
+  const A = require('./lib/assistant');
+  const h = hub;
+  if (assist.hub !== h) Object.assign(assist, { hub: h, snap: null, at: 0, error: null, known: null });
+  const reading = (async () => {
+    let snap;
+    try { snap = A.parse(await runOn(serverOf('main'), A.script(), 60000)); } catch (err) {
+      if (hub === h) { assist.error = err.message; send('wa:assistant', assistPublic()); }
+      return null;
+    }
+    if (hub !== h) return null;
+    const warn = A.findings(snap).filter((f) => f.level === 'warn');
+    const fresh = assist.known ? warn.filter((f) => !assist.known.has(f.key)) : [];
+    // A folder this read did not reach (cut short) or could not read keeps its keys; a folder that is gone drops them.
+    const read = new Set(snap.checkouts.filter((c) => !c.error && !c.prunable).map((c) => c.dir));
+    const failed = new Set(snap.checkouts.filter((c) => c.error).map((c) => c.dir));
+    const known = new Map(warn.map((f) => [f.key, f.dir]));
+    for (const [k, dir] of assist.known || []) if (!known.has(k) && (failed.has(dir) || (snap.partial && !read.has(dir)))) known.set(k, dir);
+    Object.assign(assist, { snap, at: Date.now(), error: null, known });
+    send('wa:assistant', assistPublic());
+    if (fresh.length) assistNotify(fresh);
+    return assistPublic();
+  })().finally(() => { if (assist.reading === reading) assist.reading = null; });
+  assist.reading = reading;
+  return reading;
+}
+const runAssistant = () => readAssistant().catch((err) => log(`assistant: ${err.message}`));
+function startAssistant() {
+  if (assistTimer) return;
+  setTimeout(runAssistant, 15000);
+  assistTimer = setInterval(runAssistant, require('./lib/assistant').INTERVAL_MS);
+}
+ipcMain.handle('wa:assistant-get', async (_e, fresh) => {
+  if (userMode() !== 'tmux') return assistPublic();
+  if (fresh || assist.hub !== hub || !assist.snap) await readAssistant();
+  return assistPublic();
+});
+
 ipcMain.handle('wa:agent-status', async () => {
   tmuxOnly();
   const accounts = require('./lib/accounts');
@@ -3911,6 +3996,7 @@ async function start() {
   if (hub) startChat();
   startRequestChecks();
   startMemGuard();
+  startAssistant();
   if (hub && userMode() === 'tmux' && enabledTools().includes('btop') && hub.profile.btopAtStart !== false) win.once('ready-to-show', () => restoreBtopWindows());
   startUpdateChecks();
 }

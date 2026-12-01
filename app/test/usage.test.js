@@ -4,6 +4,7 @@ const assert = require('node:assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { fakeAgent } = require('./fake-agent');
 const usage = require('../lib/usage');
 const { ControlChannel } = require('../lib/control');
 const remote = require('../lib/remote');
@@ -74,31 +75,31 @@ test('usage counts running claude/codex per config folder and reads OMC auth err
   const xdir = `.codex-t${tag}`;
   const procs = [];
   t.after(() => { for (const p of procs) { try { process.kill(-p.pid, 'SIGKILL'); } catch { /* gone */ } } });
+  const agent = fakeAgent(path.join(home, 'stand-in')); // run under the argv0 each start names
   const start = (cmd, args, argv0, env) => {
     const p = spawn(cmd, args, { argv0, cwd: home, env: { PATH: process.env.PATH, ...env }, detached: true, stdio: 'ignore' });
     procs.push(p);
   };
-  for (const f of ['auth', 'app-server', 'login']) fs.writeFileSync(path.join(home, f), '');
   // Two sessions of the second Claude folder (one with a trailing slash), a `claude auth` read that is not one.
-  start('sleep', ['30'], 'claude', { CLAUDE_CONFIG_DIR: path.join(home, cdir) });
+  start(agent, ['30'], 'claude', { CLAUDE_CONFIG_DIR: path.join(home, cdir) });
   const versions = path.join(home, '.local', 'share', 'claude', 'versions');
   fs.mkdirSync(versions, { recursive: true });
-  fs.copyFileSync('/bin/sleep', path.join(versions, '9.9.9')); // the native binary, known by its file
+  fakeAgent(path.join(versions, '9.9.9')); // the native binary, known by its file
   start(path.join(versions, '9.9.9'), ['30'], undefined, { CLAUDE_CONFIG_DIR: path.join(home, cdir) + '/' });
-  start('tail', ['auth', '-f'], 'claude', { CLAUDE_CONFIG_DIR: path.join(home, cdir) }); // argv: claude auth -f
+  start(agent, ['auth', '-f'], 'claude', { CLAUDE_CONFIG_DIR: path.join(home, cdir) }); // argv: claude auth -f
   // A symlinked folder counts under its name in home; a folder of the same name elsewhere does not.
   const ldir = `.claude-l${tag}`;
   fs.mkdirSync(path.join(home, 'real-l'));
   fs.symlinkSync(path.join(home, 'real-l'), path.join(home, ldir));
-  start('sleep', ['30'], 'claude', { CLAUDE_CONFIG_DIR: path.join(home, 'real-l') });
+  start(agent, ['30'], 'claude', { CLAUDE_CONFIG_DIR: path.join(home, 'real-l') });
   fs.mkdirSync(path.join(home, 'elsewhere', cdir), { recursive: true });
-  start('sleep', ['30'], 'claude', { CLAUDE_CONFIG_DIR: path.join(home, 'elsewhere', cdir) });
+  start(agent, ['30'], 'claude', { CLAUDE_CONFIG_DIR: path.join(home, 'elsewhere', cdir) });
   // Codex through node: node .../bin/codex and its native child are one session; the daemon and a login are none.
   fs.mkdirSync(path.join(home, 'bin'));
-  fs.writeFileSync(path.join(home, 'bin', 'codex'), "require('child_process').spawn('sleep', ['30'], { argv0: '/v/codex/codex', stdio: 'ignore' }); setTimeout(() => {}, 30000);\n");
+  fs.writeFileSync(path.join(home, 'bin', 'codex'), `require('child_process').spawn(${JSON.stringify(agent)}, ['30'], { argv0: '/v/codex/codex', stdio: 'ignore' }); setTimeout(() => {}, 30000);\n`);
   start(process.execPath, [path.join(home, 'bin', 'codex')], undefined, { CODEX_HOME: path.join(home, xdir) });
-  start('tail', ['app-server', '-f'], 'codex', { CODEX_HOME: path.join(home, xdir) });
-  start('tail', ['login', '-f'], 'codex', { CODEX_HOME: path.join(home, xdir) });
+  start(agent, ['app-server', '-f'], 'codex', { CODEX_HOME: path.join(home, xdir) });
+  start(agent, ['login', '-f'], 'codex', { CODEX_HOME: path.join(home, xdir) });
 
   const omc = (dir, body) => {
     const d = path.join(home, dir, 'plugins', 'oh-my-claudecode');

@@ -5,6 +5,7 @@ const assert = require('node:assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { fakeAgent } = require('./fake-agent');
 const rmTree = require('./rmtree');
 const { execFileSync } = require('child_process');
 const { Hub } = require('../lib/hub');
@@ -44,7 +45,7 @@ test('hub groups windows by project, switches windows, opens worktrees and reads
   for (const d of ['tmux', 'bin', '.claude', 'project']) fs.mkdirSync(path.join(home, d), { recursive: true });
   fs.mkdirSync(path.dirname(sock), { recursive: true, mode: 0o700 });
   fs.mkdirSync(path.join(home, 'sleeper'));
-  fs.copyFileSync('/bin/sleep', path.join(home, 'sleeper', 'claude')); // pane_current_command = claude
+  fakeAgent(path.join(home, 'sleeper', 'claude')); // pane_current_command = claude
   // Commands typed into new windows find these stubs (~/bin comes first on fake-ssh's PATH), never a real
   // claude/codex (logins, sessions) of this host.
   for (const k of ['claude', 'codex']) {

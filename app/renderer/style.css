@@ -1408,3 +1408,14 @@ pre.term-out .cmd-none { color: #8a8a8a; }
 #ssh-sessions .row.ses-folder.drop-into { background: rgba(55, 148, 255, .25); box-shadow: inset 0 0 0 1px #3794ff; }
 #ssh-sessions.drop-into, #ssh-head.drop-into { box-shadow: inset 0 0 0 1px #3794ff; }
 .page .acc-fresh { display: flex; align-items: center; gap: 6px; margin: 6px 0 4px; font-size: 12px; }
+.page.assistant .as-status { margin-bottom: 10px; white-space: pre-line; }
+.page.assistant .as-empty { margin: 12px 0; }
+.page.assistant .as-h { font-size: 13px; color: #fff; margin: 14px 0 4px; }
+.page.assistant .as-row { display: flex; align-items: center; gap: 8px; padding: 3px 4px; border-radius: 4px; white-space: nowrap; }
+.page.assistant .as-row:hover { background: rgba(255, 255, 255, .04); }
+.page.assistant .as-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--muted, #8b949e); }
+.page.assistant .as-warn .as-dot { background: var(--wait); }
+.page.assistant .as-title { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; }
+.page.assistant .as-where { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 12px; }
+.page.assistant .as-row button.mini { flex: none; }
+.page.assistant .more { margin-top: 14px; }

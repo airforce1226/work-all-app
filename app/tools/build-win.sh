@@ -105,9 +105,11 @@ if [ -n "$NOTES_AT" ]; then
   UNNOTED=$(git log --no-merges --since="@$((NOTES_AT + 1))" --format='%h %s' -- . | grep -E '^[0-9a-f]+ (feat|fix|perf)(\([^)]*\))?!?:' | cut -c1-100 || true)
   [ -z "$UNNOTED" ] || printf 'warning: release-notes.json has no note for these (users will not see them):\n%s\n' "$UNNOTED"
 fi
-# Every file the app loads from its own folder (require('./...'), path.join(__dirname, ...)) must be staged.
+# Every file the app loads from its own folder (require('./...'), path.join(__dirname, ...)) must be staged,
+# except the site files only a build host's tools/site gives (a public build has neither; the app reads them in a try).
 node -e '
 const fs = require("fs"), path = require("path"), stage = process.argv[1];
+const optional = new Set(["site/edition.json", "site/update.json"]);
 const missing = [];
 for (const f of ["main.js", "boot.js", ...fs.readdirSync("lib").map((x) => "lib/" + x)]) {
   const src = fs.readFileSync(f, "utf8"), dir = path.dirname(f);
@@ -117,6 +119,7 @@ for (const f of ["main.js", "boot.js", ...fs.readdirSync("lib").map((x) => "lib/
   }
   for (const m of src.matchAll(/path\.join\(__dirname, ((?:\x27[^\x27]+\x27(?:, )?)+)\)/g)) {
     const parts = [...m[1].matchAll(/\x27([^\x27]+)\x27/g)].map((x) => x[1]);
+    if (optional.has(path.join(dir, ...parts))) continue;
     if (!fs.existsSync(path.join(stage, dir, ...parts))) missing.push(f + " -> " + parts.join("/"));
   }
 }

@@ -639,9 +639,17 @@ class Hub extends EventEmitter {
     const r = await this.control.run(remote.newWindowScript(pr.session, pr.main, dir, wt.label));
     const m = /WA_WIN=(\d+)/.exec(r.out);
     if (!m) throw new Error('new-window failed: ' + r.out.trim());
-    await this.refresh();
-    await this.selectWindow(pr.session, Number(m[1]), id);
-    return { session: pr.session, window: Number(m[1]) };
+    const win = Number(m[1]);
+    // The tree links a worktree to its window by the panes' folder, which tmux can read only once the shell
+    // runs: refresh until the link shows (about 1 s at most), or the next click would open a second window.
+    for (let i = 0; i < 10; i++) {
+      await this.refresh();
+      const p = (this.tree || []).find((x) => x.session === pr.session);
+      if (p && p.worktrees.some((w) => w.dir === dir && w.window === win)) break;
+      await new Promise((res) => setTimeout(res, 100));
+    }
+    await this.selectWindow(pr.session, win, id);
+    return { session: pr.session, window: win };
   }
 
   noteAwaiting(entry) {

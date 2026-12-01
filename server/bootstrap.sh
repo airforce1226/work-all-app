@@ -63,7 +63,7 @@ usage() {
                              (새 계정은 처음에 관리자가 받은 처음 비밀번호로 로그인)
   --replace-tmux-conf        직접 만든 /etc/tmux.conf와 /usr/local/bin/work도 바꿉니다(.bak-<시각>으로 백업)
   --force                    지원하지 않는 OS에서도 진행하고(패키지 설치는 건너뜀), 설치된 것보다 오래된 묶음도 설치합니다
-지원 OS: Ubuntu 22.04·24.04, Debian 12·13, RHEL·Rocky Linux·AlmaLinux 9
+지원 OS: Ubuntu 22.04·24.04·26.04, Debian 12·13, RHEL·Rocky Linux·AlmaLinux 9
 EOF
 }
 die_usage() { echo "!! $1" >&2; echo "도움말: bash $SELF --help" >&2; exit 2; }
@@ -276,7 +276,7 @@ check() {
   if [ -r "$OS_RELEASE" ]; then
     v="$(osr ID) $(osr VERSION_ID)"
     case "$v" in
-      "ubuntu 22.04"|"ubuntu 24.04"|"debian 12"|"debian 13"|"rhel 9"*|"rocky 9"*|"almalinux 9"*) item 있음 OS "$v (지원)" ;;
+      "ubuntu 22.04"|"ubuntu 24.04"|"ubuntu 26.04"|"debian 12"|"debian 13"|"rhel 9"*|"rocky 9"*|"almalinux 9"*) item 있음 OS "$v (지원)" ;;
       *) item 경고 OS "$v (지원하지 않는 OS)" ;;
     esac
   else item 경고 OS "$OS_RELEASE를 읽지 못했습니다"; fi
@@ -386,7 +386,7 @@ OS_ID=$(osr ID) OS_VER=$(osr VERSION_ID) OS_LIKE=$(osr ID_LIKE) OS_NAME=$(osr PR
 OS_NAME=${OS_NAME:-$OS_ID $OS_VER}
 FAMILY=''
 case "$OS_ID:$OS_VER" in
-  ubuntu:22.04|ubuntu:24.04|debian:12|debian:13) FAMILY=debian ;;
+  ubuntu:22.04|ubuntu:24.04|ubuntu:26.04|debian:12|debian:13) FAMILY=debian ;;
   rhel:9|rhel:9.*|rocky:9|rocky:9.*|almalinux:9|almalinux:9.*) FAMILY=rhel ;;
 esac
 LIKE=$FAMILY
@@ -400,7 +400,7 @@ SSH_SVC=sshd
 [ "$LIKE" != debian ] || SSH_SVC=ssh
 note "OS: $OS_NAME"
 if [ -z "$FAMILY" ]; then
-  [ -n "$FORCE" ] || fail "" "" "지원하지 않는 OS입니다: $OS_NAME. 지원: Ubuntu 22.04·24.04, Debian 12·13, RHEL·Rocky Linux·AlmaLinux 9. 그래도 진행하려면 --force를 붙이세요(패키지 설치는 건너뜀)."
+  [ -n "$FORCE" ] || fail "" "" "지원하지 않는 OS입니다: $OS_NAME. 지원: Ubuntu 22.04·24.04·26.04, Debian 12·13, RHEL·Rocky Linux·AlmaLinux 9. 그래도 진행하려면 --force를 붙이세요(패키지 설치는 건너뜀)."
   warn "지원하지 않는 OS($OS_NAME)지만 --force로 진행합니다"
 fi
 [ -n "$HAVE_SYSTEMD" ] || warn "systemd가 돌지 않습니다(컨테이너 등). 타이머(sweep, 사용량 수집)는 설치하지 않습니다"

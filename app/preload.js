@@ -214,6 +214,9 @@ contextBridge.exposeInMainWorld('wa', {
   memGuardKill: (pid, start, sum) => ipcRenderer.invoke('wa:memguard-kill', Number(pid), Number(start), String(sum)),
   onMemGuard: (fn) => on('wa:memguard', fn),
   onMemGuardOpen: (fn) => on('wa:memguard-open', fn),
+  assistantGet: (fresh) => ipcRenderer.invoke('wa:assistant-get', !!fresh), // 비서 (lib/assistant.js), read only
+  onAssistant: (fn) => on('wa:assistant', fn),
+  onAssistantOpen: (fn) => on('wa:assistant-open', fn),
   // 내 MR (lib/mrwatch.js): the watched MRs and pipelines, read-only; 'wa:mr' pushes the state.
   mrState: () => ipcRenderer.invoke('wa:mr-state'),
   mrSeen: () => ipcRenderer.invoke('wa:mr-seen'),

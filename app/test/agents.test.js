@@ -5,6 +5,7 @@ const assert = require('node:assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { fakeAgent } = require('./fake-agent');
 const rmTree = require('./rmtree');
 const { execFileSync } = require('child_process');
 const agents = require('../lib/agents');
@@ -216,8 +217,7 @@ test('SCRIPT finds the agent of each pane, its config folder and that folder\'s 
 
   const fake = path.join(home, 'fake');
   fs.mkdirSync(fake);
-  for (const k of ['claude', 'codex']) fs.copyFileSync('/bin/sleep', path.join(fake, k)); // argv0 claude / codex
-  for (const f of ['auth', 'login', 'app-server']) fs.writeFileSync(path.join(home, f), '');
+  for (const k of ['claude', 'codex']) fakeAgent(path.join(fake, k)); // argv0 claude / codex
   // Codex through node (node .../codex.js) with an API key login.
   fs.mkdirSync(path.join(home, 'lib'));
   fs.writeFileSync(path.join(home, 'lib', 'codex.js'), 'setTimeout(() => {}, 60000);\n');
@@ -241,12 +241,12 @@ test('SCRIPT finds the agent of each pane, its config folder and that folder\'s 
   tmux('new-window', '-d', '-t', 'proj:1', pane(`CLAUDE_CONFIG_DIR=${home}/.claude-2/ ${fake}/claude 60`));
   tmux('split-window', '-d', '-t', 'proj:1', pane(`CODEX_HOME=${home}/.codex-x ${fake}/codex 60`));
   tmux('new-window', '-d', '-t', 'proj:2', pane('sleep 60')); // a shell's own command: no agent
-  tmux('new-window', '-d', '-t', 'proj:3', pane('exec -a claude tail auth -f')); // claude auth: not a session
+  tmux('new-window', '-d', '-t', 'proj:3', pane(`${fake}/claude auth -f`)); // claude auth: not a session
   tmux('new-window', '-d', '-t', 'proj:4', pane(`CLAUDE_CONFIG_DIR=${home}/elsewhere/.claude-9 ${fake}/claude 60`));
   tmux('new-window', '-d', '-t', 'proj:5', pane(`CLAUDE_CONFIG_DIR=${home}/.claude-3 ${fake}/claude 60`));
   tmux('new-window', '-d', '-t', 'proj:6', pane(`CODEX_HOME=${home}/.codex-k ${process.execPath} ${home}/lib/codex.js`));
-  tmux('new-window', '-d', '-t', 'proj:7', pane('exec -a codex tail login -f')); // codex login: not a session
-  tmux('new-window', '-d', '-t', 'proj:8', pane('exec -a codex tail app-server -f')); // Codex's daemon: neither
+  tmux('new-window', '-d', '-t', 'proj:7', pane(`${fake}/codex login -f`)); // codex login: not a session
+  tmux('new-window', '-d', '-t', 'proj:8', pane(`${fake}/codex app-server -f`)); // Codex's daemon: neither
   tmux('new-window', '-d', '-t', 'proj:9', pane(`CLAUDE_CONFIG_DIR=${home}/.claude ${fake}/claude 60`));
   tmux('new-session', '-d', '-t', 'proj', '-s', 'proj__wa0123abcd'); // another cell's group: left out
 

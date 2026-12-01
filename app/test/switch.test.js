@@ -6,6 +6,7 @@ const assert = require('node:assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { fakeAgent } = require('./fake-agent');
 const rmTree = require('./rmtree');
 const { execFileSync } = require('child_process');
 const sw = require('../lib/switch');
@@ -205,7 +206,7 @@ test('a switch types /exit, copies the conversation once Claude is gone and star
   for (const d of ['bin', 'stub', 'stub2', '.claude', '.claude-2', '.claude-3']) fs.mkdirSync(H(d));
   fs.copyFileSync(fs.realpathSync(execFileSync('sh', ['-c', 'command -v python3'], { encoding: 'utf8' }).trim()), H('stub', 'claude'));
   fs.chmodSync(H('stub', 'claude'), 0o755);
-  fs.copyFileSync('/bin/sleep', H('stub2', 'claude')); // another "claude" under the shell, in the background
+  fakeAgent(H('stub2', 'claude')); // another "claude" under the shell, in the background
   fs.writeFileSync(H('stub', 'stub.py'), STUB);
   fs.writeFileSync(H('bin', 'claude'), `#!/bin/sh\nexec "${home}/stub/claude" "${home}/stub/stub.py" "$@"\n`, { mode: 0o755 });
   for (const d of ['.claude', '.claude-2']) fs.writeFileSync(H(d, '.credentials.json'), '{}');

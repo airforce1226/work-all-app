@@ -100,7 +100,7 @@ sha256sum -c --ignore-missing SHA256SUMS && tar xzf work-all-server.tar.gz
 sudo bash work-all-server/bootstrap.sh --admin <관리자 계정>
 ```
 
-- 지원 OS: Ubuntu 22.04·24.04, Debian 12·13, RHEL·Rocky Linux·AlmaLinux 9. 다른 OS는 `--force`로 진행하고 패키지는 직접 설치합니다.
+- 지원 OS: Ubuntu 22.04·24.04·26.04, Debian 12·13, RHEL·Rocky Linux·AlmaLinux 9. 다른 OS는 `--force`로 진행하고 패키지는 직접 설치합니다.
 - 12단계로 진행합니다. 패키지(tmux, git, curl, python3, btop은 선택이고 RHEL 계열은 EPEL에서 받음), 그룹(workshare, wa-user, wa-admin), `/srv/share`·`/srv/work-all`, `/etc/tmux.conf`와 `/usr/local/bin/work`, agent 템플릿과 알림 훅, 관리자 계정(없으면 만들고 비밀번호를 물음), `install-admin.sh`, `install-usage.sh`, SSH 비밀번호 로그인 확인, SELinux 라벨 순서입니다. 끝나면 결과 요약과 다음 할 일(PC에 work-all 설치, 관리자 계정으로 접속, 설정 > 계정 관리에서 계정 생성)을 보여 줍니다.
 - 옵션: `--shared-login <이메일>`(사용량 현황의 공용 AI 로그인, 여러 번 가능), `--allow-password-login`(꺼져 있으면 `sshd_config.d/01-work-all.conf`의 `Match Group wa-user,wa-admin` 블록으로 work-all 계정에만 켬. 다른 계정은 그대로이고, `sshd -t`와 `sshd -T -C`로 확인한 뒤 sshd를 다시 읽게 합니다. 새 계정은 처음에 계정 관리에서 받은 처음 비밀번호로 로그인합니다), `--replace-tmux-conf`(`# managed by work-all` 줄이 없는 직접 만든 tmux.conf·work도 `.bak-<시각>`으로 백업하고 바꿈), `--force`(지원하지 않는 OS, 설치된 것보다 오래된 묶음).
 - 다시 실행하면 업데이트입니다. 새 묶음으로 같은 명령을 실행하면 도구·템플릿·훅·tmux 설정이 바뀌고, 이미 된 단계는 `-- 있어서 건너뜀`으로 넘어갑니다. 계정과 홈의 데이터는 건드리지 않습니다. 중간에 실패하면 어느 단계의 어떤 명령이 왜 실패했는지와 해결 방법을 보여 주고, 고친 뒤 같은 명령을 다시 실행하면 이어서 합니다. 기록은 `/var/log/work-all-bootstrap.log`에 남습니다.

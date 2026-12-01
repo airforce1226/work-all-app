@@ -196,6 +196,14 @@ test('Ubuntu 24.04: the steps in order, apt with needrestart in list mode, ssh r
   assert.match(r.out, /기록: /);
 });
 
+test('Ubuntu 26.04 is supported: apt as on 24.04, no --force needed', (t) => {
+  const s = setup(t, { os: 'ID=ubuntu\nVERSION_ID="26.04"\nPRETTY_NAME="Ubuntu 26.04.1 LTS"\n' });
+  const r = s.run(['--admin', 'opsadm']);
+  assert.strictEqual(r.code, 0, r.all);
+  assert.doesNotMatch(r.err, /지원하지 않는 OS/);
+  assert.ok(r.dry.includes('env NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get install -y tmux git curl python3 ca-certificates xz-utils'), r.dry.join('\n'));
+});
+
 test('Rocky 9: dnf, btop from EPEL, sshd as the service, SELinux labels restored', (t) => {
   const s = setup(t, { os: 'ID="rocky"\nID_LIKE="rhel centos fedora"\nVERSION_ID="9.5"\nPRETTY_NAME="Rocky Linux 9.5 (Blue Onyx)"\n' });
   const r = s.run(['--admin', 'opsadm', '--allow-password-login'], { FAKE_SSH_PW: 'no', FAKE_SSH_MATCH: 'no yes', FAKE_SELINUX: '0', FAKE_PKGS: 'git' });

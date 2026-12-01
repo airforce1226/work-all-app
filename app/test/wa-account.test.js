@@ -82,13 +82,18 @@ const homes = path.join(tmp, 'home');
 fs.mkdirSync(path.join(homes, 'kimtest'), { recursive: true });
 fs.writeFileSync(path.join(homes, 'kimtest', 'data'), Buffer.alloc(200 * 1024));
 const fake = {
-  WA_ACCOUNT_DRY_USERS: `kimtest:1500:kimtest,workshare,wa-user:${homes}/kimtest\nghost:1501::${homes}/ghost\n`,
+  WA_ACCOUNT_DRY_USERS: `kimtest:1500:kimtest,workshare,wa-user:${homes}/kimtest\nghost:1501::${homes}/ghost\n`
+    + `svcrunner:1502:svcrunner:${homes}/svcrunner\n`,
   WA_ACCOUNT_HOME_ROOT: homes, WA_ACCOUNT_BACKUP_DIR: path.join(tmp, 'backups'),
 };
 
+// A service account (gitlab-runner on the work server) is a fake here: CI runners have none.
 test('passwd and delete refuse accounts wa-account did not make (service accounts)', () => {
-  assert.strictEqual(run(['passwd', 'gitlab-runner'], 'longenough1\n').code, 1, 'gitlab-runner');
-  const line = run(['list']).out.split('\n').find((l) => l.startsWith('gitlab-runner\t'));
+  assert.strictEqual(run(['passwd', 'svcrunner'], 'longenough1\n', fake).code, 1, 'passwd');
+  assert.strictEqual(run(['delete', 'svcrunner'], '', fake).code, 1, 'delete');
+  const r = run(['list'], '', fake);
+  const line = r.out.split('\n').find((l) => l.startsWith('svcrunner\t'));
+  assert.ok(line, r.out);
   assert.strictEqual(line.split('\t')[3], '1', 'listed as protected');
 });
 
