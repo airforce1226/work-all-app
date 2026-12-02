@@ -3,7 +3,7 @@
 // or the app's own one written by the first-run setup screen. Started through boot.js, which picks the
 // newest installed build; this file checks the update channel for a newer one at start (lib/update.js).
 'use strict';
-const { app, BrowserWindow, ipcMain, Notification, clipboard, Menu, session, dialog, shell, safeStorage, nativeTheme, screen, net } = require('electron');
+const { app, BrowserWindow, ipcMain, Notification, clipboard, Menu, session, dialog, shell, safeStorage, nativeTheme, screen, net, powerSaveBlocker } = require('electron');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -30,6 +30,7 @@ function addAlert(a) {
   alerts.push(item);
   if (alerts.length > 200) alerts.shift();
   send('wa:alert', item);
+  if (phone) phone.alert(item); // 폰 연결: the same alerts on the phone
 }
 const versions = require('./lib/versions');
 const build = versions.readBuild(__dirname); // this app's build; 0 in a dev checkout
@@ -141,7 +142,7 @@ function startHub() {
     return;
   }
   agentChatKeepRuns(); // a save of the same account keeps its 대화형 runs
-  hub.on('tree', (tree) => { last.tree = tree; send('wa:tree', tree); });
+  hub.on('tree', (tree) => { last.tree = tree; send('wa:tree', tree); if (phone) phone.changed(); });
   hub.on('status', (s) => {
     last.status = s;
     send('wa:status', s);
@@ -1407,7 +1408,7 @@ async function mrStart() {
     return; // deployConnect started the watch
   }
   if (!mrWatch) {
-    mrWatch = new (require('./lib/mrwatch').MrWatch)({ api: () => deploy.api, log, notify: mrNotify, onState: () => send('wa:mr', mrState()) });
+    mrWatch = new (require('./lib/mrwatch').MrWatch)({ api: () => deploy.api, log, notify: mrNotify, onState: () => { send('wa:mr', mrState()); if (phone) phone.changed(); } });
   }
   mrWatch.start();
   mrWatch.kick();
@@ -2328,6 +2329,7 @@ function memPublic() {
 }
 function memNotify(fresh) {
   log(`memguard: ${fresh.map((a) => a.level + ' ' + a.kind + (a.pid ? ' pid ' + a.pid : '')).join(', ')}`);
+  if (phone) phone.alert({ kind: 'memory', at: Date.now(), level: fresh.some((a) => a.level === 'kill') ? 'kill' : 'warn', title: '서버 메모리', body: fresh.map((a) => a.text).join('\n') });
   if (!hub || (hub.profile.notify && hub.profile.notify.enabled === false) || !Notification.isSupported()) return;
   const kill = fresh.some((a) => a.level === 'kill');
   const n = new Notification({ title: `서버 메모리 ${kill ? '위험' : '주의'} · ${hub.profile.ssh.host}`,
@@ -2398,10 +2400,13 @@ function assistPublic() {
   const A = require('./lib/assistant');
   const s = assist.hub === hub ? assist.snap : null;
   return { at: s ? assist.at : 0, error: assist.error, host: hub ? hub.profile.ssh.host : '', root: s ? s.root : '', partial: !!(s && s.partial),
-    checkouts: s ? s.checkouts.length : 0, findings: s ? A.findings(s) : [], connected: !!(hub && last.status && last.status.ok) };
+    checkouts: s ? s.checkouts.length : 0, findings: s ? A.findings(s) : [], connected: !!(hub && last.status && last.status.ok),
+    actions: s && Array.isArray(s.actions) ? s.actions.slice(-8).reverse().map((e) => ({ at: e.at, ok: !!e.ok, verb: e.verb, label: e.label || '',
+      text: String(e.text || '').slice(0, 200), message: require('./lib/assistact').describe(e) })) : [] };
 }
 function assistNotify(fresh) {
   log(`assistant: ${fresh.length} new: ${fresh.map((f) => f.kind).join(', ')}`);
+  if (phone) phone.alert({ kind: 'assistant', at: Date.now(), title: `비서: 확인할 작업 ${fresh.length}건`, body: fresh.slice(0, 3).map((f) => f.title).join('\n') });
   if (!hub || (hub.profile.notify && hub.profile.notify.enabled === false) || !Notification.isSupported()) return;
   const name = (f) => String(f.dir || '').replace(/\/+$/, '').split('/').pop();
   const n = new Notification({ title: `비서: 확인할 작업 ${fresh.length}건`,
@@ -2439,6 +2444,7 @@ function readAssistant() {
     for (const [k, dir] of assist.known || []) if (!known.has(k) && (failed.has(dir) || (snap.partial && !read.has(dir)))) known.set(k, dir);
     Object.assign(assist, { snap, at: Date.now(), error: null, known });
     send('wa:assistant', assistPublic());
+    if (phone) phone.changed();
     if (fresh.length) assistNotify(fresh);
     return assistPublic();
   })().finally(() => { if (assist.reading === reading) assist.reading = null; });
@@ -2451,10 +2457,135 @@ function startAssistant() {
   setTimeout(runAssistant, 15000);
   assistTimer = setInterval(runAssistant, require('./lib/assistant').INTERVAL_MS);
 }
+// 비서 step 2 (lib/assistact.js): a request the user confirmed on the page, run on the main server over an ssh of
+// its own; the guards are in the script. The read after it shows the request in 최근 맡긴 일.
+async function assistantAct(req, source = 'page') {
+  tmuxOnly();
+  const act = require('./lib/assistact');
+  const r = req && typeof req === 'object' ? req : {};
+  const clean = { verb: String(r.verb || ''), text: String(r.text || ''), label: String(r.label || '').slice(0, 80), mode: 'manual',
+    ...(r.verb === 'send' ? { pane: String(r.pane || '') }
+      : r.verb === 'choose' ? { pane: String(r.pane || ''), n: Number(r.n), label: String(r.label || ''), // the option's whole label
+        title: String(r.title || ''), question: String(r.question || ''), labels: Array.isArray(r.labels) ? r.labels.slice(0, 10).map(String) : [] } // the menu seen
+        : { session: String(r.session || ''), dir: String(r.dir || ''), kind: String(r.kind || '') }) };
+  const res = act.parse(await runOn(serverOf('main'), act.script(clean), 60000));
+  log(`assistant: ${clean.verb} from ${source} ${res.ok ? 'done' : 'refused ' + res.reason}`);
+  // A read already under way started before this request: the next one shows it.
+  setTimeout(() => Promise.resolve(assist.reading).catch(() => {}).finally(runAssistant), 1000);
+  return { ok: !!res.ok, reason: res.reason || null, message: res.message, window: res.window ?? null };
+}
+ipcMain.handle('wa:assistant-act', (_e, req) => assistantAct(req));
 ipcMain.handle('wa:assistant-get', async (_e, fresh) => {
   if (userMode() !== 'tmux') return assistPublic();
   if (fresh || assist.hub !== hub || !assist.snap) await readAssistant();
   return assistPublic();
+});
+
+// 폰 연결 (lib/phone.js): the Android app's end, on this PC's Tailscale address only, while 설정 > 폰 연결 is on (per PC,
+// ui.json phone). What the phone sees: the windows with their agents, the 비서 items with what can be handed over, my
+// MRs, the memory level. What it does goes through assistantAct, the 비서 executor and its guards.
+let phone = null;
+// The phone app's own updates (lib/apkcache.js): the APK tools/publish-apk.sh put on the work server, cached here.
+let apkCache = null;
+function apkCheck() {
+  if (!hub) return;
+  const update = require('./lib/update');
+  const A = require('./lib/apkcache');
+  const profile = hub.profile;
+  if (!apkCache) apkCache = new A.ApkCache({ dir: path.join(app.getPath('userData'), 'android'), log, onChange: () => { if (phone) phone.changed(); } });
+  apkCache.check({
+    read: () => update.sshCat(sshPath(), profile, A.manifestCommand(), { timeoutMs: 15000 }),
+    download: (m, onData, signal) => update.sshCat(sshPath(), profile, A.fileCommand(m.file), { timeoutMs: 10 * 60 * 1000, sink: onData, signal }),
+  });
+}
+const phoneOn = () => !!((readJsonFile(uiFile()) || {}).phone || {}).enabled;
+function phoneState() {
+  const W = require('./renderer/assistant'); // its pure part: the same items and suggestions as the page
+  const tree = last.tree || [];
+  const a = assistPublic();
+  const items = [...W.waiting(tree, Date.now()), ...a.findings].map((it) => ({ ...it, ideas: W.suggestions(tree, it) }));
+  const mr = mrState();
+  const mem = memPublic();
+  return {
+    at: Date.now(), host: hub ? hub.profile.ssh.host : '', connected: !!(last.status && last.status.ok),
+    projects: tree.map((p) => ({ key: p.key, name: p.name, session: p.session, windows: p.windows.map((w) => ({
+      index: w.index, name: w.name, claude: !!w.claude, codex: !!w.codex,
+      agents: (w.agents || []).map((x) => ({ kind: x.kind, pane: x.pane, status: x.status || null })),
+      awaiting: w.awaiting ? { app: w.awaiting.app, event: w.awaiting.event, at: w.awaiting.at, pane: w.awaiting.pane || null } : null })) })),
+    assistant: { at: a.at, error: a.error, groups: W.groups(tree, items, (p) => p.name), actions: a.actions },
+    mr: { connected: mr.connected, rows: (mr.rows || []).slice(0, 20) },
+    mem: { level: mem.level, alerts: (mem.alerts || []).map((x) => x.text) },
+    app: apkCache ? apkCache.current() : null, // the APK /app.apk serves: the phone installs it when it is newer
+  };
+}
+// The end of a window's pane as plain text (its last 80 lines), for answering from the phone: the agent pane the
+// phone names (one of the window's agents: a window can run several Claudes, and the phone shows and answers the
+// same one), else the window's active pane.
+async function phoneScreen({ session, window, pane }) {
+  tmuxOnly();
+  const w = Number.isInteger(window) ? window : null;
+  // Only a window the sidebar shows: not the app's own grouped sessions, nor anything else on the server.
+  const win = (last.tree || []).filter((p) => p.session === session).flatMap((p) => p.windows).find((x) => x.index === w);
+  if (!win) throw new Error('그 창을 찾지 못했습니다');
+  let t = require('./lib/remote').checkTarget(session, w);
+  if (pane != null) {
+    if (!/^%\d+$/.test(String(pane)) || !(win.agents || []).some((a) => a.pane === pane)) throw new Error('그 AI를 찾지 못했습니다');
+    t = pane;
+  }
+  const r = await hub.control.run(`tmux capture-pane -p -J -t '${t}' -S -80 2>/dev/null || echo WA_NOPANE\n`, 10000);
+  const text = String(r.out || '').replace(/\s+$/, '');
+  if (text === 'WA_NOPANE') throw new Error('그 창을 찾지 못했습니다');
+  return text.split('\n').slice(-80).join('\n').slice(-12000);
+}
+async function startPhone() {
+  if (!phoneOn() || !hub || userMode() !== 'tmux') { if (phone) { await phone.stop(); phone = null; send('wa:phone', phoneStatus()); } return phoneStatus(); }
+  if (!phone) {
+    const { PhoneLink } = require('./lib/phone');
+    phone = new PhoneLink({ dir: app.getPath('userData'), name: require('os').hostname(), log, getState: phoneState, screen: phoneScreen,
+      act: (req) => assistantAct(req, 'phone'), apk: () => (apkCache ? apkCache.file() : null) });
+    phone.on('change', () => send('wa:phone', phoneStatus()));
+    phone.on('paired', (d) => send('wa:phone-paired', d));
+    phone.on('pair-request', (d) => send('wa:phone-pair-request', d));
+  }
+  const wasOn = !!phone.server;
+  const st = await phone.start();
+  if (!wasOn && st.on) apkCheck(); // a link (re)started: a phone may connect soon
+  return st;
+}
+function phoneStatus() {
+  return phone ? { enabled: phoneOn(), ...phone.status() } : { enabled: phoneOn(), on: false, error: null, devices: [], connected: [], address: null };
+}
+setInterval(() => { if (phone) { phone.heartbeat(); startPhone().catch((err) => log(`phone: ${err.message}`)); } }, 30000); // Tailscale may come up later
+setInterval(() => { if (phone) apkCheck(); }, 30 * 60 * 1000); // a newly published APK reaches the phones within half an hour
+ipcMain.handle('wa:phone-status', () => phoneStatus());
+ipcMain.handle('wa:phone-enable', async (_e, on) => {
+  saveUi({ phone: { ...((readJsonFile(uiFile()) || {}).phone || {}), enabled: !!on } });
+  await startPhone();
+  return phoneStatus();
+});
+ipcMain.handle('wa:phone-pair', () => { if (!phone) throw new Error('폰 연결이 켜져 있지 않습니다'); return JSON.stringify(phone.startPairing()); });
+ipcMain.handle('wa:phone-pair-cancel', () => { if (phone) phone.cancelPairing(); });
+ipcMain.handle('wa:phone-pair-answer', (_e, ok) => !!(phone && phone.answerPairing(!!ok)));
+ipcMain.handle('wa:phone-remove', (_e, id) => { if (phone) phone.removeDevice(String(id)); return phoneStatus(); });
+
+// 컴퓨터 절전 방지 (renderer/awake.js), per PC in ui.json: 'system' keeps the PC from sleeping, 'display' keeps the
+// screen on and the screen saver off as well. Only while the app runs: Electron lifts the blocker when it quits.
+const KEEP_AWAKE = { system: 'prevent-app-suspension', display: 'prevent-display-sleep' };
+let awakeId = null;
+const keepAwakeMode = () => { const m = (readJsonFile(uiFile()) || {}).keepAwake; return KEEP_AWAKE[m] ? m : 'off'; };
+function applyKeepAwake(mode) {
+  if (awakeId !== null && powerSaveBlocker.isStarted(awakeId)) powerSaveBlocker.stop(awakeId);
+  awakeId = KEEP_AWAKE[mode] ? powerSaveBlocker.start(KEEP_AWAKE[mode]) : null;
+}
+ipcMain.handle('wa:keep-awake', (_e, mode) => {
+  if (mode !== undefined && mode !== null) {
+    const m = KEEP_AWAKE[mode] ? mode : 'off';
+    saveUi({ keepAwake: m });
+    applyKeepAwake(m);
+    log(`keep awake: ${m}`);
+    send('wa:keep-awake', m);
+  }
+  return keepAwakeMode();
 });
 
 ipcMain.handle('wa:agent-status', async () => {
@@ -3338,6 +3469,7 @@ function writeSessions(list, folders = readSesFolders()) {
   fs.renameSync(sessFile() + '.tmp', sessFile());
   send('wa:sessions', publicSessions());
   if (hub && btops.size) sendBtop('wa:registry', { servers: btopChoices() });
+  tempSessionsChanged(list);
 }
 
 // A session's stored password, or null (none, or stored by another Windows account).
@@ -3598,6 +3730,101 @@ ipcMain.handle('wa:session-exec', async (e, sid, runId, cmd) => {
 });
 
 ipcMain.handle('wa:ssh-exec-stop', (e, runId) => { fromMain(e); const x = sshRuns.get(String(runId)); if (x) x.run.stop(); });
+
+// --- CPU 온도 (lib/temp.js): one saved session's CPU temperature at the button bar's right end, no tab needed --
+// The session is picked from its menu and kept in tempbadge.json. Its stored password follows 일괄 명령's rules:
+// not typed once the server refused it, never two password logins to the same account at once, and a refusal
+// stops the badge until the password is saved again (that restarts it) or 다시 읽기.
+const tempFile = () => path.join(app.getPath('userData'), 'tempbadge.json');
+let tempRun = null;             // { sid, key, w }
+let tempState = { sid: null };  // what the page shows: { sid, name, host, temp, note, stopped }
+// What restarts the badge when it changes: the server, the account, the stored password (each save encrypts anew).
+const tempKey = (s) => [s.user, s.host, s.port, s.password || ''].join('|');
+function tempSend(x) { tempState = { ...tempState, ...x }; send('wa:temp', tempState); }
+// tempRun goes first: stop() may mark the password refused, and that sessions write must not restart the badge.
+function stopTemp() { const r = tempRun; tempRun = null; if (r) r.w.stop(); }
+function startTemp() {
+  stopTemp();
+  const sid = (readJsonFile(tempFile()) || {}).sid;
+  const S = require('./lib/sessions');
+  let s = null;
+  if (typeof sid === 'string' && sid) {
+    try { s = readSessions().find((x) => x.id === sid && S.isSsh(x)); } catch (err) {
+      // A sessions file broken by hand: keep the choice for when it is fixed.
+      tempState = { sid, name: sid, host: '', temp: null, note: err.message, stopped: true };
+      send('wa:temp', tempState);
+      return;
+    }
+  }
+  if (!s) {
+    if (sid) { fs.writeFileSync(tempFile(), JSON.stringify({ sid: null })); log(`temp: session ${sid} is gone, badge off`); }
+    tempState = { sid: null };
+    send('wa:temp', tempState);
+    return;
+  }
+  const T = require('./lib/temp');
+  const p = S.sessionProfile(s);
+  const stored = sessionPassword(s);
+  const account = `${s.user}@${s.host}:${s.port}`;
+  // Read again before each login: a tab or 일괄 명령 may have found the password wrong since.
+  const current = () => { try { return readSessions().find((x) => x.id === sid) || null; } catch { return null; } };
+  const usable = () => { const c = current(); return !!stored && !!c && !c.passwordRefused && c.password === s.password; };
+  let typedPw = null; // the password the attempt under way was given
+  let holding = false;
+  const release = () => { if (holding) { holding = false; pwLogins.delete(account); } };
+  const run = { sid, key: tempKey(s) };
+  tempRun = run;
+  tempState = { sid, name: s.name, host: s.host, temp: null, note: null, stopped: false };
+  send('wa:temp', tempState);
+  log(`temp: start ${sid} ${account}${stored && !s.passwordRefused ? ' (password)' : ''}`);
+  run.w = T.watch({
+    target: { user: s.user, host: s.host },
+    busy: () => !!stored && pwLogins.has(account),
+    password: () => {
+      typedPw = usable() ? stored : null;
+      if (typedPw) { pwLogins.add(account); holding = true; }
+      return typedPw;
+    },
+    onLogin: release,
+    onEnd: release,
+    start: () => require('@lydell/node-pty').spawn(sshPath(), [...require('./lib/remote').sshArgs(p, { tty: true }), T.command()],
+      { name: 'xterm-256color', cols: 1000, rows: 5 }), // wide: ConPTY must not wrap a frame
+    onState: (x) => {
+      if (tempRun !== run) return;
+      if (x.temp) tempSend({ temp: x.temp, note: null, stopped: false });
+      else tempSend({ note: x.note, stopped: !!x.stopped });
+    },
+    outcome: (kind) => {
+      release();
+      // Also for a run stopped by a restart: the server may have counted that login.
+      if (typedPw && (kind === 'refused' || kind === 'unproven')) markRefused(s, typedPw);
+      log(`temp: stopped ${sid} (${kind})`);
+      if (tempRun !== run) return;
+      const c = current();
+      tempSend({ stopped: true, note: kind === 'refused' ? MULTI_MSG.refused : kind === 'unproven' ? MULTI_MSG.unproven
+        : stored && c && c.passwordRefused ? MULTI_MSG.held : MULTI_MSG.nopass });
+    },
+  });
+}
+// After every change to the sessions file (writeSessions): the badge's session deleted, moved or given a new
+// password restarts it; a new name only shows.
+function tempSessionsChanged(list) {
+  if (!tempRun) return;
+  const s = list.find((x) => x.id === tempRun.sid && x.kind !== 'rdp');
+  if (!s || tempKey(s) !== tempRun.key) { startTemp(); return; }
+  if (s.name !== tempState.name) tempSend({ name: s.name });
+}
+ipcMain.handle('wa:temp-get', (e) => { fromMain(e); if (!tempRun) startTemp(); return tempState; });
+ipcMain.handle('wa:temp-set', (e, sid) => {
+  fromMain(e);
+  sid = sid == null ? null : String(sid);
+  if (sid && !readSessions().some((x) => x.id === sid && x.kind !== 'rdp')) throw new Error('저장된 세션이 없습니다');
+  fs.writeFileSync(tempFile(), JSON.stringify({ sid }));
+  log(`temp: badge ${sid ? 'on ' + sid : 'off'}`);
+  startTemp();
+  return tempState;
+});
+ipcMain.handle('wa:temp-restart', (e) => { fromMain(e); startTemp(); return tempState; });
 
 // --- session logs (lib/sshlog.js): an SSH tab's output to a file, when 터미널 설정 turns it on -----------------
 
@@ -3997,6 +4224,8 @@ async function start() {
   startRequestChecks();
   startMemGuard();
   startAssistant();
+  startPhone().catch((err) => log(`phone: ${err.message}`));
+  if (keepAwakeMode() !== 'off') applyKeepAwake(keepAwakeMode()); // 컴퓨터 절전 방지, as left last time
   if (hub && userMode() === 'tmux' && enabledTools().includes('btop') && hub.profile.btopAtStart !== false) win.once('ready-to-show', () => restoreBtopWindows());
   startUpdateChecks();
 }
@@ -4048,6 +4277,7 @@ app.on('before-quit', (e) => {
 app.on('will-quit', () => {
   for (const id of btops.keys()) stopBtop(id);
   stopAllSsh(); // the sessions' ssh and any command still running
+  stopTemp();
   stopRdpTunnels(); // not on a page reload: the remote desktop windows are not the page's (a tab's connection ends with the page)
   stopChat();
   if (agentRuns) agentRuns.stopAll(); // left after the wait: their stdin closes, the server ends them

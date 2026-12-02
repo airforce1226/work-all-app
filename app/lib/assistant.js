@@ -176,7 +176,31 @@ def main():
         c.update(s)
         c['unpushed'], c['unpushedOldest'], c['unpushedNewest'] = unpushed(c['dir'])
         snap['checkouts'].append(c)
+    snap['actions'] = recent_actions()
     return snap
+
+
+def recent_actions(n=15):
+    # The last n requests to the hands (lib/assistact.js writes them), oldest first; only the file's tail is read.
+    try:
+        with open(os.path.join(OUT, 'actions.jsonl'), 'rb') as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - 65536))
+            lines = f.read().decode('utf-8', 'replace').split('\n')
+    except OSError:
+        return []
+    if size > 65536:
+        lines = lines[1:]  # cut mid-line
+    out = []
+    for line in lines:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(e, dict):
+            out.append(e)
+    return out[-n:]
 
 
 def keep(snap):

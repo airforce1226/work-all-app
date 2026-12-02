@@ -53,10 +53,10 @@ function probeScript(profile, { withWorkAll }) {
   return s;
 }
 
-// -> [{ session, windows: [{ index, id, name, claude, codex, claudePanes, codexPanes, activePane, paths: [...] }] }] in tmux order.
+// -> [{ session, windows: [{ index, id, name, claude, codex, claudePanes, codexPanes, activePane, dir, paths: [...] }] }] in tmux order.
 // id: tmux's window id ('@7'), kept for the window's life whatever its index (renumber-windows); null from an
 // older probe line without it.
-// activePane: the id of the window's active pane ('%12'), null when the probe did not name one.
+// activePane: the id of the window's active pane ('%12'), null when the probe did not name one; dir: that pane's folder.
 // claudePanes / codexPanes: how many of the window's panes run it (Hub reads the logins again when they change).
 function parseProbe(text) {
   const sessions = new Map();
@@ -68,11 +68,11 @@ function parseProbe(text) {
     const index = Number(p[2]);
     let w = s.windows.find((x) => x.index === index);
     const hasId = /^@\d+$/.test(p[7] || '') && p.length >= 9;
-    if (!w) { w = { index, id: hasId ? p[7] : null, name: p[3], claude: false, codex: false, claudePanes: 0, codexPanes: 0, activePane: null, paths: [] }; s.windows.push(w); }
+    if (!w) { w = { index, id: hasId ? p[7] : null, name: p[3], claude: false, codex: false, claudePanes: 0, codexPanes: 0, activePane: null, dir: null, paths: [] }; s.windows.push(w); }
     if (p[4] === 'claude') { w.claude = true; w.claudePanes++; }
     if (p[4] === 'codex') { w.codex = true; w.codexPanes++; }
-    if (p[5] === '1' && /^%\d+$/.test(p[6])) w.activePane = p[6];
     const path = p.slice(hasId ? 8 : 7).join('\t');
+    if (p[5] === '1' && /^%\d+$/.test(p[6])) { w.activePane = p[6]; w.dir = path; }
     if (!w.paths.includes(path)) w.paths.push(path);
   }
   return [...sessions.values()];

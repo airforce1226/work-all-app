@@ -237,10 +237,10 @@ test('statusline.py keeps rate_limits in the config folder and prints one short 
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const dir = path.join(home, '.claude-2');
   fs.mkdirSync(dir);
-  const env = { HOME: home, CLAUDE_CONFIG_DIR: dir, LANG: 'C', LC_ALL: 'C' }; // a C locale still prints 주간
+  const env = { HOME: home, CLAUDE_CONFIG_DIR: dir, LANG: 'C', LC_ALL: 'C' };
   const r = statusline(JSON.stringify(SAMPLE), env);
   assert.strictEqual(r.status, 0);
-  assert.strictEqual(r.stdout, 'Opus 5.5 · 5h 12% · 주간 79%\n');
+  assert.strictEqual(r.stdout, '', 'records only: the terminal shows no status line');
   const f = path.join(dir, 'wa-statusline.json');
   const kept = JSON.parse(fs.readFileSync(f, 'utf8'));
   assert.deepStrictEqual(kept.rate_limits, SAMPLE.rate_limits);
@@ -249,13 +249,13 @@ test('statusline.py keeps rate_limits in the config folder and prints one short 
   assert.strictEqual(fs.statSync(f).mode & 0o777, 0o600);
   assert.deepStrictEqual(fs.readdirSync(dir), ['wa-statusline.json'], 'no temp file left');
 
-  // ~/.claude without CLAUDE_CONFIG_DIR; no rate_limits: the model only, nothing written.
+  // ~/.claude without CLAUDE_CONFIG_DIR; no rate_limits: nothing written.
   fs.mkdirSync(path.join(home, '.claude'));
   const bare = statusline(JSON.stringify({ model: { display_name: 'Sonnet' } }), { HOME: home, CLAUDE_CONFIG_DIR: '' });
-  assert.deepStrictEqual([bare.status, bare.stdout], [0, 'Sonnet\n']);
+  assert.deepStrictEqual([bare.status, bare.stdout], [0, '']);
   assert.ok(!fs.existsSync(path.join(home, '.claude', 'wa-statusline.json')));
   const five = statusline(JSON.stringify({ rate_limits: { five_hour: { used_percentage: 3 } } }), { HOME: home, CLAUDE_CONFIG_DIR: '' });
-  assert.deepStrictEqual([five.status, five.stdout], [0, '5h 3%\n']);
+  assert.deepStrictEqual([five.status, five.stdout], [0, '']);
   assert.ok(fs.existsSync(path.join(home, '.claude', 'wa-statusline.json')));
   for (const junk of ['not json', '[1,2]', '{"model": 5, "rate_limits": {"five_hour": {"used_percentage": "x"}}}', '']) {
     const g = statusline(junk, env);
@@ -266,10 +266,10 @@ test('statusline.py keeps rate_limits in the config folder and prints one short 
   const stuck = path.join(home, '.claude-stuck');
   fs.mkdirSync(path.join(stuck, 'wa-statusline.json'), { recursive: true });
   const s2 = statusline(JSON.stringify(SAMPLE), { HOME: home, CLAUDE_CONFIG_DIR: stuck });
-  assert.deepStrictEqual([s2.status, s2.stdout], [0, 'Opus 5.5 · 5h 12% · 주간 79%\n']);
+  assert.deepStrictEqual([s2.status, s2.stdout], [0, '']);
   assert.deepStrictEqual(fs.readdirSync(stuck), ['wa-statusline.json']);
   const gone = statusline(JSON.stringify(SAMPLE), { HOME: home, CLAUDE_CONFIG_DIR: path.join(home, 'missing') });
-  assert.deepStrictEqual([gone.status, gone.stdout], [0, 'Opus 5.5 · 5h 12% · 주간 79%\n'], 'a missing folder only skips the file');
+  assert.deepStrictEqual([gone.status, gone.stdout], [0, ''], 'a missing folder only skips the file');
 });
 
 test('usage reads wa-statusline.json per Claude folder when there is no OMC cache', async (t) => {
@@ -334,7 +334,7 @@ test('install-notify-hook.sh sets work-all\'s statusLine only where none is set,
   assert.ok(fs.readdirSync(path.join(home, '.claude')).some((f) => f.startsWith('settings.json.bak-settings-')), 'the file before it was kept');
   // The installed line runs as Claude Code would start it.
   const run = spawnSync('sh', ['-c', want.command], { input: JSON.stringify(SAMPLE), env: { ...baseEnv, HOME: home, CLAUDE_CONFIG_DIR: '' }, encoding: 'utf8' });
-  assert.strictEqual(run.stdout, 'Opus 5.5 · 5h 12% · 주간 79%\n');
+  assert.strictEqual(run.stdout, '');
   assert.ok(fs.existsSync(path.join(home, '.claude', 'wa-statusline.json')));
 
   // Another status line (the OMC HUD) is never replaced.

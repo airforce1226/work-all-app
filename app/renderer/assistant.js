@@ -2,7 +2,7 @@
 // read only. The server's read (every 5 minutes) gives the git items; agents waiting long for an answer come from the
 // sidebar tree, so they follow it at once. The 도구 row counts the warnings. Nothing is done from here but going to
 // the folder or window.
-/* global wa, el, errText, flash, showPage, pageCloser, sub, activateSub, render, more, tree, projLabel, selectWindow, openWorktree */
+/* global wa, el, errText, flash, askYes, showPage, pageCloser, sub, activateSub, render, more, tree, projLabel, selectWindow, openWorktree */
 'use strict';
 
 // The pure part (test/assistant.test.js).
@@ -70,7 +70,48 @@ const WaAssistant = (() => {
       .sort((a, b) => (warn(a) === warn(b) ? a.name.localeCompare(b.name) : warn(a) ? -1 : 1));
   }
 
-  return { WAIT_AFTER_MS, age, waiting, placeOf, groups };
+  // What the assistant can hand to an agent for an item (step 2: only on the user's click):
+  // [{ label, verb, tier, text, pane } | { label, verb, tier, text, session, dir, kind }]. tier is for step 3: 'auto'
+  // asks only for a look or a nudge, 'approve' changes something. The texts avoid the words lib/assistact.js refuses.
+  function suggestions(projects, item) {
+    if (item.kind === 'waiting') {
+      const p = (projects || []).find((x) => x.session === item.session);
+      const w = p && p.windows.find((x) => x.index === item.window);
+      const a = w && w.awaiting;
+      if (!a || a.event === 'prompt' || a.app !== 'Claude') return []; // a question on screen: the user answers it
+      const agents = (w.agents || []).filter((x) => x.pane);
+      const pane = a.pane || (agents.length === 1 ? agents[0].pane : null);
+      if (!pane) return [];
+      return [
+        { label: '이어서 진행', verb: 'send', tier: 'auto', pane, text: '이어서 진행해 주세요.' },
+        { label: '한 일 정리', verb: 'send', tier: 'auto', pane, text: '지금까지 한 일과 남은 일을 짧게 정리해 주세요.' },
+      ];
+    }
+    const pl = placeOf(projects, item);
+    if (!pl) return [];
+    const p = pl.project;
+    const repo = item.repo || p.main;
+    const branch = item.branch ? ` (${item.branch})` : '';
+    const at = (dir, label, tier, text) => (dir ? [{ label, verb: 'dispatch', tier, session: p.session, dir, kind: 'claude', text }] : []);
+    switch (item.kind) {
+      case 'unpushed': return at(item.dir, '남은 작업 확인', 'auto', `이 작업 폴더${branch}에 원격 어느 브랜치에도 없는 커밋이 있습니다. `
+        + 'git log로 그 커밋들을 보고, 같은 내용이 원격 기본 브랜치에 이미 들어갔는지(다른 이름의 브랜치로 squash 머지된 경우 포함) 비교해 주세요. '
+        + '남은 작업이면 무엇이 남았는지, 정리해도 되면 그 근거를 짧게 보고해 주세요. push, 삭제, 리셋은 하지 마세요.');
+      case 'dirty': return at(item.dir, '변경 내용 확인', 'auto', '이 폴더에 커밋하지 않은 변경이 오래 남아 있습니다. '
+        + 'git status와 git diff로 무슨 변경인지 보고, 이어서 할 작업인지 버려도 되는지 근거와 함께 짧게 보고해 주세요. 파일을 바꾸거나 커밋하지 마세요.');
+      case 'merged': return at(repo, '작업 폴더 정리', 'approve', `작업 폴더 ${item.dir}의 브랜치${branch}는 원격 브랜치가 지워졌습니다. `
+        + '정말 머지됐는지 확인하고, 그 폴더에 커밋하지 않은 변경이나 원격에 없는 커밋이 없으면 git worktree remove로 폴더를 지우고 로컬 브랜치도 지워 주세요. '
+        + '남은 것이 있으면 지우지 말고 보고만 해 주세요.');
+      case 'merged-main': return at(item.dir, '기본 브랜치로 돌리기', 'approve', `이 폴더가 원격에서 지워진 브랜치${branch}에 머물러 있습니다. `
+        + '커밋하지 않은 변경이 없으면 기본 브랜치로 돌아가 git pull --ff-only로 최신을 받아 주세요. 변경이 있으면 바꾸지 말고 보고만 해 주세요.');
+      case 'behind': return at(item.dir, '최신으로 받기', 'approve',
+        '커밋하지 않은 변경이 없으면 git pull --ff-only로 최신을 받아 주세요. 변경이 있거나 그대로 받을 수 없으면 보고만 해 주세요.');
+      case 'missing': return at(repo, '기록 정리', 'approve', 'git worktree prune을 실행하고, 정리된 항목을 보고해 주세요.');
+      default: return [];
+    }
+  }
+
+  return { WAIT_AFTER_MS, age, waiting, placeOf, groups, suggestions };
 })();
 
 let assistantLast = null; // the last state from main.js (wa:assistant)
@@ -160,13 +201,94 @@ function assistantRenderPage() {
       const go = el('button', 'mini', '열기');
       go.addEventListener('click', () => assistantGo(it));
       r.append(el('span', 'as-dot'), el('span', 'as-title', it.title), el('span', 'as-where muted', it.where), go);
+      const ideas = WaAssistant.suggestions(tree, it);
+      if (ideas.length) {
+        const give = el('button', 'mini', '맡기기');
+        give.title = 'AI에게 이 일을 맡깁니다: ' + ideas.map((x) => x.label).join(', ');
+        give.addEventListener('click', () => assistantGive(it, ideas));
+        r.append(give);
+      }
+      parts.push(r);
+    }
+  }
+  const acts = (v && v.actions) || [];
+  if (acts.length) {
+    parts.push(el('h2', 'as-h', '최근 맡긴 일'));
+    for (const a of acts) {
+      const r = el('div', 'as-row as-act' + (a.ok ? '' : ' as-refused'));
+      r.title = a.text;
+      r.append(el('span', 'as-when muted', assistantClock(a.at)), el('span', 'as-title', a.label || (a.verb === 'send' ? '창에 입력' : '새 창에 맡김')),
+        el('span', 'as-where muted', a.message));
       parts.push(r);
     }
   }
   parts.push(more('5분마다 작업 서버의 내 프로젝트 폴더를 읽고, 하다 만 것으로 보이는 일을 모읍니다.\n'
     + 'push하지 않은 커밋(12시간 넘게), 하루 넘게 그대로인 커밋 안 한 변경(새 파일은 빼고), 머지된 브랜치의 작업 폴더, 30분 넘게 답을 기다리는 AI를 봅니다.\n'
-    + '읽기만 하고 아무것도 바꾸지 않습니다. 새 항목이 생기면 한 번 알림을 띄웁니다. 항목에 마우스를 올리면 자세한 설명이 나옵니다.'));
+    + '새 항목이 생기면 한 번 알림을 띄웁니다. 항목에 마우스를 올리면 자세한 설명이 나옵니다.\n'
+    + '맡기기를 누르면 지시를 확인한 뒤 AI에게 넘깁니다. 비서가 직접 고치지는 않습니다.\n'
+    + '내가 확인하고 넘긴 지시는 그대로 갑니다. 비서가 혼자 판단할 때만 배포, main 머지, sudo, docker 같은 일을 빼 둡니다.'));
   body.replaceChildren(...parts);
+}
+
+
+// 맡기기: the request shown in full and editable, sent only on the button. The server's guards decide; a refusal keeps
+// the dialog open with the reason.
+function assistantGive(item, ideas) {
+  const back = el('div', 'modal-back');
+  const box = el('div', 'modal as-give');
+  const target = el('p', 'muted');
+  const pick = el('select');
+  for (const [i, x] of ideas.entries()) { const o = el('option', null, x.label); o.value = String(i); pick.appendChild(o); }
+  const text = el('textarea');
+  text.rows = 6;
+  text.spellcheck = false;
+  const error = el('p', 'ses-error');
+  const bOk = el('button', 'primary', '맡기기');
+  const bCancel = el('button', null, '취소');
+  for (const b of [bOk, bCancel]) b.type = 'button';
+  const buttons = el('div', 'buttons');
+  buttons.append(bOk, bCancel);
+  let shownText = '';
+  const show = () => {
+    const x = ideas[Number(pick.value)];
+    text.value = shownText = x.text;
+    target.textContent = x.verb === 'send' ? `${item.where}: 지금 열린 Claude의 입력창에 넣고 보냅니다.`
+      : `${item.where}: 이 폴더에 새 창을 열고 Claude에게 맡깁니다.`;
+  };
+  let last = '0';
+  pick.addEventListener('change', async () => {
+    // Another suggestion replaces the text: an edit is not dropped without asking.
+    if (text.value !== shownText && !(await askYes('고친 지시를 버리고 다른 제안으로 바꿀까요?', '바꾸기', '취소', { safe: true }))) { pick.value = last; return; }
+    last = pick.value;
+    show();
+  });
+  box.append(el('h2', null, `비서: ${item.title}`), target, ...(ideas.length > 1 ? [pick] : []), text, error, buttons);
+  back.appendChild(box);
+  document.body.appendChild(back);
+  show();
+  let busy = false;
+  const done = () => back.remove();
+  bCancel.addEventListener('click', () => { if (!busy) done(); });
+  box.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !e.isComposing && !busy) done(); });
+  bOk.addEventListener('click', async () => {
+    if (busy) return;
+    if (!text.value.trim()) { error.textContent = '지시가 비었습니다'; return; }
+    busy = true;
+    bOk.disabled = bCancel.disabled = pick.disabled = true;
+    error.textContent = '';
+    const x = ideas[Number(pick.value)];
+    try {
+      const r = await wa.assistantAct({ ...x, text: text.value });
+      if (r.ok) { done(); flash(`비서: ${r.message}`, 'info'); return; }
+      error.textContent = r.message;
+    } catch (err) {
+      error.textContent = errText(err);
+    } finally {
+      busy = false;
+      bOk.disabled = bCancel.disabled = pick.disabled = false;
+    }
+  });
+  text.focus();
 }
 
 if (typeof module !== 'undefined') module.exports = WaAssistant;

@@ -178,6 +178,11 @@ test('parse: a forged row through a newline in a folder, a tab in a field and a 
   assert.deepStrictEqual(m.parse(['WA_UID=1002', ok].join('\n')).procs.map((p) => p.pid), [600]);
 });
 
+test('script: odd options are refused', () => {
+  for (const o of [{ meminfo: '/proc/../etc/shadow' }, { top: 0 }, { top: 1.5 }, { top: '12; id' }, { top: 10001 }]) assert.throws(() => m.script(o), JSON.stringify(o));
+  assert.match(m.script(), /head -n 12 /);
+});
+
 test('script: a tab or newline in the folder never splits or forges a row (real /proc)', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-mg-'));
   const odd = path.join(dir, 'a\tpytest\nWA_P\t1\t1002\t1\t1\t1\t1-1\tx\tnone\tpytest');
@@ -185,7 +190,8 @@ test('script: a tab or newline in the folder never splits or forges a row (real 
   const child = spawn('node', ['-e', 'const b = Buffer.alloc(400 * 1024 * 1024, 1); setTimeout(() => {}, 30000)'], { cwd: odd, stdio: 'ignore' });
   try {
     for (let i = 0; i < 50; i++) { execFileSync('sleep', ['0.1']); if (fs.readFileSync(`/proc/${child.pid}/status`, 'utf8').match(/VmRSS:\s+(\d+)/)[1] > 300000) break; }
-    const out = execFileSync('sh', ['-c', m.script()], { encoding: 'utf8' });
+    // Every process of the account: on a host with many big agents the child need not be among the TOP biggest.
+    const out = execFileSync('sh', ['-c', m.script({ top: 10000 })], { encoding: 'utf8' });
     assert.ok(!/\nWA_P\t1\t/.test(out), 'no forged row');
     const s = m.parse(out);
     const p = s.procs.find((x) => x.pid === child.pid);

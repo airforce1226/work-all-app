@@ -3,7 +3,8 @@
 // older hook that does not say), and nobody answered it since.
 'use strict';
 const WaAttention = (() => {
-  // The windows waiting for an answer, the one waiting longest first: [{ session, window, at, event, app }].
+  // The windows waiting for an answer: the questions ('prompt', null) first, then the finished turns ('stop'), each the
+  // one waiting longest first: [{ session, window, at, event, app }].
   function waiting(tree) {
     const list = [];
     for (const p of tree || []) {
@@ -11,7 +12,8 @@ const WaAttention = (() => {
         if (w.awaiting) list.push({ session: p.session, window: w.index, at: w.awaiting.at || 0, event: w.awaiting.event || null, app: w.awaiting.app || '' });
       }
     }
-    return list.sort((a, b) => a.at - b.at || a.session.localeCompare(b.session) || a.window - b.window);
+    const done = (x) => (x.event === 'stop' ? 1 : 0);
+    return list.sort((a, b) => done(a) - done(b) || a.at - b.at || a.session.localeCompare(b.session) || a.window - b.window);
   }
 
   // 다음 대기 창으로: the one after `current` ({ session, window }) in that order, round; the first when current is

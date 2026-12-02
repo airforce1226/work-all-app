@@ -34,7 +34,7 @@
   <ul id="projects"></ul>
   <h2 id="ssh-head" class="with-tools" hidden><span id="ssh-toggle" title="접기/펼치기"></span><span id="ses-tabs"></span><span class="ssh-tools"><button id="ssh-multi" title="여러 세션을 체크해 같은 명령을 보내고 서버마다 결과를 봅니다">일괄 명령</button><button id="ssh-add" title="세션 추가, MobaXterm에서 가져오기">+</button></span></h2>
   <ul id="ssh-sessions" hidden></ul>
-  <footer><div id="memguard-ind" hidden title="서버 메모리 가드"></div>Ctrl+Shift+↑/↓ 이동<span id="build-info"><span id="update-label"></span><span id="version"></span><button id="update-icon" hidden>
+  <footer><div id="memguard-ind" hidden title="서버 메모리 가드"></div><button id="awake-ind" class="off" type="button">절전 방지 꺼짐</button>Ctrl+Shift+↑/↓ 이동<span id="build-info"><span id="update-label"></span><span id="version"></span><button id="update-icon" hidden>
     <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><circle cx="8" cy="8" r="7" fill="currentColor"/><path d="M8 11.5V5M5 7.5 8 4.5l3 3" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
   </button></span></footer>
 </aside>
@@ -55,7 +55,7 @@
   </div>
 </aside>
 <aside id="right" hidden>
-  <h2 id="tools-head" class="with-tools"><span>도구</span><span class="tools-head-btns"><button id="tools-edit" title="도구 표시 설정: 목록에 보일 항목을 고릅니다">⚙</button><button id="right-toggle"></button></span></h2>
+  <h2 id="tools-head" class="with-tools"><span>도구</span><span id="tools-temp"></span><span class="tools-head-btns"><button id="tools-edit" title="도구 표시 설정: 목록에 보일 항목을 고릅니다">⚙</button><button id="right-toggle"></button></span></h2>
   <ul id="tools"></ul>
   <h2 id="usage-head" class="with-tools"><span>사용량</span><span class="usage-tools"><button id="usage-add" title="계정 추가">+</button><button id="usage-refresh" title="새로 읽기"><span>↻</span></button></span></h2>
   <div id="usage"><div class="muted">불러오는 중입니다</div></div>
@@ -80,6 +80,9 @@
 <script src="agentchat.js"></script>
 <script src="memguard.js"></script>
 <script src="assistant.js"></script>
+<script src="awake.js"></script>
+<script src="../node_modules/qrcode-generator/dist/qrcode.js"></script>
+<script src="phone.js"></script>
 <script src="ophosts.js"></script>
 <script src="renderer.js"></script>
 </body>

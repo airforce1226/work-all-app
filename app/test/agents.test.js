@@ -16,30 +16,33 @@ const remote = require('../lib/remote');
 
 test('parse keys agents by window, checks every field and drops grouped sessions', () => {
   const out = [
-    'WA_AGENT\talpha-web\t1\t%6\tclaude\t.claude-2\tuser@example.com',
-    'WA_AGENT\talpha-web\t1\t%6\tclaude\t.claude-2\tuser@example.com', // a repeat
-    'WA_AGENT\talpha-web\t1\t%7\tcodex\t.codex\tAPI key',
-    'WA_AGENT\talpha-web\t2\t%9\tclaude\t\tunknown\r',
-    'WA_AGENT\talpha-web\t3\t%10\tclaude\t.claude\tnot-an-email',
-    'WA_AGENT\talpha-web\t4\t%11\tcodex\t../x\tnone',
-    'WA_AGENT\talpha-web__wa0123abcd\t1\t%6\tclaude\t.claude-2\tuser@example.com',
-    "WA_AGENT\ta'b\t1\t%6\tclaude\t.claude\tuser@example.com",
-    'WA_AGENT\talpha-web\tx\t%6\tclaude\t.claude\tuser@example.com',
-    'WA_AGENT\talpha-web\t5\t6\tclaude\t.claude\tuser@example.com',
-    'WA_AGENT\talpha-web\t5\t%6\tgemini\t.gemini\tuser@example.com',
-    'WA_AGENT\talpha-web\t5\t%6\tclaude\t.claude',
+    'WA_AGENT\talpha-web\t1\t%6\tclaude\t.claude-2\tuser@example.com\tshell\t1500',
+    'WA_AGENT\talpha-web\t1\t%6\tclaude\t.claude-2\tuser@example.com\tshell\t1500', // a repeat
+    'WA_AGENT\talpha-web\t1\t%7\tcodex\t.codex\tAPI key\tbusy\t5',
+    'WA_AGENT\talpha-web\t2\t%9\tclaude\t\tunknown\t\t\r',
+    'WA_AGENT\talpha-web\t3\t%10\tclaude\t.claude\tnot-an-email\tBusy!\t1',
+    'WA_AGENT\talpha-web\t4\t%11\tcodex\t../x\tnone\t\t',
+    'WA_AGENT\talpha-web\t6\t%12\tclaude\t.claude\tnone\tidle\t',
+    'WA_AGENT\talpha-web__wa0123abcd\t1\t%6\tclaude\t.claude-2\tuser@example.com\t\t',
+    "WA_AGENT\ta'b\t1\t%6\tclaude\t.claude\tuser@example.com\t\t",
+    'WA_AGENT\talpha-web\tx\t%6\tclaude\t.claude\tuser@example.com\t\t',
+    'WA_AGENT\talpha-web\t5\t6\tclaude\t.claude\tuser@example.com\t\t',
+    'WA_AGENT\talpha-web\t5\t%6\tgemini\t.gemini\tuser@example.com\t\t',
+    'WA_AGENT\talpha-web\t5\t%6\tclaude\t.claude\tuser@example.com', // the fields before status only
     'WA_AGENTS_END',
   ].join('\n');
-  const m = agents.parse(out);
-  assert.deepStrictEqual([...m.keys()], ['alpha-web\t1', 'alpha-web\t2', 'alpha-web\t3', 'alpha-web\t4']);
+  const m = agents.parse(out, 10000);
+  assert.deepStrictEqual([...m.keys()], ['alpha-web\t1', 'alpha-web\t2', 'alpha-web\t3', 'alpha-web\t4', 'alpha-web\t6']);
   assert.deepStrictEqual(m.get('alpha-web\t1'), [
-    { pane: '%6', kind: 'claude', folder: '.claude-2', login: 'user@example.com' },
-    { pane: '%7', kind: 'codex', folder: '.codex', login: 'API key' },
-  ]);
-  assert.deepStrictEqual(m.get('alpha-web\t2'), [{ pane: '%9', kind: 'claude', folder: '', login: 'unknown' }]);
+    { pane: '%6', kind: 'claude', folder: '.claude-2', login: 'user@example.com', status: 'shell', statusAt: 8500 },
+    { pane: '%7', kind: 'codex', folder: '.codex', login: 'API key', status: null, statusAt: null },
+  ], 'statusAt: the read\'s start less the age; a Codex has no record status');
+  assert.deepStrictEqual(m.get('alpha-web\t2'), [{ pane: '%9', kind: 'claude', folder: '', login: 'unknown', status: null, statusAt: null }]);
   assert.strictEqual(m.get('alpha-web\t3')[0].login, 'unknown', 'anything but an e-mail or a label is unknown');
-  assert.deepStrictEqual(m.get('alpha-web\t4')[0], { pane: '%11', kind: 'codex', folder: '', login: 'none' });
-  assert.strictEqual(agents.parse('WA_AGENT\talpha-web\t1\t%6\tclaude\t.claude\tuser@example.com\n'), null, 'no end line: the read did not finish');
+  assert.strictEqual(m.get('alpha-web\t3')[0].status, null, 'a status outside [a-z_] is none');
+  assert.deepStrictEqual(m.get('alpha-web\t4')[0], { pane: '%11', kind: 'codex', folder: '', login: 'none', status: null, statusAt: null });
+  assert.deepStrictEqual([m.get('alpha-web\t6')[0].status, m.get('alpha-web\t6')[0].statusAt], ['idle', null], 'a status without its age');
+  assert.strictEqual(agents.parse('WA_AGENT\talpha-web\t1\t%6\tclaude\t.claude\tuser@example.com\t\t\n'), null, 'no end line: the read did not finish');
   assert.strictEqual(agents.parse(''), null);
   assert.strictEqual(agents.parse('WA_AGENTS_END\n').size, 0);
 });
@@ -110,7 +113,7 @@ test('paneAgentCard marks the main server card of the active pane agent, by kind
 test('Hub keeps the last logins on a failed read, drops them after three, and reads at once when a window changes', async (t) => {
   const hub = new Hub({ name: 't', ssh: { host: 'localhost', user: 'tester', port: 22 }, paths: { work: '' } }, { sshPath: '/bin/false' });
   t.after(() => hub.close());
-  const ok = 'WA_AGENT\tp\t1\t%1\tclaude\t.claude\tuser@example.com\nWA_AGENTS_END\n';
+  const ok = 'WA_AGENT\tp\t1\t%1\tclaude\t.claude\tuser@example.com\t\t\nWA_AGENTS_END\n';
   let answer = ok;
   let runs = 0;
   hub.control = { run: async () => { runs++; if (answer instanceof Error) throw answer; return { out: answer }; }, close() {} };
@@ -167,7 +170,7 @@ test('Hub keeps the last logins on a failed read, drops them after three, and re
   assert.deepStrictEqual(agentsOf(), []);
   // A Codex through node never sets the flag: its login stays until a read says otherwise.
   hub.agentsBusy = false;
-  answer = 'WA_AGENT\tp\t1\t%1\tcodex\t.codex\tAPI key\nWA_AGENTS_END\n';
+  answer = 'WA_AGENT\tp\t1\t%1\tcodex\t.codex\tAPI key\t\t\nWA_AGENTS_END\n';
   hub.panes = win({});
   await hub.readAgents();
   hub.panes = win({});
@@ -276,6 +279,27 @@ test('SCRIPT finds the agent of each pane, its config folder and that folder\'s 
   assert.deepStrictEqual(strip(m.get('proj\t5')), [{ kind: 'claude', folder: '.claude-3', login: 'none' }]);
   assert.ok(![...m.keys()].some((k) => k.startsWith('proj__wa')));
   assert.doesNotMatch(raw, /secret-token|sk-secret|outside@example\.com/, 'no token and nothing from outside the home');
+  assert.ok([...m.values()].flat().every((x) => x.status === null && x.statusAt === null), 'no session record: no status');
+  // A Claude's session record, <its config folder>/sessions/<pid>.json, gives its status and since when.
+  const agentPid = (target) => {
+    const shell = execFileSync('tmux', ['-S', sock, 'display', '-p', '-t', target, '#{pane_pid}'], { env, encoding: 'utf8' }).trim();
+    return Number(fs.readFileSync(`/proc/${shell}/task/${shell}/children`, 'utf8').trim().split(/\s+/)[0]);
+  };
+  const record = (folder, target, rec) => {
+    fs.mkdirSync(path.join(home, folder, 'sessions'), { recursive: true });
+    fs.writeFileSync(path.join(home, folder, 'sessions', `${agentPid(target)}.json`), JSON.stringify(rec));
+  };
+  record('.claude', 'proj:0', { pid: 1, status: 'shell', statusUpdatedAt: Date.now() - 60000 });
+  record('.claude-2', 'proj:1.0', { pid: 1, status: 'idle' });
+  record('.claude-3', 'proj:5', { pid: 1, status: 'Busy now' });
+  const before = Date.now();
+  const ms = agents.parse((await ch.run(agents.SCRIPT, 20000)).out, before);
+  const s0 = ms.get('proj\t0')[0];
+  assert.strictEqual(s0.status, 'shell');
+  assert.ok(s0.statusAt <= before - 60000 && s0.statusAt > before - 70000, `statusAt ${before - s0.statusAt} ms ago`);
+  assert.deepStrictEqual(ms.get('proj\t1').map((x) => [x.kind, x.status, x.statusAt]).sort(), [['claude', 'idle', null], ['codex', null, null]]);
+  assert.strictEqual(ms.get('proj\t5')[0].status, null, 'a status that is no word is none');
+  assert.strictEqual(ms.get('proj\t9')[0].status, null, 'the same folder, another pid: no record');
   // Without ~/.claude/.claude.json, an explicit ~/.claude falls back to ~/.claude.json.
   fs.rmSync(path.join(home, '.claude', '.claude.json'));
   const m2 = agents.parse((await ch.run(agents.SCRIPT, 20000)).out);

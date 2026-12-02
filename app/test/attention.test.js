@@ -15,6 +15,11 @@ test('waiting windows: the longest waiting first, ties by session and window', (
   assert.deepStrictEqual(A.waiting(null), []);
 });
 
+test('waiting windows: questions before finished turns (Stop), however long those wait', () => {
+  const t = [{ session: 'c', windows: [{ index: 0, awaiting: { app: 'Claude', event: 'stop', at: 1 } }, { index: 1, awaiting: { app: 'Claude', event: 'prompt', at: 50 } }] }];
+  assert.deepStrictEqual(A.waiting(t).map((x) => x.window), [1, 0]);
+});
+
 test('다음 대기 창: the one after the current, round; the first from elsewhere', () => {
   const list = A.waiting(tree);
   assert.deepStrictEqual(A.next(list, null), list[0]);

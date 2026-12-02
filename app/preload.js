@@ -169,6 +169,10 @@ contextBridge.exposeInMainWorld('wa', {
   sshLogOpenDir: (dir) => ipcRenderer.invoke('wa:ssh-log-open-dir', dir),
   onSshExecOut: (fn) => on('wa:ssh-exec-out', fn),
   onSessions: (fn) => on('wa:sessions', fn),
+  tempGet: () => ipcRenderer.invoke('wa:temp-get'), // the CPU temperature badge: { sid, name, host, temp, note, stopped }
+  tempSet: (sid) => ipcRenderer.invoke('wa:temp-set', sid == null ? null : String(sid)),
+  tempRestart: () => ipcRenderer.invoke('wa:temp-restart'),
+  onTemp: (fn) => on('wa:temp', fn),
   docsList: (dir) => ipcRenderer.invoke('wa:docs-list', dir),
   docsRead: (file) => ipcRenderer.invoke('wa:docs-read', file),
   docsWrite: (file, text, mtime) => ipcRenderer.invoke('wa:docs-write', file, text, mtime),
@@ -214,7 +218,19 @@ contextBridge.exposeInMainWorld('wa', {
   memGuardKill: (pid, start, sum) => ipcRenderer.invoke('wa:memguard-kill', Number(pid), Number(start), String(sum)),
   onMemGuard: (fn) => on('wa:memguard', fn),
   onMemGuardOpen: (fn) => on('wa:memguard-open', fn),
+  phoneStatus: () => ipcRenderer.invoke('wa:phone-status'), // 폰 연결 (lib/phone.js)
+  phoneEnable: (on) => ipcRenderer.invoke('wa:phone-enable', !!on),
+  phonePair: () => ipcRenderer.invoke('wa:phone-pair'),
+  phonePairCancel: () => ipcRenderer.invoke('wa:phone-pair-cancel'),
+  phoneRemove: (id) => ipcRenderer.invoke('wa:phone-remove', String(id)),
+  onPhone: (fn) => on('wa:phone', fn),
+  onPhonePaired: (fn) => on('wa:phone-paired', fn),
+  phonePairAnswer: (ok) => ipcRenderer.invoke('wa:phone-pair-answer', !!ok),
+  onPhonePairRequest: (fn) => on('wa:phone-pair-request', fn),
+  keepAwake: (mode) => ipcRenderer.invoke('wa:keep-awake', mode), // 컴퓨터 절전 방지: no mode reads it
+  onKeepAwake: (fn) => on('wa:keep-awake', fn),
   assistantGet: (fresh) => ipcRenderer.invoke('wa:assistant-get', !!fresh), // 비서 (lib/assistant.js), read only
+  assistantAct: (req) => ipcRenderer.invoke('wa:assistant-act', req), // 비서 step 2 (lib/assistact.js): send or dispatch
   onAssistant: (fn) => on('wa:assistant', fn),
   onAssistantOpen: (fn) => on('wa:assistant-open', fn),
   // 내 MR (lib/mrwatch.js): the watched MRs and pipelines, read-only; 'wa:mr' pushes the state.

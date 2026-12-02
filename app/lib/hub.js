@@ -8,6 +8,9 @@
 // per pane, and `activePane`: the id of its active pane (remote.parseProbe), whose agent the 사용량 cards mark;
 // `awaiting`: { app, at, event, pane, count } while an agent there ended its turn (or asks) and nobody answered it:
 // pane and event are those of the one the window stands for (lib/awaiting.js target), null when that cannot be told.
+// A Claude's ended turn is left out while its session record says it still works (stopState).
+// `waiting` / `done`: the notice text while nobody looked at the window since: `waiting` for a question or an older
+// hook's line (응답 대기), `done` for a turn that just ended (Stop: 작업 종료, shown more quietly).
 'use strict';
 const { spawn } = require('child_process');
 const { EventEmitter } = require('events');
@@ -32,6 +35,8 @@ const COMPACT_RETRY_MS = 3000;   // Claude may still say busy right after its St
 const COMPACT_TRIES = 3;
 const AGENTS_MS = 15000;         // logins of the windows' agents: they change only with a new agent
 const AGENTS_FAILS = 3;          // reads failed in a row before the logins shown are dropped
+const STOP_HOLD_MS = 15000;      // a Claude's ended turn waits at most this long for an agent read made after it
+const STOP_STALE_MS = 2000;      // a read sooner after it may still find the record busy from that same turn
 
 const isTmuxId = (id) => id === 'tmux' || /^tmux-\d{1,3}$/.test(String(id));
 
@@ -49,7 +54,8 @@ class Hub extends EventEmitter {
     this.dirs = [];           // parseProjects: folders under ~/project and their repo
     this.root = null;         // ~/project, resolved (parseProjectRoot)
     this.lastScan = 0;
-    this.waiting = new Map(); // 'session:window' (or 'session' for old hooks) -> notify body
+    this.waiting = new Map(); // 'session:window' (or 'session' for old hooks) -> notify body of a question
+    this.done = new Map();    // 'session:window' -> notify body of a finished turn (Stop), nobody looked since
     this.agentAt = new Map(); // session -> when an agent there last ended a turn or asked (ms), for the 활동순 order
     // 'session:window' -> Map(key -> { key, pane, app, event, at }): an agent ended its turn ('stop') or asks
     // ('prompt', null: an older hook), and was not answered since (watched or not, unlike `waiting`). key is the pane
@@ -152,6 +158,7 @@ class Hub extends EventEmitter {
     }
     const alive = new Set(this.panes.flatMap((s) => [s.session, ...s.windows.map((w) => `${s.session}:${w.index}`)]));
     for (const k of this.waiting.keys()) if (!alive.has(k)) this.waiting.delete(k);
+    for (const k of this.done.keys()) if (!alive.has(k)) this.done.delete(k);
     for (const k of this.agentAt.keys()) if (!alive.has(k)) this.agentAt.delete(k);
     // Gone with its window, or with its agent (no claude/codex in the probe and none in the last login read).
     const withAgent = new Set(this.panes.flatMap((s) => s.windows.filter((w) => w.claude || w.codex || (this.agents.get(`${s.session}\t${w.index}`) || []).length)
@@ -164,7 +171,9 @@ class Hub extends EventEmitter {
       for (const [pk, e] of m) if (e.pane && !list.some((a) => a.pane === e.pane)) m.delete(pk);
       if (!m.size) this.awaiting.delete(k);
     }
-    for (const c of this.clients.values()) if (this.isWatching(c.session, c.window)) this.waiting.delete(`${c.session}:${c.window}`);
+    for (const c of this.clients.values()) {
+      if (this.isWatching(c.session, c.window)) { this.waiting.delete(`${c.session}:${c.window}`); this.done.delete(`${c.session}:${c.window}`); }
+    }
     this.readAgents(); // first: it drops agents that ended before this tree goes out
     this.emitTree();
   }
@@ -196,7 +205,7 @@ class Hub extends EventEmitter {
     this.agentsBusy = true;
     const seen = new Map(this.panes.flatMap((s) => s.windows.map((w) => [`${s.session}\t${w.index}`, { claude: w.claude, codex: w.codex }])));
     return this.control.run(agents.SCRIPT, 15000).then((r) => {
-      const m = agents.parse(r.out);
+      const m = agents.parse(r.out, started);
       if (!m) {
         const cls = agents.errorOf(r.out);
         throw new Error(cls ? `the script stopped on ${cls}` : 'no python3 or tmux did not answer');
@@ -222,13 +231,15 @@ class Hub extends EventEmitter {
       pr.waiting = this.waiting.get(pr.session) || null; // from a hook that does not name the window
       pr.agentAt = this.agentAt.get(pr.session) || 0;
       for (const w of pr.windows) {
-        w.waiting = this.waiting.get(`${pr.session}:${w.index}`) || null;
+        w.waiting = null; // after w.awaiting, below
         w.awaiting = null; // after w.agents, below
         // clients: the terminals whose tmux client is on this window; active: the first one is.
         w.clients = [...this.clients].filter(([tid, c]) => this.terms.has(tid) && c.session === pr.session && c.window === w.index).map(([tid]) => tid);
         w.active = pr.session === this.tmux.session && w.index === this.tmux.window;
         w.agents = this.agents.get(`${pr.session}\t${w.index}`) || [];
         w.awaiting = this.awaitingOf(pr.session, w);
+        w.waiting = this.waiting.get(`${pr.session}:${w.index}`) || null; // awaitingOf may have let a held notice out
+        w.done = this.doneOf(pr.session, w); // after awaitingOf: it drops the Stops of a new turn
         delete w.paths;
       }
     }
@@ -262,18 +273,37 @@ class Hub extends EventEmitter {
       while ((i = buf.indexOf('\n')) >= 0) {
         const entry = remote.parseNotifyLine(buf.slice(0, i));
         buf = buf.slice(i + 1);
-        if (!entry) continue;
-        entry.watching = this.isWatching(entry.session, entry.window);
-        this.agentAt.set(entry.session, Date.now()); // also when watched: it is the agent's activity, not the user's
-        if (!entry.watching) this.waiting.set(entry.window == null ? entry.session : `${entry.session}:${entry.window}`, entry.body);
-        if (entry.window != null) this.noteAwaiting(entry);
-        this.emit('notify', entry);
-        this.emitTree();
-        if (entry.event === 'stop' && entry.app === 'Claude' && entry.window != null) this.scheduleCompact(entry);
+        if (entry) this.onNotify(entry);
       }
     });
     p.on('error', () => {});
     p.on('close', () => { if (this.notifyProc === p) this.later(() => this.watchNotify(), 5000); });
+  }
+
+  // One notify.log line. A Claude's ended turn that stopState holds (a background shell or agent may still run)
+  // keeps its notice on its awaiting entry: awaitingOf lets it out once the entry shows, and it goes unsent with
+  // the entry (a new turn, an answer, a later notice of the same pane).
+  onNotify(entry) {
+    this.agentAt.set(entry.session, Date.now()); // also when watched: it is the agent's activity, not the user's
+    if (entry.window != null) this.noteAwaiting(entry);
+    const e = entry.window != null && entry.event === 'stop' && entry.app === 'Claude'
+      && this.awaiting.get(`${entry.session}:${entry.window}`).get(entry.pane || '');
+    if (e && this.stopState(e, { agents: this.agents.get(`${entry.session}\t${entry.window}`) || [] }) !== 'show') e.notice = entry;
+    else this.notice(entry);
+    this.emitTree();
+    if (entry.event === 'stop' && entry.app === 'Claude' && entry.window != null) this.scheduleCompact(entry);
+  }
+
+  // A notice goes out: the window's (or session's) waiting mark unless watched, and 'notify' (toast, 알림 기록, phone).
+  notice(entry) {
+    entry.watching = this.isWatching(entry.session, entry.window);
+    if (!entry.watching) {
+      const k = entry.window == null ? entry.session : `${entry.session}:${entry.window}`;
+      // A turn that ended is 작업 종료, not 응답 대기; it also means an earlier question there was answered.
+      if (entry.event === 'stop' && entry.window != null) { this.done.set(k, entry.body); this.waiting.delete(k); }
+      else { this.waiting.set(k, entry.body); this.done.delete(k); }
+    }
+    this.emit('notify', entry);
   }
 
   // A finished Claude turn: after a moment, type /compact into that window when its context is over the
@@ -399,6 +429,7 @@ class Hub extends EventEmitter {
     if (!ses || !ses.windows.some((w) => w.index === window)) throw new Error(`unknown window ${session}:${window}`);
     this.waiting.delete(session);
     this.waiting.delete(`${session}:${window}`);
+    this.done.delete(`${session}:${window}`);
     this.selectGen++;
     const c = this.client(id);
     c.session = session;
@@ -657,13 +688,47 @@ class Hub extends EventEmitter {
     if (!this.awaiting.has(k)) this.awaiting.set(k, new Map());
     const key = entry.pane || '';
     this.awaiting.get(k).set(key, { key, pane: entry.pane || null, app: entry.app, event: entry.event, at: Date.now() });
+    if (entry.event === 'stop' && entry.app === 'Claude') this.readAgentsSoon(); // its record status: stopState
+  }
+
+  // Claude Code ends a turn (Stop) also while a background shell or agent still runs, and goes on by itself
+  // when that ends. So a Claude's 'stop' shows only once an agent read made after it finds the pane's session
+  // record (lib/agents.js status) idle or waiting, or finds no record. -> 'show'; 'hide' while the record says
+  // it still works (shell, busy, ...) or no read after the Stop came yet (at most STOP_HOLD_MS, and only while
+  // the reads work); 'drop' once it went busy after the Stop (a new turn: it ends with a Stop of its own).
+  stopState(e, w) {
+    if (e.event !== 'stop' || e.app !== 'Claude') return 'show';
+    const panes = awaiting.agentPanes(w);
+    const pane = e.pane || (panes.length === 1 ? panes[0] : null);
+    const a = pane && (w.agents || []).find((x) => x.pane === pane && x.kind === 'claude');
+    if (!a || a.status == null) return 'show';
+    if (a.status === 'busy' && a.statusAt != null && a.statusAt > e.at) return 'drop';
+    if (this.agentsFrom > e.at + (a.status === 'busy' ? STOP_STALE_MS : 0)) return a.status === 'idle' || a.status === 'waiting' ? 'show' : 'hide';
+    if (this.agentsFails || Date.now() - e.at > STOP_HOLD_MS) return 'show';
+    this.readAgentsSoon();
+    return 'hide';
+  }
+
+  // The window's 작업 종료 text for the tree, or null: hidden as its Stop is (stopState) while the agent still works.
+  doneOf(session, w) {
+    const k = `${session}:${w.index}`;
+    const body = this.done.get(k);
+    if (!body) return null;
+    const m = this.awaiting.get(k);
+    const stops = m ? [...m.values()].filter((e) => e.event === 'stop') : [];
+    return stops.length && !stops.some((e) => this.stopState(e, w) === 'show') ? null : body;
   }
 
   // The window's waiting state for the tree (w: its tree window, with agents and activePane), or null.
   awaitingOf(session, w) {
-    const m = this.awaiting.get(`${session}:${w.index}`);
+    const k = `${session}:${w.index}`;
+    const m = this.awaiting.get(k);
     if (!m || !m.size) return null;
-    const list = [...m.values()];
+    for (const [pk, e] of m) if (this.stopState(e, w) === 'drop') { m.delete(pk); this.done.delete(k); }
+    if (!m.size) { this.awaiting.delete(k); return null; }
+    const list = [...m.values()].filter((e) => this.stopState(e, w) === 'show');
+    for (const e of list) if (e.notice) { const n = e.notice; delete e.notice; this.notice(n); }
+    if (!list.length) return null;
     const last = list.reduce((a, b) => (b.at > a.at ? b : a));
     const t = awaiting.target(list, w);
     return { app: (t || last).app, at: last.at, event: t ? t.event : null, pane: t ? t.pane : null, key: t ? t.key : null, count: list.length };

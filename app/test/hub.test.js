@@ -133,6 +133,22 @@ test('hub groups windows by project, switches windows, opens worktrees and reads
   await hub.selectWindow('repo-a', 1);
   assert.strictEqual(proj().windows.find((w) => w.index === 1).waiting, null, 'selecting clears the badge');
 
+  // A turn that ended (#0s, Stop) is 작업 종료 (done), not 응답 대기; a question (#0n) is; a later Stop means it was answered.
+  const w0 = () => proj().windows.find((w) => w.index === 0);
+  const log = (line) => fs.appendFileSync(path.join(home, '.claude', 'notify.log'), line + '\n');
+  log('Claude · repo-a (#0s)\t다 했습니다');
+  await until(() => w0().done === '다 했습니다');
+  assert.strictEqual(w0().waiting, null, 'a finished turn is not 응답 대기');
+  log('Claude · repo-a (#0n)\t확인해 주세요');
+  await until(() => w0().waiting === '확인해 주세요');
+  assert.strictEqual(w0().done, null);
+  log('Claude · repo-a (#0s)\t마쳤습니다');
+  await until(() => w0().done === '마쳤습니다');
+  assert.strictEqual(w0().waiting, null, 'the question was answered');
+  await hub.selectWindow('repo-a', 0);
+  assert.strictEqual(w0().done, null, 'selecting clears it too');
+  await hub.selectWindow('repo-a', 1);
+
   // Codex (or Claude) in a new window of the worktree: the command is typed into a shell there.
   const started = await hub.startAgent(proj().key, 'codex', wt);
   await until(() => clientAt() === `repo-a:${started.window}`);
@@ -282,4 +298,126 @@ test('awaiting: per pane; a key typed in a cell clears its active pane only; mou
       assert.strictEqual(win(3).awaiting.app, 'Codex');
     });
   } finally { setTimeout(() => hub.close(), 0); }
+});
+
+test('awaiting: a Claude Stop hides while its session record says it still works, and goes with a new turn', () => {
+  const hub = new Hub({ ssh: { host: 'localhost', user: 'tester', port: 22 }, paths: {} }, { sshPath: path.join(__dirname, 'fake-ssh') });
+  try {
+    hub.readAgents = () => null; // no probe here: the reads are set by hand
+    hub.panes = [{ session: 's', windows: [{ index: 2, name: 'w', claude: true, codex: false, claudePanes: 1, codexPanes: 0, activePane: '%3', paths: ['/x'] }] }];
+    let tree = null;
+    hub.on('tree', (t) => { tree = t; });
+    const shown = () => { hub.emitTree(); return tree[0].windows[0].awaiting; };
+    const done = () => { hub.emitTree(); return tree[0].windows[0].done; }; // 작업 종료 follows the same rule
+    const T = Date.now() - 5000;
+    // The last read before the Stop: the turn was busy since T - 60 s.
+    const read = (status, statusAt, from) => { hub.agents = new Map([['s\t2', [{ pane: '%3', kind: 'claude', status, statusAt }]]]); hub.agentsFrom = from; };
+    const stop = (event = 'stop') => {
+      hub.noteAwaiting({ app: 'Claude', session: 's', window: 2, event, pane: '%3' });
+      hub.awaiting.get('s:2').get('%3').at = T;
+    };
+    read('busy', T - 60000, T - 1000);
+    hub.agentsAt = Date.now();
+    stop();
+    hub.done.set('s:2', '끝'); // the notify line of that Stop, not watched
+    assert.strictEqual(hub.agentsAt, 0, 'a Claude Stop reads the records at the next probe');
+    assert.strictEqual(shown(), null, 'no read since the Stop: held');
+    read('busy', T - 60000, T + 500);
+    assert.strictEqual(shown(), null, 'busy from the same turn right after the Stop: still held');
+    read('shell', T + 100, T + 1000);
+    assert.strictEqual(shown(), null, 'a background shell still runs: not waiting');
+    assert.strictEqual(done(), null, 'nor 작업 종료');
+    read('busy', T - 60000, T + 3000);
+    assert.strictEqual(shown(), null, 'busy since before the Stop (a background agent): not waiting');
+    read('idle', T + 4000, T + 4500);
+    assert.deepStrictEqual([shown().pane, shown().event], ['%3', 'stop'], 'idle: the Stop waits again');
+    assert.strictEqual(done(), '끝');
+    read('waiting', T + 4000, T + 4500);
+    assert.ok(shown(), 'at a permission prompt it waits too');
+    read(null, null, T + 4500);
+    assert.ok(shown(), 'no session record (an older Claude): as before');
+    read('busy', T + 4000, T + 4500);
+    assert.strictEqual(shown(), null, 'busy since after the Stop: a new turn');
+    assert.strictEqual(hub.awaiting.has('s:2'), false, 'that Stop is dropped, not just hidden');
+    assert.strictEqual(hub.done.has('s:2'), false, 'a new turn is no 작업 종료 either');
+    read('idle', T + 9000, T + 9500);
+    assert.strictEqual(shown(), null, 'and stays gone when that turn is over');
+
+    // A permission prompt ('prompt') is not a Stop: it shows whatever the record says.
+    read('shell', T + 100, T + 1000);
+    stop('prompt');
+    assert.deepStrictEqual([shown().pane, shown().event], ['%3', 'prompt']);
+    hub.awaiting.clear();
+
+    // The hold is short and needs working reads.
+    read('busy', T - 60000, T - 1000);
+    stop();
+    assert.strictEqual(shown(), null);
+    hub.agentsFails = 1;
+    assert.ok(shown(), 'the last read failed: shown at once');
+    hub.agentsFails = 0;
+    read('busy', T - 60000, Date.now() - 20000);
+    hub.awaiting.get('s:2').get('%3').at = Date.now() - 16000;
+    assert.ok(shown(), 'no read for 15 s after the Stop: shown');
+    // A Codex Stop is never held.
+    hub.awaiting.clear();
+    hub.agents = new Map([['s\t2', [{ pane: '%3', kind: 'codex', status: null, statusAt: null }]]]);
+    hub.noteAwaiting({ app: 'Codex', session: 's', window: 2, event: 'stop', pane: '%3' });
+    assert.ok(shown());
+  } finally { hub.close(); }
+});
+
+test('notify: a held Claude Stop notifies once when it shows, never when a new turn drops it; prompts and Codex at once', () => {
+  const hub = new Hub({ ssh: { host: 'localhost', user: 'tester', port: 22 }, paths: {} }, { sshPath: path.join(__dirname, 'fake-ssh') });
+  try {
+    hub.readAgents = () => null;
+    hub.autoCompact = { enabled: false };
+    hub.panes = [{ session: 's', windows: [{ index: 2, name: 'w', claude: true, codex: false, claudePanes: 1, codexPanes: 0, activePane: '%3', paths: ['/x'] }] }];
+    let tree = null;
+    hub.on('tree', (t) => { tree = t; });
+    const sent = [];
+    hub.on('notify', (e) => sent.push(`${e.event}:${e.body}`));
+    const now = Date.now();
+    const read = (status, statusAt, from, kind = 'claude') => {
+      hub.agents = new Map([['s\t2', [{ pane: '%3', kind, status, statusAt }]]]);
+      hub.agentsFrom = from;
+      hub.emitTree();
+    };
+    const line = (body, event = 'stop', app = 'Claude') => hub.onNotify({ app, session: 's', window: 2, event, pane: '%3', body });
+    read('busy', now - 60000, now - 1000);
+    line('done');
+    assert.deepStrictEqual(sent, [], 'no read since the Stop: the notice waits');
+    assert.strictEqual(tree[0].windows[0].done, null, 'and so does the window\'s 작업 종료 mark');
+    read('shell', now + 100, now + 1000);
+    assert.deepStrictEqual(sent, [], 'a background shell still runs');
+    read('idle', now + 1500, now + 2000);
+    assert.deepStrictEqual(sent, ['stop:done'], 'idle: sent');
+    assert.strictEqual(tree[0].windows[0].done, 'done', 'a Stop is 작업 종료');
+    assert.strictEqual(tree[0].windows[0].waiting, null, 'not 응답 대기');
+    read('idle', now + 1500, now + 2500);
+    assert.deepStrictEqual(sent, ['stop:done'], 'once');
+
+    hub.waiting.clear();
+    hub.done.clear();
+    hub.awaiting.clear();
+    read('busy', now - 60000, now - 1000);
+    line('more');
+    read('shell', now + 100, now + 1000);
+    read('busy', now + 1500, now + 2000); // the shell ended and Claude went on: a new turn
+    read('idle', now + 3000, now + 3500);
+    assert.deepStrictEqual(sent, ['stop:done'], 'dropped with its entry: never sent');
+    assert.strictEqual(tree[0].windows[0].done, null);
+
+    read('shell', now + 100, now + 1000);
+    line('권한 확인 필요: Bash', 'prompt');
+    assert.deepStrictEqual(sent.slice(1), ['prompt:권한 확인 필요: Bash'], 'a permission notice goes at once');
+    hub.awaiting.clear();
+    read(null, null, now - 1000);
+    line('old');
+    assert.deepStrictEqual(sent.slice(2), ['stop:old'], 'no session record: at once, as before');
+    hub.awaiting.clear();
+    read(null, null, now - 1000, 'codex');
+    line('cx', 'stop', 'Codex');
+    assert.deepStrictEqual(sent.slice(3), ['stop:cx'], 'Codex: at once');
+  } finally { hub.close(); }
 });

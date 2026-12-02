@@ -12,13 +12,82 @@
 const remote = require('./remote');
 const { PROC_PY } = require('./agents'); // proc_env, stat, is_claude
 
+// Pane helpers shared with lib/assistact.js: Claude's input box on a captured screen, tmux, the claude of a pane, wait.
+const PANE_PY = String.raw`
+RULE = re.compile(r'^─{8,}')
+DIM = re.compile(r'\x1b\[2m.*?(?=\x1b\[(?:0|22)?m|$)')  # greyed suggestion text in the input box
+SGR = re.compile(r'\x1b\[[0-9;:]*m')
+
+
+def input_box(text):
+    """(typed text, lines below the box) of Claude's input box in a captured pane (capture-pane -e), or None
+    when no single-line box is on screen (a dialog, a menu, multi-line input)."""
+    raw = text.rstrip('\n').split('\n')
+    lines = [SGR.sub('', line) for line in raw]
+    for i in range(len(lines) - 1, 0, -1):
+        if lines[i].startswith('❯') and RULE.match(lines[i - 1]):
+            break
+    else:
+        return None
+    if i + 1 >= len(lines) or not RULE.match(lines[i + 1]):
+        return ('\n', [])  # input over several lines
+    return (SGR.sub('', DIM.sub('', raw[i]))[1:].replace(' ', ' ').strip(), lines[i + 2:])
+
+
+def tmux(*args):
+    try:
+        r = subprocess.run(['tmux', *args], capture_output=True, text=True, timeout=5)
+    except subprocess.TimeoutExpired:
+        return -1, ''
+    return r.returncode, r.stdout
+
+
+${PROC_PY}
+
+def pick_claude(shell):
+    """The claude of the pane: below its shell, in the terminal's foreground process group, not a child of
+    another such claude. (pid, None), or (None, 'noclaude' / 'ambiguous')."""
+    procs = {}
+    for p in os.listdir('/proc'):
+        if p.isdigit():
+            try:
+                procs[int(p)] = stat(int(p))
+            except (OSError, IndexError, ValueError):
+                pass
+    try:
+        fg = stat(shell)[2]
+    except (OSError, IndexError, ValueError):
+        return None, 'noclaude'
+    def under(p):
+        seen = set()
+        while p in procs and p not in seen:
+            seen.add(p)
+            p = procs[p][0]
+            if p == shell:
+                return True
+        return False
+    found = [p for p, (pp, pg, _) in procs.items() if pg == fg and under(p) and is_claude(p)]
+    top = [p for p in found if procs[p][0] not in found]
+    if not top:
+        return None, 'noclaude'
+    if len(top) > 1:
+        return None, 'ambiguous'
+    return top[0], None
+
+
+def wait(cond, seconds):
+    for _ in range(int(seconds * 2)):
+        if cond():
+            return True
+        time.sleep(0.5)
+    return cond()
+`;
+
 const PY = String.raw`
 import json, os, re, shutil, subprocess, sys, time
 
 HOME = os.path.expanduser('~')
-RULE = re.compile(r'^─{8,}')
-DIM = re.compile(r'\x1b\[2m.*?(?=\x1b\[(?:0|22)?m|$)')  # greyed suggestion text in the input box
-SGR = re.compile(r'\x1b\[[0-9;:]*m')
+${PANE_PY}
 # The footer's pills for work that goes on without the input box (Claude Code 2.1.318's own wording).
 AGENT = re.compile(r'^\s+◯ |\b\d+ (?:local agents?|teams?)\b')
 SHELLS = re.compile(r'\b\d+ shells?\b')
@@ -39,21 +108,6 @@ SHELLS_OK = {'bash', 'sh', 'zsh', 'dash', 'fish', 'ksh'}
 SOFT = ('busy', 'dialog', 'agents', 'shells', 'background')
 WORKING = ('busy', 'waiting')  # record statuses of a Claude in a turn or at a permission prompt
 CONTINUE = '계정을 바꿔 다시 시작했습니다. 하던 작업을 이어서 진행하세요.'
-
-
-def input_box(text):
-    """(typed text, lines below the box) of Claude's input box in a captured pane (capture-pane -e), or None
-    when no single-line box is on screen (a dialog, a menu, multi-line input)."""
-    raw = text.rstrip('\n').split('\n')
-    lines = [SGR.sub('', line) for line in raw]
-    for i in range(len(lines) - 1, 0, -1):
-        if lines[i].startswith('❯') and RULE.match(lines[i - 1]):
-            break
-    else:
-        return None
-    if i + 1 >= len(lines) or not RULE.match(lines[i + 1]):
-        return ('\n', [])  # input over several lines
-    return (SGR.sub('', DIM.sub('', raw[i]))[1:].replace(' ', ' ').strip(), lines[i + 2:])
 
 
 def screen_blocker(text):
@@ -203,58 +257,9 @@ def find_transcript(folder, sid):
     return None
 
 
-def tmux(*args):
-    try:
-        r = subprocess.run(['tmux', *args], capture_output=True, text=True, timeout=5)
-    except subprocess.TimeoutExpired:
-        return -1, ''
-    return r.returncode, r.stdout
-
-
-${PROC_PY}
-
-def pick_claude(shell):
-    """The claude of the pane: below its shell, in the terminal's foreground process group, not a child of
-    another such claude. (pid, None), or (None, 'noclaude' / 'ambiguous')."""
-    procs = {}
-    for p in os.listdir('/proc'):
-        if p.isdigit():
-            try:
-                procs[int(p)] = stat(int(p))
-            except (OSError, IndexError, ValueError):
-                pass
-    try:
-        fg = stat(shell)[2]
-    except (OSError, IndexError, ValueError):
-        return None, 'noclaude'
-    def under(p):
-        seen = set()
-        while p in procs and p not in seen:
-            seen.add(p)
-            p = procs[p][0]
-            if p == shell:
-                return True
-        return False
-    found = [p for p, (pp, pg, _) in procs.items() if pg == fg and under(p) and is_claude(p)]
-    top = [p for p in found if procs[p][0] not in found]
-    if not top:
-        return None, 'noclaude'
-    if len(top) > 1:
-        return None, 'ambiguous'
-    return top[0], None
-
-
 def say(*parts):
     print('\t'.join(['WA_SWITCH'] + [str(x).replace('\t', ' ').replace('\n', ' ') for x in parts]))
     sys.stdout.flush()
-
-
-def wait(cond, seconds):
-    for _ in range(int(seconds * 2)):
-        if cond():
-            return True
-        time.sleep(0.5)
-    return cond()
 
 
 def main(target, folder, mode):
@@ -539,4 +544,4 @@ function parse(out) {
   return res;
 }
 
-module.exports = { PY, switchScript, parse, REASONS };
+module.exports = { PY, PANE_PY, switchScript, parse, REASONS };

@@ -409,4 +409,4 @@ async function checkAndInstall(opts) {
 }
 
 module.exports = { GITHUB_RELEASES, GITHUB_PAGE, UpdateError, channelOf, useDefaultChannel, prune, DEFAULT_RELEASE, DEFAULT_RELEASES, releaseDir, releaseDirs,
-  manifestsCommand, pickManifest, parseManifest, fetchManifest, verdict, latest, install, checkAndInstall };
+  manifestsCommand, pickManifest, parseManifest, fetchManifest, verdict, latest, install, checkAndInstall, sshCat, receive, sha256File };

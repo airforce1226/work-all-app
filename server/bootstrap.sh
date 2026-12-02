@@ -685,7 +685,7 @@ done
 cat <<EOF
 
 다음 할 일
-  1. 관리자 PC에 work-all을 설치합니다: $RELEASES_URL 에서 work-all-Setup-<빌드>.exe를 받아 실행
+  1. 관리자 PC에 work-all을 설치합니다: $RELEASES_URL/download/work-all-Setup.exe 를 받아 실행
   2. work-all에서 이 서버($host)에 $ADMIN 계정으로 접속합니다(그룹이 붙도록 새로 로그인)
   3. 설정 > 계정 관리에서 사용자 계정을 만듭니다(처음 비밀번호는 1234이고, 첫 로그인 때 새 비밀번호로 바꿈)
 SSH 비밀번호 로그인은 --allow-password-login으로 켤 때 work-all 계정(wa-user, wa-admin 그룹)에만 켜집니다.

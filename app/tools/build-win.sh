@@ -71,9 +71,9 @@ if [ -f tools/site/edition.json ]; then
 fi
 cp -r node_modules/@xterm/xterm node_modules/@xterm/addon-fit "$STAGE/node_modules/@xterm/"
 cp -r node_modules/@lydell/node-pty "$STAGE/node_modules/@lydell/"
-# Markdown preview: only the browser bundles the page loads.
+# Markdown preview and 폰 연결's QR code: only the browser bundles the page loads.
 for f in markdown-it/dist/markdown-it.min.js dompurify/dist/purify.min.js @highlightjs/cdn-assets/highlight.min.js \
-         @highlightjs/cdn-assets/styles/github-dark.min.css; do
+         @highlightjs/cdn-assets/styles/github-dark.min.css qrcode-generator/dist/qrcode.js; do
   mkdir -p "$STAGE/node_modules/$(dirname "$f")" && cp "node_modules/$f" "$STAGE/node_modules/$f"
 done
 # Remote desktop tabs: the two IronRDP browser modules (the rdp one carries its wasm inline) with their package.json

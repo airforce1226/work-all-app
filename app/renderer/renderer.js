@@ -2,7 +2,7 @@
 // Terminal ids: 'tmux' (one client shared by every window), 'tmux-2'... (the own clients of further cells of a
 // split main area), 'btop', 'local', 'ssh-…' (saved sessions).
 'use strict';
-/* global Terminal, FitAddon, wa, askYesBox, WaAttention, memGuardSetup, memGuardBadge, openMemGuard, memGuardSettingsCard, assistantSetup, assistantBadge, assistantChanged, openAssistant, opHostsView, WA_TERM_THEME, WA_THEMES, WA_THEME_DEFAULT, waTheme, WaLayout, el, load, save, errText, fmtSize, fmtTime, isAppMouse, resetClock, setupIme, setupSecret, setupLinks, docsView */
+/* global Terminal, FitAddon, wa, askYesBox, WaAttention, memGuardSetup, memGuardBadge, openMemGuard, memGuardSettingsCard, awakeSetup, awakeSettingsCard, phoneSettingsCard, PHONE_READY, assistantSetup, assistantBadge, assistantChanged, openAssistant, opHostsView, WA_TERM_THEME, WA_THEMES, WA_THEME_DEFAULT, waTheme, WaLayout, el, load, save, errText, fmtSize, fmtTime, isAppMouse, resetClock, setupIme, setupSecret, setupLinks, docsView */
 
 const TOOL_LABELS = { btop: '서버 모니터링 (새 창)', local: '내 PC 터미널' };
 const SUB_LABELS = { notes: '메모', todo: '할 일', chat: '채팅', local: '내 PC 터미널', files: '파일', deploy: '배포', docs: 'MD', multi: '일괄 명령', tmuxhelp: '단축키 도움말', teamusage: '사용량 현황', audit: '접속·명령 기록', memguard: '서버 메모리', assistant: '비서', mr: '내 MR', alerts: '알림 기록' };
@@ -368,7 +368,7 @@ const cellOfTerm = (id) => allCells().find((c) => c.term === id) || null;
 const tabOfTerm = (id) => { const c = id && cellOfTerm(id); return c && c.tab ? { ...c.tab } : null; };
 
 // A window's tooltip: what it waits for, then the login of each agent in it, one per line ('' for neither).
-const windowTitle = (w) => [w.waiting, ...agentTitles(w.agents)].filter(Boolean).join('\n');
+const windowTitle = (w) => [w.waiting || w.done, ...agentTitles(w.agents)].filter(Boolean).join('\n');
 
 // The cell's DOM: a header (only while the area is split: the cell's tab bar and an × that un-splits) and
 // the body its terminal sits in.
@@ -1290,6 +1290,10 @@ function sessionMenu(e, s) {
       title: '이 PC의 공개키를 서버 계정의 ~/.ssh/authorized_keys에 넣습니다. 다음부터 비밀번호 없이 접속합니다' },
     { label: '일괄 명령에 추가', run: () => { multiSel.add(s.id); saveMultiSel(); openMulti(); },
       title: '체크한 여러 세션에 같은 명령을 보내고 서버마다 결과를 봅니다' },
+    tempBadge.sid === s.id
+      ? { label: 'CPU 온도 표시 끄기', run: () => wa.tempSet(null).catch((err) => flash('온도 표시를 끄지 못했습니다: ' + errText(err))) }
+      : { label: 'CPU 온도 표시', title: '오른쪽 패널의 도구 옆에 이 서버의 CPU 온도를 띄웁니다.\n탭을 열지 않아도 10초마다 읽습니다',
+        run: () => wa.tempSet(s.id).catch((err) => flash('온도 표시를 켜지 못했습니다: ' + errText(err))) },
     { label: '편집', run: () => editSession(s) },
     { label: '복제', run: () => editSession({ ...s, id: null, name: s.name + ' 복사본', hasPassword: false }) },
     { label: '삭제', run: () => deleteSession(s) },
@@ -1923,6 +1927,40 @@ function historyBox(r) {
   if (cur) cur.lastElementChild.scrollIntoView({ block: 'end' });
 }
 
+// The CPU temperature of one saved session beside the right panel's 도구 title (main.js startTemp, lib/temp.js);
+// the panel is narrow, so the server's name is in the tooltip.
+let tempBadge = { sid: null };
+function tempBadgeEl() {
+  const x = tempBadge;
+  const t = x.temp;
+  const fresh = t && !x.note && !x.stopped;
+  const b = el('span', 'tb-temp ' + (fresh ? t.level : 'off'));
+  b.append(icon('thermo'), el('span', 'tb-temp-val', t ? `${t.c}°C` : '–'));
+  const lines = [`${x.name} (${x.host}) CPU 온도`];
+  if (t) {
+    lines.push(...t.sensors.map((y) => `${y.name}: ${y.c}°C`));
+    lines.push(`10초마다 갱신, 마지막 ${new Date(t.at).toLocaleTimeString('ko-KR', { hour12: false })}`);
+  }
+  if (x.note) lines.push('', x.note);
+  lines.push('', '오른쪽 클릭: 다시 읽기, 끄기');
+  b.title = lines.join('\n');
+  const menu = (e) => {
+    e.preventDefault();
+    showMenu(e, [
+      { label: '다시 읽기', run: () => wa.tempRestart().catch((err) => flash('온도를 다시 읽지 못했습니다: ' + errText(err))), title: '서버에 다시 접속해 온도를 읽습니다' },
+      { label: '온도 표시 끄기', run: () => wa.tempSet(null).catch((err) => flash('온도 표시를 끄지 못했습니다: ' + errText(err))) },
+    ]);
+  };
+  b.addEventListener('contextmenu', menu);
+  b.addEventListener('click', menu);
+  return b;
+}
+function setTempBadge(x) {
+  tempBadge = x || { sid: null };
+  const box = $('tools-temp');
+  if (box) box.replaceChildren(...(tempBadge.sid ? [tempBadgeEl()] : []));
+}
+
 function renderToolBar() {
   const bar = $('tool-bar');
   if (!bar) return;
@@ -1972,7 +2010,17 @@ function renderToolBar() {
     b.addEventListener('click', run);
     return b;
   }) : [];
-  bar.replaceChildren(bc, el('span', 'tb-sep'), ...btns, add, el('span', 'tb-fill'), ...panes, ...(panes.length ? [el('span', 'tb-sep')] : []), gear);
+  // The focused tmux window's folder (its active pane's, else its project's) at the bar's left end.
+  const t = activeCell && activeCell.tab;
+  const proj = t && t.kind === 'window' ? projectOf(t.session) : null;
+  const win = proj && proj.windows.find((w) => w.index === t.window);
+  const dirPath = (win && win.dir) || (proj && proj.main) || '';
+  const dir = dirPath ? el('span', 'tb-dir') : null;
+  if (dir) {
+    dir.append(icon('folder'), el('span', null, dirPath.split('/').filter(Boolean).pop() || dirPath));
+    dir.title = dirPath;
+  }
+  bar.replaceChildren(...(dir ? [dir, el('span', 'tb-sep')] : []), bc, el('span', 'tb-sep'), ...btns, add, el('span', 'tb-fill'), ...panes, ...(panes.length ? [el('span', 'tb-sep')] : []), gear);
   bar.oncontextmenu = (e) => { if (e.target === bar || e.target.classList.contains('tb-fill')) { e.preventDefault(); showMenu(e, [{ label: '버튼 바 숨기기', run: () => setToolBar(false), title: '도구 패널의 "버튼 바 보이기"로 다시 켭니다' }]); } };
 }
 
@@ -3508,7 +3556,13 @@ function row(cls, parts, onClick, title) {
 }
 
 const dot = (kind) => el('span', 'dot ' + (kind || ''));
-const badge = (text) => (text ? el('span', 'badge', text) : null);
+const badge = (text, kind) => (text ? el('span', 'badge' + (kind ? ' ' + kind : ''), text) : null);
+// A window's agent asks (a question or permission prompt, or an older hook that does not say) and nobody answered:
+// 응답 대기, the pulsing accent. Its last turn just ended (Stop) instead: 작업 종료, a quiet dot and badge.
+const askingOf = (w) => !!(w && w.awaiting && w.awaiting.event !== 'stop');
+const finishedOf = (w) => !!(w && (w.done || (w.awaiting && w.awaiting.event === 'stop')));
+const winDot = (w) => dot(w && w.waiting ? 'wait' : askingOf(w) ? 'attn' : finishedOf(w) ? 'done' : w && w.claude ? 'claude' : '');
+const winBadge = (w) => (w.waiting ? badge('대기') : w.done ? badge('종료', 'done') : null);
 
 // Line icons (inline SVG in currentColor) so project, window and worktree rows read apart at a glance.
 const ICONS = {
@@ -3533,6 +3587,7 @@ const ICONS = {
   todoOpen: 'M14 8A6 6 0 1 1 2 8a6 6 0 1 1 12 0', // 할 일: not done yet (press to finish)
   todoDone: 'M14 8A6 6 0 1 1 2 8a6 6 0 1 1 12 0M5.3 8.2l1.9 1.9 3.6-4', // 할 일: done (press to reopen)
   flag: 'M3.5 14.5V1.8M3.5 2.5h8.5l-2 3 2 3H3.5', // 할 일: 우선순위
+  thermo: 'M6.5 9.3V3a1.5 1.5 0 0 1 3 0v6.3a2.8 2.8 0 1 1-3 0zM8 6v5', // CPU 온도
 };
 function icon(name) {
   const ns = 'http://www.w3.org/2000/svg';
@@ -3826,7 +3881,8 @@ function renderProject(p) {
   const open = expanded.has(p.key);
   const claude = p.windows.filter((w) => w.claude).length;
   const waiting = p.waiting || p.windows.some((w) => w.waiting);
-  const attn = p.windows.some((w) => w.awaiting);
+  const attn = p.windows.some(askingOf);
+  const finished = !waiting && !attn && p.windows.some(finishedOf);
   const li = el('li', 'project');
   li.dataset.key = p.key;
   // Every project has it, a tmux session with no folder under ~/project too (its window opens where the session started).
@@ -3842,8 +3898,8 @@ function renderProject(p) {
     icon(open ? 'folderOpen' : 'folder'),
     el('span', 'name', projLabel(p)),
     claude ? el('span', 'count', String(claude)) : null,
-    badge(waiting ? '대기' : ''),
-    attn && !open ? dot('attn') : null,
+    waiting ? badge('대기') : finished && p.windows.some((w) => w.done) ? badge('종료', 'done') : null,
+    !open && (attn || finished) ? dot(attn ? 'attn' : 'done') : null,
     star,
     plus,
   ], () => { launchKey = p.key; save('wa.launchKey', launchKey); agentChatHeadClick(p) || toggle(expanded, p.key, 'wa.expanded'); }, projectLabels[p.key] ? `서버 폴더: ${p.session}` : p.session !== p.name ? `서버에서 쓰는 이름: ${p.session}` : '');
@@ -3867,11 +3923,11 @@ function renderProject(p) {
     const tab = { kind: 'window', session: p.session, window: w.index };
     const active = same(current, tab);
     const login = agentHint(w.agents, hintClash);
-    const wr = row((active ? 'win active' : cellOf(tab) ? 'win in-cell' : 'win') + (w.awaiting ? ' attn' : ''), [
-      dot(w.waiting ? 'wait' : w.awaiting ? 'attn' : w.claude ? 'claude' : ''),
+    const wr = row((active ? 'win active' : cellOf(tab) ? 'win in-cell' : 'win') + (askingOf(w) ? ' attn' : ''), [
+      winDot(w),
       icon('term'),
       el('span', 'name', w.name),
-      badge(w.waiting ? '대기' : ''),
+      winBadge(w),
       login ? el('span', 'hint login', login) : null,
       el('span', 'hint idx', `#${w.index}`),
     ], () => selectWindow(p.session, w.index), windowTitle(w) || (w.claude ? 'claude 실행 중' : `#${w.index}`));
@@ -3957,9 +4013,9 @@ function winTabButton(x, split) {
   const p = projectOf(x.session);
   const w = p && p.windows.find((v) => v.index === x.window);
   const on = split ? !!cellOf(tab) : same(tab, current);
-  const b = el('button', (on ? 'on' : cellOf(tab) ? 'in-cell' : '') + (w && w.awaiting ? ' attn' : ''));
+  const b = el('button', (on ? 'on' : cellOf(tab) ? 'in-cell' : '') + (askingOf(w) ? ' attn' : ''));
   b.title = (w && windowTitle(w)) || `${x.session} · 창 #${x.window}`;
-  b.append(dot(w && w.waiting ? 'wait' : w && w.awaiting ? 'attn' : w && w.claude ? 'claude' : ''), el('span', 'label', `${p ? p.name : x.session} · ${w ? w.name : '#' + x.window}`));
+  b.append(winDot(w), el('span', 'label', `${p ? p.name : x.session} · ${w ? w.name : '#' + x.window}`));
   if (split || !on || mainTabs.length > 1) {
     const close = el('span', 'x', '×');
     close.title = '탭만 닫습니다. 서버에서 하던 작업은 계속됩니다';
@@ -4386,6 +4442,8 @@ async function expiredDialog({ who, target, current, currentPh = '관리자가 �
 }
 
 async function main() {
+  wa.onTemp(setTempBadge);
+  wa.tempGet().then(setTempBadge, () => {});
   wa.onData((id, d) => { const t = terms.get(id); if (t) t.term.write(id.startsWith('ssh-') ? highlight(id, t.term, d) : d); });
   wa.onSshStats((id, s) => {
     const tab = sshTabs.find((x) => x.tid === id);
@@ -4430,6 +4488,7 @@ async function main() {
   setupUpdateButton();
   if (mode === 'tmux') memGuardSetup(); // renderer/memguard.js: the footer line, warnings, the 도구 row's count
   if (mode === 'tmux') assistantSetup(); // renderer/assistant.js: 비서, the 도구 row's count
+  awakeSetup(); // renderer/awake.js: 컴퓨터 절전 방지, the footer switch
   // Restarted into a new build: what changed since the one this PC ran before.
   wa.updateNews().then((n) => { if (n) showChanges('새 버전으로 업데이트했습니다', n.items, `${buildLabel(n.from)} 버전 이후 달라진 점입니다.`, '닫은 뒤에도 설정 > 업데이트 > 업데이트 내역에서 다시 볼 수 있습니다.'); }).catch(() => {});
   if (info.ui && info.ui.fontSize) fontSize = info.ui.fontSize;
@@ -5554,6 +5613,7 @@ async function openSettings(focus) {
       + '답변 중이거나 질문·권한 확인 중에는 하지 않습니다. 같은 대화는 15분에 한 번만, 지금 보고 있는 창은 건너뜁니다.'))));
   const memCard = memGuardSettingsCard(s.ui && s.ui.memGuard); // renderer/memguard.js
   page.appendChild(serverCard(memCard.el));
+  if (mode === 'tmux' && PHONE_READY) page.appendChild(serverCard(phoneSettingsCard())); // renderer/phone.js: 폰 연결
 
   const term = el('form', 'grid');
   const themeField = el('label', 'field');
@@ -5576,6 +5636,7 @@ async function openSettings(focus) {
   term.querySelector('input[name=fontSize]').addEventListener('input', drawPreview);
   drawPreview();
   page.appendChild(card('터미널', term, preview));
+  page.appendChild(awakeSettingsCard()); // renderer/awake.js, saved on change
   page.appendChild(serverCard(agentChatSettingsCard())); // 화면 방식: 터미널 / 대화형 (renderer/agentchat.js)
 
   // 정식 (GitHub) for everyone; 개발 (the work server's release folders) only in the tmux mode.
@@ -9281,9 +9342,10 @@ async function openChat() {
 }
 
 // --- 주의 표시, 알림 기록, 내 MR -----------------------------------------------------------------------
-// A window whose agent waits for an answer (tree `awaiting`, lib/hub.js: its turn ended or it asks, and nobody typed
-// into it since) gets a ring around its cell and an accent dot on its tab and sidebar row.
-// Ctrl+Shift+U goes to the next waiting window. 알림 기록 lists this run's notices; 내 MR the watched pipelines.
+// A window whose agent asks (tree `awaiting`, lib/hub.js, a question or permission prompt nobody typed into since)
+// gets a ring around its cell and an accent dot on its tab and sidebar row; one whose turn just ended (event 'stop',
+// 작업 종료) only a quiet dot (askingOf / finishedOf). Ctrl+Shift+U goes to the next waiting window, questions first.
+// 알림 기록 lists this run's notices; 내 MR the watched pipelines.
 
 const awaitingOf = (tab) => {
   if (!tab || tab.kind !== 'window') return null;
@@ -9296,7 +9358,8 @@ const awaitingOf = (tab) => {
 function renderAttention() {
   for (const c of allCells()) {
     cellEl(c);
-    c.el.classList.toggle('attn', mode === 'tmux' && !!awaitingOf(c.tab));
+    const a = awaitingOf(c.tab);
+    c.el.classList.toggle('attn', mode === 'tmux' && !!a && a.event !== 'stop'); // a finished turn gets no ring
   }
 }
 

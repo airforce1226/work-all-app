@@ -52,10 +52,10 @@ test('parseProbe groups panes into sessions and windows', () => {
     'WA_CUR=alpha-web:1', '',
   ].join('\n'));
   assert.deepStrictEqual(out, [{ session: 'alpha-web', windows: [
-    { index: 1, id: null, name: 'claude', claude: true, codex: false, claudePanes: 2, codexPanes: 0, activePane: '%2', paths: ['/h/project/alpha-web', '/h/project/alpha-web-wt-ID-1'] },
-    { index: 2, id: null, name: 'shell', claude: false, codex: false, claudePanes: 0, codexPanes: 0, activePane: '%4', paths: ['/h/project/a\tb'] },
-    { index: 3, id: null, name: 'codex', claude: false, codex: true, claudePanes: 0, codexPanes: 1, activePane: null, paths: ['/h/project/alpha-web'] },
-    { index: 5, id: '@12', name: '새 창', claude: false, codex: false, claudePanes: 0, codexPanes: 0, activePane: '%7', paths: ['/h/project/alpha-web'] },
+    { index: 1, id: null, name: 'claude', claude: true, codex: false, claudePanes: 2, codexPanes: 0, activePane: '%2', dir: '/h/project/alpha-web-wt-ID-1', paths: ['/h/project/alpha-web', '/h/project/alpha-web-wt-ID-1'] },
+    { index: 2, id: null, name: 'shell', claude: false, codex: false, claudePanes: 0, codexPanes: 0, activePane: '%4', dir: '/h/project/a\tb', paths: ['/h/project/a\tb'] },
+    { index: 3, id: null, name: 'codex', claude: false, codex: true, claudePanes: 0, codexPanes: 1, activePane: null, dir: null, paths: ['/h/project/alpha-web'] },
+    { index: 5, id: '@12', name: '새 창', claude: false, codex: false, claudePanes: 0, codexPanes: 0, activePane: '%7', dir: '/h/project/alpha-web', paths: ['/h/project/alpha-web'] },
   ] }]);
 });
 

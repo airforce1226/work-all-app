@@ -39,13 +39,15 @@ const PATH_RE = /^\/[A-Za-z0-9._/-]{1,200}$/;
 // time are read with the shell's own `read`. A folder or command line could hold a tab or a newline: the folder's
 // become '?', and the whole line goes through tr so a newline can never start a forged row; a line that still has
 // more fields than it should is dropped by parse. meminfo: a test-only file in place of /proc/meminfo (fake-ssh runs).
-function script({ meminfo = '/proc/meminfo' } = {}) {
+// top: how many of the biggest processes to read (TOP; a test that needs its own process listed reads more).
+function script({ meminfo = '/proc/meminfo', top = TOP } = {}) {
   if (!PATH_RE.test(meminfo) || meminfo.includes('..')) throw new Error('invalid meminfo path');
+  if (!Number.isInteger(top) || top < 1 || top > 10000) throw new Error('invalid top');
   return `u=$(id -u)
 printf 'WA_UID=%s\\n' "$u"
 grep -E '^(MemTotal|MemAvailable|SwapTotal|SwapFree):' '${meminfo}' 2>/dev/null | sed 's/^/WA_M /'
 set -f
-ps -u "$u" -o pid=,uid=,rss=,etimes=,args= --sort=-rss 2>/dev/null | head -n ${TOP} | while read -r p o r e a; do
+ps -u "$u" -o pid=,uid=,rss=,etimes=,args= --sort=-rss 2>/dev/null | head -n ${top} | while read -r p o r e a; do
   [ "$o" = "$u" ] || continue
   read -r s < "/proc/$p/stat" 2>/dev/null || continue
   s=\${s##*) }
