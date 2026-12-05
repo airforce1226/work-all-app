@@ -77,7 +77,8 @@ test('parse: messages for done and refused requests', () => {
 
 // The stub claude: a python binary copied under the name claude (comm and pane_current_command say claude). Like
 // Claude Code it keeps ~/.claude/sessions/<pid>.json and draws an input box between two rules; a line sent with Enter
-// goes to ~/stub-sent and makes it busy. It logs its arguments to ~/launched.log.
+// goes to ~/stub-sent and makes it busy. It logs its arguments to ~/launched.log. A '!' typed into the empty box turns
+// it to shell mode (the box starts with '! ', a Backspace on the empty box leaves it); its first line shows $STUB_SAY.
 const STUB = String.raw`
 import codecs, json, os, sys, termios, tty
 cfg = os.path.expanduser('~/.claude')
@@ -87,11 +88,12 @@ json.dump({'pid': os.getpid(), 'sessionId': 's1', 'status': 'idle'}, open(rec, '
 open(os.path.expanduser('~/launched.log'), 'a').write(json.dumps({'cwd': os.getcwd(), 'args': sys.argv[1:]}) + '\n')
 rule = '─' * 30
 line = ''
+shell = False
 dec = codecs.getincrementaldecoder('utf-8')()
 def draw():
-    sys.stdout.write('\x1b[4;1H\x1b[2K❯ ' + line)
+    sys.stdout.write('\x1b[4;1H\x1b[2K' + ('! ' if shell else '❯ ') + line)
     sys.stdout.flush()
-sys.stdout.write('\x1b[2J\x1b[H● ready\n\n' + rule + '\n\n' + rule + '\n  status\n')
+sys.stdout.write('\x1b[2J\x1b[H● ready ' + os.environ.get('STUB_SAY', '') + '\n\n' + rule + '\n\n' + rule + '\n  status\n')
 draw()
 tty.setraw(0)
 while True:
@@ -105,11 +107,16 @@ while True:
         continue
     if c in ('\r', '\n'):
         if line:
-            open(os.path.expanduser('~/stub-sent'), 'a').write(line + '\n')
+            open(os.path.expanduser('~/stub-sent'), 'a').write(('!' if shell else '') + line + '\n')
             json.dump({'pid': os.getpid(), 'sessionId': 's1', 'status': 'busy'}, open(rec, 'w'))
         line = ''
+        shell = False
     elif c == '\x7f':
+        if not line:
+            shell = False
         line = line[:-1]
+    elif c == '!' and not line and not shell:
+        shell = True
     else:
         line += c
     draw()
@@ -201,6 +208,12 @@ test('parse_menu: the same menus as phone.js menuOf, with the cursor and what th
   assert.strictEqual(py('parse_menu', ask.replace('  2. 422', '  5. 422')), null, 'options out of order');
   assert.strictEqual(py('parse_menu', ask.split('\n').slice(2).join('\n')), null, 'its start not on screen');
   const named = (name) => fx.find((f) => f.name === name).screen;
+  const onSubmit = py('parse_menu', named('multi-select').replace('❯ 1. [ ]', '  1. [ ]').replace('     Submit', '❯    Submit'));
+  assert.deepStrictEqual([onSubmit.cursor, onSubmit.options[2].hint], ['submit', ''], 'the cursor on the Submit line');
+  const review = named('the review screen');
+  assert.strictEqual(py('parse_menu', review.replace('Review your answers', 'Your answers')), null, 'without a footer only the review screen');
+  assert.strictEqual(py('parse_menu', review.replace('❯ 1. Submit', '  1. Submit')), null, 'no cursor');
+  assert.strictEqual(py('parse_menu', `${review}\n  next line`), null, 'the options are the last lines');
   assert.strictEqual(py('text_blocker', py('clean', py('parse_menu', named('a wrapped deploy token')).guard)), null, 'shown as is, the wrapped token passes BLOCK');
   const hidden = py('parse_menu', named('a rule inside the command'));
   assert.strictEqual(py('text_blocker', py('clean', hidden.guard.split('\n').slice(hidden.start).join('\n'))), null,
@@ -243,7 +256,11 @@ test('script: choose takes a pane, an option number 1..9, its label and the menu
 });
 
 // A Claude showing a choice menu (~/menu.json: { head: lines above the options, options, digit: 'select' | 'move' |
-// 'none' | 'vanish', bare: no line of Claude above it }) until one is chosen (~/stub-chosen), then its input box, which
+// 'none' | 'vanish' | 'tick', bare: no line of Claude above it, nofoot: no footer }) until one is chosen (~/stub-chosen), then its input box, which
+// 'tick': a multi-select as Claude Code 2.1 draws it (seen live): options '[ ] x' / '[✔] x', a digit ticks or unticks
+// its option and leaves the cursor, ↓ goes through the options to the Submit line under them, Enter ticks the option
+// under the cursor or, on Submit, answers with the ticked labels ('ticked: a, b'); then 'Chat about this' below a rule.
+// stuck: its digits tick nothing.
 // takes keys; it looks for a new menu.json five times a second. 'vanish': the menu closes just before the digit
 // arrives, which then goes into the input box.
 const MENU_STUB = String.raw`
@@ -253,13 +270,19 @@ os.makedirs(os.path.join(cfg, 'sessions'), exist_ok=True)
 json.dump({'pid': os.getpid(), 'sessionId': 's2', 'status': 'idle'}, open(os.path.join(cfg, 'sessions', '%d.json' % os.getpid()), 'w'))
 MJ = os.path.expanduser('~/menu.json')
 rule = '─' * 40
-menu, cur, line = None, 1, ''
+menu, cur, line, ticked = None, 1, '', set()
 def draw():
     out = [] if menu and menu.get('bare') else ['● 물어볼 것이 있습니다.', '']
-    if menu:
+    if menu and menu.get('digit') == 'tick':
+        k = len(menu['options'])
+        out += [rule] + menu['head'] + ['']
+        out += ['%s %d. [%s] %s' % ('❯' if i + 1 == cur else ' ', i + 1, '✔' if i + 1 in ticked else ' ', o) for i, o in enumerate(menu['options'])]
+        out += [('❯' if cur == k + 1 else ' ') + '    Submit', rule, '%s %d. Chat about this' % ('❯' if cur == k + 2 else ' ', k + 1), '', 'Enter to select · ↑/↓ to navigate · Esc to cancel']
+    elif menu:
         out += [rule] + menu['head'] + ['']
         out += ['%s %d. %s' % ('❯' if i + 1 == cur else ' ', i + 1, o) for i, o in enumerate(menu['options'])]
-        out += ['', 'Enter to select · ↑/↓ to navigate · Esc to cancel']
+        if not menu.get('nofoot'):  # the review screen of a multi-question AskUserQuestion has none
+            out += ['', 'Enter to select · ↑/↓ to navigate · Esc to cancel']
     else:
         out += [rule, '❯ ' + line, rule, '  status']
     sys.stdout.write('\x1b[2J\x1b[H' + '\r\n'.join(out))
@@ -273,7 +296,7 @@ tty.setraw(0)
 draw()
 while True:
     if menu is None and os.path.exists(MJ):
-        menu, cur = json.load(open(MJ)), 1
+        menu, cur, ticked = json.load(open(MJ)), 1, set()
         draw()
     if not select.select([0], [], [], 0.2)[0]:
         continue
@@ -286,6 +309,24 @@ while True:
         draw()
         continue
     if menu.get('digit') == 'none':
+        continue
+    if menu.get('digit') == 'tick':
+        k = len(menu['options'])
+        if c == b'\x1b':
+            c += os.read(0, 2)
+        if c == b'\x1b[B':
+            cur = min(cur + 1, k + 2)
+        elif c == b'\x1b[A':
+            cur = max(cur - 1, 1)
+        elif c.isdigit() and 1 <= int(c) <= k and not menu.get('stuck'):
+            ticked ^= {int(c)}
+        elif c in (b'\r', b'\n') and cur <= k:
+            ticked ^= {cur}
+        elif c in (b'\r', b'\n') and cur == k + 1:
+            open(os.path.expanduser('~/stub-chosen'), 'a').write('ticked: ' + ', '.join(menu['options'][i - 1] for i in sorted(ticked)) + '\n')
+            menu = None
+            os.remove(MJ)
+        draw()
         continue
     if c.isdigit() and 1 <= int(c) <= len(menu['options']):
         if menu.get('digit') == 'vanish':
@@ -328,7 +369,7 @@ test('choose on a private tmux: guards first, the option pressed, the menu check
   };
   const show = async (menu) => {
     fs.writeFileSync(H('menu.json'), JSON.stringify(menu));
-    await until(() => /Enter to select/.test(capture()));
+    await until(() => /Enter to select|Review your answers/.test(capture()));
     seen = P.menuOf(sh(`tmux capture-pane -p -J -t '${pane}' -S -80`));
     assert.ok(seen, 'the PC reads it');
   };
@@ -371,8 +412,40 @@ test('choose on a private tmux: guards first, the option pressed, the menu check
   assert.strictEqual(pick(1, { mode: 'auto' }).reason, 'toolong', 'nothing of Claude above it: the assistant cannot check it whole');
   await answer('2');
   await show({ head: [' ☐ 기능', '', '│ 어떤 기능을 넣을까요?'], options: ['[ ] 로그인', '[ ] 검색'], digit: 'select' });
-  assert.strictEqual(pick(1).reason, 'multi');
+  assert.strictEqual(pick(1).reason, 'multi', 'one option alone is not how a multi-select is answered');
   await answer('1');
+  // A multi-select (keys as Claude Code 2.1 takes them, digit 'tick'): the boxes set to exactly ns, then Submit.
+  const many = (ns, over = {}) => pick(1, { n: undefined, ns, label: ns.map((n) => seen.options[n - 1].label.replace(/^\[.\] /, '')).join(', '), ...over });
+  const MULTI = { head: ['←  ☐ 기능  ✔ Submit  →', '', '│ 어떤 기능을 넣을까요?'], options: ['로그인', '검색', '알림', 'Type something'], digit: 'tick' };
+  await show(MULTI);
+  assert.deepStrictEqual(seen.options.map((o) => [o.label, o.hint]), [['[ ] 로그인', ''], ['[ ] 검색', ''], ['[ ] 알림', ''], ['[ ] Type something', ''], ['Chat about this', '']],
+    'the Submit line is no hint');
+  assert.strictEqual(many([4]).reason, 'typing', 'a written answer: at the PC');
+  assert.strictEqual(many([1], { mode: 'auto' }).reason, 'multi', 'the assistant on its own does not tick boxes');
+  assert.strictEqual(many([1], { labels: ['로그인', '검색'] }).reason, 'changed', 'another list of options');
+  sh(`tmux send-keys -t '${pane}' 2`); // ticked at the PC meanwhile: the phone's picks still decide, box by box
+  await until(() => /\[✔\] 검색/.test(capture()));
+  const two = many([1, 3]);
+  assert.ok(two.ok, two.message);
+  assert.strictEqual(two.message, '폰에서 선택: 로그인, 알림');
+  assert.match(read('stub-chosen'), /ticked: 로그인, 알림\n$/, '2 unticked, 1 and 3 ticked, then Submit');
+  await show({ ...MULTI, head: ['←  ☐ 기능  ✔ Submit  →', '', '│ 무엇을 끌까요?'] });
+  sh(`tmux send-keys -t '${pane}' Down`); // the cursor elsewhere: ↓ from where it is
+  await until(() => /❯ 2\./.test(capture()));
+  seen = P.menuOf(sh(`tmux capture-pane -p -J -t '${pane}' -S -80`));
+  const one = many([3]);
+  assert.ok(one.ok, one.message);
+  assert.match(read('stub-chosen'), /ticked: 알림\n$/);
+  await show({ ...MULTI, stuck: true });
+  assert.strictEqual(many([2]).reason, 'notsent', 'a box that does not tick: stopped before Submit');
+  assert.ok(/❯ 1\. \[ \] 로그인/.test(capture()) && !/ticked: 검색/.test(read('stub-chosen')), 'nothing answered, the cursor not moved');
+  await answer('Down Down Down Down Enter');
+  await show({ head: ['←  ☒ 첫째  ☒ 둘째  ✔ Submit  →', '', 'Review your answers', '', ' │ ● 첫째 질문?', '   → 예 (Recommended)'],
+    options: ['Submit answers', 'Cancel'], digit: 'move', nofoot: true });
+  assert.strictEqual(seen.title, 'Review your answers');
+  const sub = pick(1);
+  assert.ok(sub.ok, sub.message);
+  assert.match(read('stub-chosen'), /Submit answers\n$/, 'the review screen without a footer: the digit, then Enter');
   await show({ head: [' Bash command', '', '   ls', '', ' Do you want to proceed?'], options: ['Yes', 'No'], digit: 'vanish' });
   assert.strictEqual(pick(1).reason, 'notsent', 'the menu went before the key, which went into the input box');
   await until(() => /^❯ \s*$/m.test(capture()));
@@ -382,7 +455,8 @@ test('choose on a private tmux: guards first, the option pressed, the menu check
 
   const log = read('.work-all/assistant/actions.jsonl').trim().split('\n').map((l) => JSON.parse(l));
   assert.deepStrictEqual(log.map((e) => `${e.verb} ${e.ok ? 'ok' : e.reason}`), ['choose noclaude', 'choose nomenu', 'choose changed', 'choose changed', 'choose changed',
-    'choose changed', 'choose typing', 'choose copymode', 'choose ok', 'choose persist', 'choose ok', 'choose blocked', 'choose ok', 'choose toolong', 'choose multi', 'choose notsent', 'choose notsent']);
+    'choose changed', 'choose typing', 'choose copymode', 'choose ok', 'choose persist', 'choose ok', 'choose blocked', 'choose ok', 'choose toolong', 'choose multi', 'choose typing', 'choose multi', 'choose changed', 'choose ok', 'choose ok', 'choose notsent',
+    'choose ok', 'choose notsent', 'choose notsent']);
   assert.deepStrictEqual([log[8].n, log[8].text, log[8].label], [2, '422 Unprocessable Entity', '422 Unprocessable Entity']);
 });
 
@@ -405,4 +479,116 @@ test('suggestions: what each item can be handed over as, and none of their texts
   const all = [...w(0), ...['unpushed', 'dirty', 'merged', 'merged-main', 'behind', 'missing'].flatMap((k) => s(git(k)))];
   assert.strictEqual(all.length, 8);
   for (const x of all) assert.strictEqual(py('text_blocker', py('clean', x.text)), null, x.label);
+});
+
+test('paths_last: leading paths of existing files go to the end; a slash command or a missing path stays', () => {
+  const f = path.join(tmp, 'clip 1.png');
+  fs.writeFileSync(f, 'x');
+  const g = path.join(tmp, 'b.png');
+  fs.writeFileSync(g, 'x');
+  assert.strictEqual(py('paths_last', `${g} 이거 봐줘`), `이거 봐줘 ${g}`);
+  assert.strictEqual(py('paths_last', `'${f}' ${g} 둘 다`), `둘 다 '${f}' ${g}`);
+  assert.strictEqual(py('paths_last', `${g} `), `첨부한 파일: ${g}`);
+  assert.strictEqual(py('paths_last', '/compact'), '/compact');
+  const bare = path.join(tmp, 'init');
+  fs.writeFileSync(bare, 'x');
+  assert.strictEqual(py('paths_last', bare), bare, 'a file without an extension may be a command\'s name (/init): left alone');
+  assert.strictEqual(py('paths_last', '/nope/x.png 봐줘'), '/nope/x.png 봐줘');
+  assert.throws(() => act.script({ verb: 'send', pane: '%1', text: 'x', mode: 'auto', onTyped: 'clear', expect: 'a' }), /onTyped/);
+  assert.throws(() => act.script({ verb: 'send', pane: '%1', text: 'x', onTyped: 'drop', expect: 'a' }), /onTyped/);
+  assert.match(act.describe({ ok: true, verb: 'send', submitted: 'abc', started: true }), /PC 입력창의 글을 보냈습니다/);
+});
+
+test('send on a private tmux: text already in the box comes back, is cleared or sent as it is on request; an upload\'s path goes last', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-act-typed-'));
+  const H = (...x) => path.join(home, ...x);
+  const env = { ...process.env, WA_TEST_HOME: home };
+  const sh = (script) => execFileSync(path.join(__dirname, 'fake-ssh'), ['-T', 'tester@localhost', 'sh'], { input: script, env, encoding: 'utf8' });
+  t.after(() => {
+    if (fs.existsSync(H('tmux'))) { try { sh('tmux kill-server 2>/dev/null; true'); } catch { /* gone */ } }
+    rmTree(home);
+  });
+  for (const d of ['bin', 'stub', 'project/alpha']) fs.mkdirSync(H(d), { recursive: true });
+  fs.copyFileSync(fs.realpathSync(execFileSync('sh', ['-c', 'command -v python3'], { encoding: 'utf8' }).trim()), H('stub', 'claude'));
+  fs.chmodSync(H('stub', 'claude'), 0o755);
+  fs.writeFileSync(H('stub', 'stub.py'), STUB);
+  fs.writeFileSync(H('bin', 'claude'), `#!/bin/sh\nexec "${home}/stub/claude" "${home}/stub/stub.py" "$@"\n`, { mode: 0o755 });
+  const run = (req) => act.parse(sh(act.script(req)));
+  const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+  const until = async (fn, ms = 10000) => { const end = Date.now() + ms; while (Date.now() < end) { if (fn()) return; await pause(100); } throw new Error('timed out'); };
+  const read = (f) => (fs.existsSync(H(f)) ? fs.readFileSync(H(f), 'utf8') : '');
+  sh(`tmux new-session -d -s alpha -x 120 -y 20 -c "$HOME/project/alpha" 'bash --noprofile --norc'`);
+  const pane = sh("tmux display -p -t '=alpha:' '#{pane_id}'").trim();
+  sh(`tmux send-keys -t '${pane}' 'claude' Enter`);
+  await until(() => sh(`tmux display -p -t '${pane}' '#{pane_current_command}'`).trim() === 'claude' && read('launched.log'));
+  await pause(300);
+
+  sh(`tmux send-keys -t '${pane}' -l 'PC에서 쓰던 글'`);
+  await pause(300);
+  const t1 = run({ verb: 'send', pane, text: '폰 글' });
+  assert.deepStrictEqual([t1.reason, t1.typed, t1.clearable], ['typed', 'PC에서 쓰던 글', true]);
+  assert.strictEqual(run({ verb: 'send', pane, text: '폰 글', onTyped: 'clear', expect: '다른 글' }).reason, 'typed', 'only the text the person saw is erased');
+  const cleared = run({ verb: 'send', pane, text: '폰 글', onTyped: 'clear', expect: 'PC에서 쓰던 글' });
+  assert.ok(cleared.ok, cleared.message);
+  assert.strictEqual(read('stub-sent'), '폰 글\n');
+
+  await until(() => { const r = sh(`tmux capture-pane -p -t '${pane}'`); return /^❯\s*$/m.test(r); });
+  sh(`tmux send-keys -t '${pane}' -l 'PC 둘'`);
+  await pause(300);
+  const sub = run({ verb: 'send', pane, text: '폰 셋', onTyped: 'submit', expect: 'PC 둘' });
+  assert.deepStrictEqual([sub.ok, sub.submitted, sub.started], [true, 'PC 둘', true], sub.message);
+  assert.strictEqual(read('stub-sent'), '폰 글\nPC 둘\n', 'the PC text went, not the phone\'s');
+
+  fs.writeFileSync(H('clip.png'), 'x');
+  await pause(300);
+  const img = run({ verb: 'send', pane, text: `${H('clip.png')} 이거 봐줘` });
+  assert.ok(img.ok, img.message);
+  assert.strictEqual(read('stub-sent'), `폰 글\nPC 둘\n이거 봐줘 ${H('clip.png')}\n`);
+  assert.strictEqual(run({ verb: 'send', pane, text: '/compact' }).reason, 'leading', 'a slash command is still not typed');
+});
+
+test('type on a private tmux: a clicked ! command goes into the empty box of the Claude under the click, never with Enter', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-act-type-'));
+  const H = (...x) => path.join(home, ...x);
+  const env = { ...process.env, WA_TEST_HOME: home };
+  const sh = (script) => execFileSync(path.join(__dirname, 'fake-ssh'), ['-T', 'tester@localhost', 'sh'], { input: script, env, encoding: 'utf8' });
+  t.after(() => {
+    if (fs.existsSync(H('tmux'))) { try { sh('tmux kill-server 2>/dev/null; true'); } catch { /* gone */ } }
+    rmTree(home);
+  });
+  for (const d of ['bin', 'stub']) fs.mkdirSync(H(d), { recursive: true });
+  fs.copyFileSync(fs.realpathSync(execFileSync('sh', ['-c', 'command -v python3'], { encoding: 'utf8' }).trim()), H('stub', 'claude'));
+  fs.chmodSync(H('stub', 'claude'), 0o755);
+  fs.writeFileSync(H('stub', 'stub.py'), STUB);
+  fs.writeFileSync(H('bin', 'claude'), `#!/bin/sh\nexec "${home}/stub/claude" "${home}/stub/stub.py" "$@"\n`, { mode: 0o755 });
+  const run = (req) => act.parse(sh(act.script(req)));
+  const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+  const until = async (fn, ms = 10000) => { const end = Date.now() + ms; while (Date.now() < end) { if (fn()) return; await pause(100); } throw new Error('timed out'); };
+  const read = (f) => (fs.existsSync(H(f)) ? fs.readFileSync(H(f), 'utf8') : '');
+
+  // A Claude on the left (columns 0..59), a shell on the right.
+  sh(`tmux new-session -d -s gamma -x 120 -y 20 -c "$HOME" 'bash --noprofile --norc'`);
+  sh(`tmux split-window -h -l 59 -t '=gamma:' 'bash --noprofile --norc'`);
+  const window = Number(sh("tmux display -p -t '=gamma:' '#{window_index}'").trim());
+  const [left] = sh("tmux list-panes -t '=gamma:' -F '#{pane_id}'").trim().split('\n');
+  sh(`tmux send-keys -t '${left}' "STUB_SAY='! echo hi; there' claude" Enter`);
+  await until(() => sh(`tmux display -p -t '${left}' '#{pane_current_command}'`).trim() === 'claude' && read('launched.log'));
+  await pause(300);
+  const top = Number(sh(`tmux display -p -t '${left}' '#{pane_top}'`).trim()); // under a pane border line when it has one
+  const type = (x, text) => run({ verb: 'type', session: 'gamma', window, x, y: top, text });
+
+  assert.throws(() => act.script({ verb: 'type', session: 'gamma', window, x: 2, y: 0, text: 'echo hi' }), /not a ! command/);
+  assert.strictEqual(type(80, '! echo hi; there').reason, 'noclaude', 'the pane under the click is a shell');
+  assert.strictEqual(type(2, '! rm -rf ~').reason, 'nocmd', 'only a command on that pane\'s screen');
+  const ok = type(2, '! echo hi; there');
+  assert.ok(ok.ok, ok.message);
+  assert.strictEqual(ok.message, '입력창에 넣었습니다. 확인하고 Enter를 누르세요');
+  const box = sh(`tmux capture-pane -p -t '${left}'`).split('\n')[3];
+  assert.strictEqual(box.trimEnd(), '! echo hi; there', 'in shell mode, as typed');
+  assert.strictEqual(read('stub-sent'), '', 'never Enter');
+  assert.strictEqual(type(2, '! echo hi; there').reason, 'typed', 'not into a box holding text');
+  assert.strictEqual(read('.work-all/assistant/actions.jsonl'), '', 'a click in a terminal is not one of the assistant\'s requests');
+  sh(`tmux send-keys -t '${left}' Enter`);
+  await until(() => read('stub-sent'));
+  assert.strictEqual(read('stub-sent'), '!echo hi; there\n', 'the person\'s Enter runs it in shell mode');
 });

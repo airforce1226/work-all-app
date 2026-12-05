@@ -8,6 +8,7 @@
   --active: #094771;
   --idle: #6e6e6e;
   --claude: #3fb950;
+  --work: #58a6ff; /* an agent at work: the blue dot and its ripple (user, 2026-12-04) */
   --wait: #d29922;
   --error: #f85149;
   --term-bg: #012456; /* Campbell Powershell */
@@ -15,7 +16,7 @@
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
-  font: 13px "Segoe UI", "Malgun Gothic", sans-serif; overflow: hidden; }
+  font: 13px "Segoe UI", -apple-system, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; overflow: hidden; }
 body { display: flex; }
 
 #side { width: 260px; flex: none; background: var(--side); border-right: 1px solid var(--line);
@@ -40,11 +41,18 @@ body { display: flex; }
   color: var(--claude); font-size: 11px; text-align: center; }
 .hint { flex: none; color: var(--muted); font-size: 11px; }
 .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--idle); }
-.dot.claude { background: var(--claude); }
+.dot.claude { background: var(--work); }
+/* 일하는 중 (window and pane rows, tabs): a soft ripple out of the green dot, transform and opacity only, calmer and
+   slower to fade than the yellow pulse of a question (.dot.attn) */
+#side .dot.claude, .tabbar .dot.claude { position: relative; }
+#side .dot.claude::after, .tabbar .dot.claude::after { content: ""; position: absolute; inset: 0; border-radius: 50%; pointer-events: none;
+  background: var(--work); animation: work-ripple 1.6s ease-out infinite; }
+@keyframes work-ripple { from { transform: scale(1); opacity: .55; } to { transform: scale(2.6); opacity: 0; } }
+.dot.open { background: transparent; box-shadow: inset 0 0 0 1.5px var(--claude); } /* an agent open but idle; grey stays for a plain shell */
 .dot.wait { background: var(--wait); box-shadow: 0 0 0 3px rgba(210, 153, 34, .25); }
-.dot.done { background: transparent; box-shadow: inset 0 0 0 1.5px var(--claude); } /* 작업 종료: a ring, no pulse */
+.dot.done { background: var(--error); } /* 작업 종료: red, no pulse (user, 2026-12-02) */
 .badge { font-size: 11px; color: var(--wait); flex: none; }
-.badge.done { color: var(--muted); }
+.badge.done { color: var(--error); }
 #side .row.empty { color: var(--muted); cursor: default; font-weight: normal; }
 #side .row.empty:hover { background: none; }
 #side footer { padding: 8px 14px; color: var(--muted); font-size: 11px; border-top: 1px solid var(--line); }
@@ -65,7 +73,7 @@ body { display: flex; }
 .pane.shown { display: block; }
 /* A password prompt in the terminal (secret.js): keys go to the hidden password input, the badge says so. */
 .secret-input { position: absolute; left: 0; top: 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; pointer-events: none; }
-.secret-badge { position: absolute; z-index: 5; display: flex; gap: 6px; align-items: center; padding: 1px 8px; border-radius: 4px; background: var(--accent); color: #fff; font: 12px/18px "Malgun Gothic", system-ui, sans-serif; white-space: nowrap; pointer-events: none; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4); }
+.secret-badge { position: absolute; z-index: 5; display: flex; gap: 6px; align-items: center; padding: 1px 8px; border-radius: 4px; background: var(--accent); color: #fff; font: 12px/18px "Malgun Gothic", "Apple SD Gothic Neo", system-ui, sans-serif; white-space: nowrap; pointer-events: none; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4); }
 .secret-badge[hidden] { display: none; }
 .secret-caps { padding: 0 6px; border-radius: 3px; background: var(--error); font-weight: 600; }
 /* main area cells: one, or split boxes with dividers; a header per cell while split, the focused one marked */
@@ -78,7 +86,7 @@ body { display: flex; }
   color: var(--muted); font-size: 12px; border-bottom: 1px solid var(--line); user-select: none; }
 .cell-head[hidden] { display: none; }
 .cell-stats { flex: none; display: flex; gap: 14px; height: 20px; line-height: 20px; padding: 0 8px; overflow: hidden; white-space: nowrap;
-  background: var(--side); border-top: 1px solid var(--line); color: #d4d4d4; font: 11px/20px Consolas, "Malgun Gothic", monospace; }
+  background: var(--side); border-top: 1px solid var(--line); color: #d4d4d4; font: 11px/20px Consolas, Menlo, "Malgun Gothic", "Apple SD Gothic Neo", monospace; }
 .cell-stats[hidden] { display: none; }
 .cell-stats .label, .cell-stats .note { color: var(--muted); }
 .cell-stats .warn, .cell-stats .warn .label { color: var(--error); }
@@ -87,9 +95,9 @@ body { display: flex; }
 .cell-stats .cmd-toggle:hover { color: #fff; background: var(--hover); }
 .cell-stats .cmd-toggle.on { color: var(--accent); }
 .cmd-panel { flex: none; height: 38%; min-height: 140px; max-height: 480px; display: flex; flex-direction: column; background: var(--bg);
-  border-top: 1px solid var(--line); font: 12px Consolas, "D2Coding", "Malgun Gothic", monospace; }
+  border-top: 1px solid var(--line); font: 12px Consolas, Menlo, "D2Coding", "Malgun Gothic", "Apple SD Gothic Neo", monospace; }
 .cmd-out { flex: 1; min-height: 0; overflow: auto; padding: 4px 8px; user-select: text; }
-.cmd-empty { color: var(--muted); padding: 6px 0; font-family: "Segoe UI", "Malgun Gothic", sans-serif; }
+.cmd-empty { color: var(--muted); padding: 6px 0; font-family: "Segoe UI", -apple-system, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; }
 .cmd-run + .cmd-run { border-top: 1px solid var(--line); margin-top: 4px; padding-top: 4px; }
 .cmd-head { display: flex; align-items: center; gap: 10px; }
 .cmd-line { flex: 1; min-width: 0; color: #e6e6e6; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -105,7 +113,7 @@ body { display: flex; }
 .cmd-prompt { color: var(--muted); }
 .cmd-input { flex: 1; min-width: 0; background: #1b1b1c; color: var(--text); border: 1px solid #3c3c3c; border-radius: 3px; padding: 4px 6px; font: inherit; outline: none; }
 .cmd-input:focus { border-color: var(--accent); }
-.cmd-row button { flex: none; background: #3a3d41; color: var(--text); border: none; border-radius: 3px; padding: 4px 10px; cursor: pointer; font: 12px "Segoe UI", "Malgun Gothic", sans-serif; }
+.cmd-row button { flex: none; background: #3a3d41; color: var(--text); border: none; border-radius: 3px; padding: 4px 10px; cursor: pointer; font: 12px "Segoe UI", -apple-system, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; }
 .cmd-row button:hover:not(:disabled) { background: #45494e; }
 .cmd-row button:disabled { opacity: .45; cursor: default; }
 .cmd-row button.x { padding: 4px 8px; }
@@ -217,13 +225,13 @@ body { display: flex; }
 .page .check { display: flex; align-items: center; gap: 7px; cursor: pointer; }
 .page .check input { accent-color: #0e639c; width: 15px; height: 15px; }
 .page input[type=text], .page input[type=number], .page input[type=password] { background: #2d2d30; color: var(--text); border: 1px solid #3c3c3c;
-  border-radius: 4px; padding: 7px 9px; font: 13px "Segoe UI", "Malgun Gothic", sans-serif; }
+  border-radius: 4px; padding: 7px 9px; font: 13px "Segoe UI", -apple-system, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; }
 .page input:focus { outline: none; border-color: #007fd4; }
 /* The confirm dialog (.modal) sits on the body, outside any .page: it shares the page buttons. */
 .page .buttons, .modal .buttons { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0 10px; align-items: center; }
 .page .buttons[hidden], .modal .buttons[hidden] { display: none; }
 .page button, .modal button { background: #3a3d41; color: var(--text); border: none; border-radius: 4px; padding: 7px 14px; cursor: pointer;
-  font: 13px "Segoe UI", "Malgun Gothic", sans-serif; }
+  font: 13px "Segoe UI", -apple-system, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; }
 .page button:hover:not(:disabled), .modal button:hover:not(:disabled) { background: #45494e; }
 .page button.primary, .modal button.primary { background: #0e639c; color: #fff; }
 .page button.primary:hover:not(:disabled), .modal button.primary:hover:not(:disabled) { background: #1177bb; }
@@ -247,13 +255,13 @@ body { display: flex; }
 .server-check p { margin: 6px 0; }
 .server-check .sc-warn { color: var(--error); }
 .server-check .sc-cmd { margin: 4px 0; padding: 6px 8px; background: var(--term-bg); border: 1px solid var(--line); border-radius: 4px;
-  font: 12px Consolas, "D2Coding", monospace; white-space: pre-wrap; word-break: break-all; user-select: text; }
+  font: 12px Consolas, Menlo, "D2Coding", monospace; white-space: pre-wrap; word-break: break-all; user-select: text; }
 #gear { margin-left: auto; background: none; border: none; color: var(--muted); font-size: 16px; cursor: pointer;
   padding: 2px 4px; border-radius: 4px; line-height: 1; }
 #gear:hover { color: #fff; background: var(--hover); }
 #gear { position: relative; }
 #gear .gear-count { position: absolute; top: -6px; right: -8px; min-width: 16px; padding: 0 4px; border-radius: 8px; background: var(--wait);
-  color: #1e1e1e; font: 600 10px/16px "Segoe UI", sans-serif; text-align: center; }
+  color: #1e1e1e; font: 600 10px/16px "Segoe UI", -apple-system, sans-serif; text-align: center; }
 /* First run of an internal build (renderer.js internalSetupScreen): two big choices, short forms. */
 .page.onboard > * { max-width: 620px; }
 .page.onboard .ob-choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; margin: 8px 0 14px; }
@@ -266,9 +274,9 @@ body { display: flex; }
 .page.onboard .ob-form .field:first-child { grid-column: 1 / -1; }
 .page.onboard .ob-note { font-size: 12px; color: var(--muted); line-height: 1.5; }
 .page.onboard .ob-note.warn { color: var(--wait); }
-.page.onboard .ob-code strong { font: 600 16px Consolas, "D2Coding", monospace; letter-spacing: .06em; color: #fff; }
+.page.onboard .ob-code strong { font: 600 16px Consolas, Menlo, "D2Coding", monospace; letter-spacing: .06em; color: #fff; }
 .page .acc-requests { margin-bottom: 14px; }
-.page .acc-requests td.acc-code, .modal .acc-code-big { font-family: Consolas, "D2Coding", monospace; letter-spacing: .04em; }
+.page .acc-requests td.acc-code, .modal .acc-code-big { font-family: Consolas, Menlo, "D2Coding", monospace; letter-spacing: .04em; }
 .modal .acc-code-big { margin: 8px 0 12px; font-size: 20px; font-weight: 600; color: #fff; text-align: center; }
 .modal .check { display: flex; align-items: center; gap: 7px; cursor: pointer; }
 .page .acc-requests h3 { margin: 0 0 8px; font-size: 13px; color: var(--wait); }
@@ -299,10 +307,16 @@ body { display: flex; }
 .xterm .composition-view > span { display: inline-block; vertical-align: top; text-align: center; white-space: pre; }
 /* xterm draws its own viewport; keep the bar off the text and the track the terminal's colour. */
 .xterm .xterm-viewport { background-color: var(--term-bg) !important; overflow-y: auto; }
+/* A selection work-all draws inside one tmux pane (renderer.js setupDragSelect): over the text, under the IME helpers. */
+.xterm .drag-marks { position: absolute; inset: 0; pointer-events: none; z-index: 2; }
+.xterm .drag-marks > div { position: absolute; }
+/* every row of a '! command' wrapped over several rows, underlined while the pointer is on it (links.js) */
+.xterm .bang-marks { position: absolute; inset: 0; pointer-events: none; z-index: 2; }
+.xterm .bang-marks > div { position: absolute; height: 1px; background: currentColor; opacity: .85; }
 .placeholder { flex-direction: column; }
 .placeholder:has(.spin) { flex-direction: row; }
 .placeholder .redo { margin-top: 6px; background: #0e639c; color: #fff; border: none; border-radius: 4px; padding: 7px 14px;
-  cursor: pointer; font: 13px "Segoe UI", "Malgun Gothic", sans-serif; }
+  cursor: pointer; font: 13px "Segoe UI", -apple-system, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; }
 
 /* files: drop overlay, transfer box, files page */
 #banner.info { background: #1d2f3a; color: #8cc4ff; }
@@ -329,7 +343,7 @@ body { display: flex; }
 .page h3 { margin: 14px 0 6px; font-size: 12px; color: var(--muted); font-weight: 600; }
 .page ul.recent { list-style: none; margin: 0; padding: 0; }
 .page ul.recent li { display: flex; align-items: center; gap: 8px; padding: 3px 0; }
-.page .path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: Consolas, monospace; font-size: 12px; }
+.page .path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: Consolas, Menlo, monospace; font-size: 12px; }
 .page ul.recent button { padding: 3px 10px; }
 .page .outbox { max-height: 320px; overflow-y: auto; border: 1px solid var(--line); border-radius: 4px; }
 .page .outbox .muted { margin: 0; padding: 12px; }
@@ -371,7 +385,7 @@ body { display: flex; }
 .metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 12px; }
 .metric { border: 1px solid var(--line); border-radius: 5px; padding: 10px 12px; }
 .metric .label { font-size: 11px; color: var(--muted); }
-.metric .value { font: 600 16px Consolas, "Malgun Gothic", monospace; color: #fff; margin: 4px 0 2px; }
+.metric .value { font: 600 16px Consolas, Menlo, "Malgun Gothic", "Apple SD Gothic Neo", monospace; color: #fff; margin: 4px 0 2px; }
 .metric .value.ok { color: var(--claude); } .metric .value.wait { color: var(--wait); }
 .metric .value.error { color: var(--error); } .metric .value.off { color: var(--muted); }
 .metric .sub { font-size: 11px; color: var(--muted); }
@@ -393,12 +407,12 @@ body { display: flex; }
 #notes header { display: flex; align-items: center; gap: 4px; padding: 8px 8px 0; border-bottom: 1px solid var(--line); }
 #notes-tabs { flex: none; display: flex; gap: 2px; min-width: 0; overflow: hidden; }
 #notes-tabs button { background: none; border: none; border-bottom: 2px solid transparent; color: var(--muted); padding: 6px 10px; cursor: pointer;
-  font: 12px "Segoe UI", "Malgun Gothic", sans-serif; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 160px; }
+  font: 12px "Segoe UI", -apple-system, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 160px; }
 #notes-tabs button.on { color: #fff; border-bottom-color: #3794ff; }
 #notes-close { background: none; border: none; color: var(--muted); font-size: 16px; cursor: pointer; padding: 2px 6px; border-radius: 4px; }
 #notes-close:hover { color: #fff; background: var(--hover); }
 #notes-text { flex: 1; min-height: 0; resize: none; border: none; outline: none; background: var(--bg); color: var(--text); padding: 12px 14px;
-  font: 13px/1.6 "D2Coding", Consolas, "Malgun Gothic", monospace; }
+  font: 13px/1.6 "D2Coding", Consolas, Menlo, "Malgun Gothic", "Apple SD Gothic Neo", monospace; }
 #notes-status { padding: 6px 12px; color: var(--muted); font-size: 11px; border-top: 1px solid var(--line); }
 #notes-btn { background: none; border: none; color: var(--muted); font-size: 15px; cursor: pointer; padding: 2px 4px; border-radius: 4px; line-height: 1; margin-left: auto; }
 #notes-btn:hover, #notes-btn.on { color: #fff; background: var(--hover); }
@@ -408,7 +422,7 @@ body { display: flex; }
 
 /* project order: sort menu and drag & drop */
 #side h2.with-tools { display: flex; align-items: center; justify-content: space-between; margin-right: 10px; }
-#sort { background: transparent; color: var(--muted); border: 1px solid transparent; border-radius: 4px; font: 11px "Segoe UI", "Malgun Gothic", sans-serif;
+#sort { background: transparent; color: var(--muted); border: 1px solid transparent; border-radius: 4px; font: 11px "Segoe UI", -apple-system, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif;
   padding: 1px 2px; cursor: pointer; letter-spacing: 0; }
 #sort:hover, #sort:focus { border-color: var(--line); color: var(--text); outline: none; }
 #sort option { background: #252526; color: var(--text); }
@@ -426,7 +440,7 @@ body { display: flex; }
 #right.shut { width: 24px; overflow: hidden; }
 #right.shut > :not(#tools-head), #right.shut #tools-head > span:first-child, #right.shut #tools-temp, #right.shut #tools-edit { display: none; }
 #tools-temp { flex: none; margin: 0 auto 0 8px; letter-spacing: normal; }
-#tools-temp .tb-temp { display: inline-flex; align-items: center; gap: 3px; padding: 0 2px; border-radius: 4px; color: var(--text); font: 12px "Segoe UI", "Malgun Gothic", sans-serif; cursor: pointer; white-space: nowrap; }
+#tools-temp .tb-temp { display: inline-flex; align-items: center; gap: 3px; padding: 0 2px; border-radius: 4px; color: var(--text); font: 12px "Segoe UI", -apple-system, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; cursor: pointer; white-space: nowrap; }
 #tools-temp .tb-temp:hover { background: var(--hover); }
 #tools-temp .tb-temp .ico { width: 13px; height: 13px; flex: none; color: var(--muted); }
 #tools-temp .tb-temp-val { font-weight: 600; font-variant-numeric: tabular-nums; }
@@ -490,7 +504,7 @@ body { display: flex; }
 .docs-main { flex: 1; min-height: 0; display: grid; grid-template-columns: 260px 1fr; gap: 12px; padding-bottom: 14px; }
 .docs-left { display: flex; flex-direction: column; gap: 6px; min-height: 0; }
 .docs-left select, .docs-left input { background: #2d2d30; color: var(--text); border: 1px solid #3c3c3c; border-radius: 4px; padding: 6px 8px;
-  font: 12px "Segoe UI", "Malgun Gothic", sans-serif; }
+  font: 12px "Segoe UI", -apple-system, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; }
 .docs-files { list-style: none; margin: 0; padding: 0; flex: 1; overflow-y: auto; border: 1px solid var(--line); border-radius: 4px; }
 .docs-files li { padding: 5px 8px; cursor: pointer; border-top: 1px solid #2a2a2a; display: flex; flex-direction: column; }
 .docs-files li:first-child { border-top: none; }
@@ -501,22 +515,22 @@ body { display: flex; }
 .docs-files li.muted, .docs-files li.result { cursor: default; padding: 10px; }
 .docs-right { display: flex; flex-direction: column; min-height: 0; min-width: 0; border: 1px solid var(--line); border-radius: 4px; }
 .docs-bar { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-bottom: 1px solid var(--line); }
-.docs-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 12px Consolas, "Malgun Gothic", monospace; }
+.docs-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 12px Consolas, Menlo, "Malgun Gothic", "Apple SD Gothic Neo", monospace; }
 .page .docs-bar button { padding: 5px 12px; }
 .docs-body { flex: 1; min-height: 0; display: grid; }
 .docs-body.split { grid-template-columns: 1fr 1fr; }
 .docs-body.edit .docs-preview, .docs-body.preview .docs-editor { display: none; }
 .docs-editor { resize: none; border: none; outline: none; background: var(--bg); color: var(--text); padding: 14px 16px;
-  font: 13px/1.65 "D2Coding", Consolas, "Malgun Gothic", monospace; tab-size: 2; overflow: auto; }
+  font: 13px/1.65 "D2Coding", Consolas, Menlo, "Malgun Gothic", "Apple SD Gothic Neo", monospace; tab-size: 2; overflow: auto; }
 .docs-body.split .docs-editor { border-right: 1px solid var(--line); }
 .docs-preview { overflow: auto; padding: 16px 24px; background: #1b1b1c; }
 .docs-status { padding: 5px 10px; font-size: 11px; border-top: 1px solid var(--line); }
-.markdown-body { color: #d4d4d4; font: 14px/1.7 "Segoe UI", "Malgun Gothic", sans-serif; word-wrap: break-word; }
+.markdown-body { color: #d4d4d4; font: 14px/1.7 "Segoe UI", -apple-system, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; word-wrap: break-word; }
 .markdown-body h1, .markdown-body h2 { border-bottom: 1px solid #333; padding-bottom: .3em; }
 .markdown-body h1 { font-size: 1.8em; } .markdown-body h2 { font-size: 1.4em; } .markdown-body h3 { font-size: 1.15em; }
 .markdown-body h1, .markdown-body h2, .markdown-body h3, .markdown-body h4 { color: #fff; margin: 1.2em 0 .5em; font-weight: 600; }
 .markdown-body a { color: #3794ff; }
-.markdown-body code { background: #2d2d30; padding: .15em .4em; border-radius: 3px; font: 12.5px Consolas, "D2Coding", monospace; }
+.markdown-body code { background: #2d2d30; padding: .15em .4em; border-radius: 3px; font: 12.5px Consolas, Menlo, "D2Coding", monospace; }
 .markdown-body pre { background: #0d1117; padding: 12px 14px; border-radius: 6px; overflow: auto; }
 .markdown-body pre code { background: none; padding: 0; }
 .markdown-body blockquote { margin: 0; padding: 0 1em; color: #9a9a9a; border-left: 3px solid #444; }
@@ -530,7 +544,7 @@ body { display: flex; }
 #sub-tabs { flex: 1; display: flex; gap: 2px; min-width: 0; overflow-x: auto; }
 #sub-tabs::-webkit-scrollbar { height: 0; }
 #sub-tabs button, .tabbar button { display: inline-flex; align-items: center; gap: 6px; background: none; border: none; border-bottom: 2px solid transparent;
-  color: var(--muted); padding: 6px 8px 6px 10px; cursor: pointer; font: 12px "Segoe UI", "Malgun Gothic", sans-serif; white-space: nowrap; }
+  color: var(--muted); padding: 6px 8px 6px 10px; cursor: pointer; font: 12px "Segoe UI", -apple-system, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; white-space: nowrap; }
 #sub-tabs button.on, .tabbar button.on { color: #fff; border-bottom-color: #3794ff; }
 #sub-tabs .x, .tabbar .x { font-size: 13px; line-height: 1; padding: 0 3px; border-radius: 3px; opacity: .6; }
 #sub-tabs .x:hover, .tabbar .x:hover { opacity: 1; background: var(--hover); }
@@ -540,7 +554,7 @@ body { display: flex; }
 /* Tabs of the notes and to-do views; :is() keeps the id weight so these still beat #notes-tabs button. */
 :is(#notes-view, .todo-view) .note-tabs { display: flex; gap: 2px; padding: 4px 8px 0; border-bottom: 1px solid var(--line); }
 :is(#notes-view, .todo-view) .note-tabs button { background: none; border: none; border-bottom: 2px solid transparent; color: var(--muted); padding: 5px 10px; cursor: pointer;
-  font: 12px "Segoe UI", "Malgun Gothic", sans-serif; max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  font: 12px "Segoe UI", -apple-system, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 :is(#notes-view, .todo-view) .note-tabs button.on { color: #fff; border-bottom-color: #8a8a8a; }
 #sub-body .subterm { background: var(--term-bg); }
 #sub-body .subterm .pane { position: absolute; inset: 0; padding: 4px 0 0 6px; }
@@ -559,7 +573,7 @@ body { display: flex; }
   .docs-body.split .docs-editor { border-right: none; border-bottom: 1px solid var(--line); }
 }
 .page select { background: #2d2d30; color: var(--text); border: 1px solid #3c3c3c; border-radius: 4px; padding: 7px 9px;
-  font: 13px "Segoe UI", "Malgun Gothic", sans-serif; }
+  font: 13px "Segoe UI", -apple-system, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; }
 
 /* deployment runs */
 .run-box { border: 1px solid var(--line); border-radius: 5px; padding: 10px 12px; margin-bottom: 12px; }
@@ -581,7 +595,7 @@ body { display: flex; }
 .modal p.warn { color: var(--error); }
 .modal .buttons { justify-content: flex-end; margin-bottom: 0; }
 .modal input { width: 100%; background: #2d2d30; color: var(--text); border: 1px solid #3c3c3c; border-radius: 4px; padding: 7px 9px;
-  font: 13px Consolas, "Malgun Gothic", monospace; }
+  font: 13px Consolas, Menlo, "Malgun Gothic", "Apple SD Gothic Neo", monospace; }
 .page td.st-manual { color: var(--wait); }
 .pill.busy { background: rgba(55, 148, 255, .18); color: #3794ff; }
 
@@ -596,7 +610,7 @@ body { display: flex; }
 .tmuxhelp td.keys { white-space: nowrap; width: 1%; }
 .tmuxhelp td.muted { color: var(--muted); }
 .tmuxhelp kbd { display: inline-block; padding: 0 5px; border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 3px;
-  background: var(--bg); color: var(--text); font: 11px/16px Consolas, "D2Coding", monospace; }
+  background: var(--bg); color: var(--text); font: 11px/16px Consolas, Menlo, "D2Coding", monospace; }
 .tmuxhelp-notes { margin: 0; padding-left: 18px; line-height: 1.6; }
 /* 도구 > 사용량 현황 */
 .page.teamusage { background: var(--side); }
@@ -609,7 +623,7 @@ body { display: flex; }
 .page.teamusage .tu-status { margin: 8px 0 10px; font-size: 12px; }
 .page.teamusage .tu-status.warn { color: var(--wait); }
 .page.teamusage .tu-cmd { display: inline-block; padding: 6px 10px; border: 1px solid var(--line); border-radius: 4px; background: var(--bg);
-  color: var(--text); font: 12px Consolas, "D2Coding", monospace; user-select: text; }
+  color: var(--text); font: 12px Consolas, Menlo, "D2Coding", monospace; user-select: text; }
 .tu-table { font-size: 12px; }
 .page .tu-table th:first-child, .page .tu-table td:first-child { width: auto; }
 .page .tu-table th { background: var(--side); }
@@ -653,7 +667,7 @@ body { display: flex; }
 .page.audit .au-status.warn { color: var(--wait); }
 .page.audit h3 { margin: 14px 0 6px; font-size: 13px; color: var(--text); }
 .au-install { display: inline-block; padding: 6px 10px; border: 1px solid var(--line); border-radius: 4px; background: var(--bg);
-  color: var(--text); font: 12px Consolas, "D2Coding", monospace; user-select: text; }
+  color: var(--text); font: 12px Consolas, Menlo, "D2Coding", monospace; user-select: text; }
 .au-table { width: 100%; border-collapse: collapse; font-size: 12px; user-select: text; }
 .page .au-table th { text-align: left; color: var(--muted); font-weight: 500; padding: 4px 6px; background: var(--side); }
 .page .au-table td { padding: 3px 6px; border-top: 1px solid var(--line); white-space: nowrap; vertical-align: top; color: var(--text); }
@@ -664,7 +678,7 @@ body { display: flex; }
 .page .au-table tr.au-root td { background: rgba(248, 81, 73, .10); }
 .page .au-table td.au-as { color: #f85149; }
 .page .au-table td.au-cwd { max-width: 220px; overflow: hidden; text-overflow: ellipsis; color: var(--muted); }
-.page .au-table td.au-cmd { width: 100%; white-space: pre-wrap; word-break: break-all; font: 12px Consolas, "D2Coding", monospace; }
+.page .au-table td.au-cmd { width: 100%; white-space: pre-wrap; word-break: break-all; font: 12px Consolas, Menlo, "D2Coding", monospace; }
 .au-trunc { color: var(--muted); }
 .au-exe { color: var(--wait); }
 .page .au-dropped { margin: 6px 0; color: var(--wait); font-size: 12px; }
@@ -679,7 +693,7 @@ body { display: flex; }
 .tu-notes { margin: 14px 0 18px; padding-left: 18px; font-size: 12px; line-height: 1.6; color: var(--muted); }
 .todo-add { padding: 8px 10px; border-bottom: 1px solid var(--line); }
 .todo-add input { width: 100%; background: #2d2d30; color: var(--text); border: 1px solid #3c3c3c; border-radius: 4px; padding: 7px 9px;
-  font: 13px "Segoe UI", "Malgun Gothic", sans-serif; }
+  font: 13px "Segoe UI", -apple-system, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; }
 .todo-add input:focus { outline: none; border-color: #007fd4; }
 .todo-filter { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--line); }
 .todo-filter .seg { display: flex; flex: none; border: 1px solid #3c3c3c; border-radius: 4px; overflow: hidden; }
@@ -704,7 +718,7 @@ body { display: flex; }
 .todo-list li.done .text { color: var(--muted); text-decoration: line-through; }
 .todo-list li input[type=checkbox] { accent-color: #3794ff; width: 15px; height: 15px; flex: none; }
 .todo-list li .edit { flex: 1; background: #2d2d30; color: var(--text); border: 1px solid #007fd4; border-radius: 3px; padding: 3px 6px;
-  font: 13px "Segoe UI", "Malgun Gothic", sans-serif; }
+  font: 13px "Segoe UI", -apple-system, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; }
 .todo-list li .x { background: none; border: none; color: var(--muted); font-size: 15px; cursor: pointer; padding: 0 4px; border-radius: 3px; visibility: hidden; }
 .todo-list li:hover .x { visibility: visible; }
 .todo-list li .x:hover { color: #fff; background: #5a1d1d; }
@@ -722,7 +736,7 @@ body { display: flex; }
 .todo-list li.detail { padding: 0 6px 6px 29px; }
 .todo-list li.detail:hover { background: none; }
 .todo-list li.detail textarea { flex: 1; resize: vertical; background: #2d2d30; color: var(--text); border: 1px solid #3c3c3c; border-radius: 4px;
-  padding: 6px 8px; font: 12px/1.5 "Segoe UI", "Malgun Gothic", sans-serif; }
+  padding: 6px 8px; font: 12px/1.5 "Segoe UI", -apple-system, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; }
 .todo-list li.detail textarea:focus { outline: none; border-color: #007fd4; }
 .todo-list li.empty { justify-content: center; padding: 18px; }
 /* 할 일: icon buttons (완료, 우선순위, 제목·내용 수정), 우선순위 badges, the detail shown under its title, 정렬 */
@@ -760,7 +774,7 @@ body { display: flex; }
 .ctx-menu { position: fixed; z-index: 50; min-width: 200px; background: #252526; border: 1px solid #3c3c3c; border-radius: 6px; padding: 4px;
   box-shadow: 0 8px 24px rgba(0, 0, 0, .45); display: flex; flex-direction: column; }
 .ctx-menu button { background: none; border: none; color: var(--text); text-align: left; padding: 7px 12px; border-radius: 4px; cursor: pointer;
-  font: 13px "Segoe UI", "Malgun Gothic", sans-serif; }
+  font: 13px "Segoe UI", -apple-system, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; }
 .ctx-menu button:hover, .ctx-menu button:focus { background: var(--active); color: #fff; outline: none; }
 .ctx-menu .ctx-sep { height: 1px; background: #3c3c3c; margin: 4px 2px; }
 /* right click > 색상 변경 on a project or tmux session row */
@@ -807,7 +821,7 @@ body { display: flex; }
 .vpn-menu .vpn-account[hidden] { display: none; }
 .vpn-menu .vpn-field { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: var(--muted); }
 .vpn-menu input[type=text], .vpn-menu input[type=password] { background: #2d2d30; color: var(--text); border: 1px solid #3c3c3c; border-radius: 4px;
-  padding: 5px 8px; font: 13px "Segoe UI", "Malgun Gothic", sans-serif; outline: none; }
+  padding: 5px 8px; font: 13px "Segoe UI", -apple-system, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; outline: none; }
 .vpn-menu input:focus { border-color: #3794ff; }
 .vpn-menu .vpn-keep { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); }
 .vpn-menu .vpn-summary { display: flex; align-items: center; justify-content: space-between; font-size: 12px; }
@@ -824,7 +838,7 @@ body { display: flex; }
 .reg-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 4px; }
 .reg-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .reg-row input, .reg-row select { background: #2d2d30; color: var(--text); border: 1px solid #3c3c3c; border-radius: 4px; padding: 6px 8px;
-  font: 12px "Segoe UI", "Malgun Gothic", sans-serif; }
+  font: 12px "Segoe UI", -apple-system, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; }
 .reg-row.server input:nth-of-type(1) { width: 120px; } .reg-row.server input:nth-of-type(2) { width: 150px; }
 .reg-row.server input:nth-of-type(3) { width: 70px; } .reg-row.server input:nth-of-type(4) { width: 100px; }
 .reg-row.server input:nth-of-type(5) { width: 200px; }
@@ -862,7 +876,7 @@ body { display: flex; }
 .chat-notify input { margin: 0; accent-color: #0e639c; }
 .chat-form { display: flex; gap: 6px; padding: 8px 10px; border-top: 1px solid var(--line); }
 .chat-form textarea { flex: 1; resize: none; background: #2d2d30; color: var(--text); border: 1px solid #3c3c3c; border-radius: 4px; padding: 6px 8px;
-  font: 13px/1.4 "Segoe UI", "Malgun Gothic", sans-serif; }
+  font: 13px/1.4 "Segoe UI", -apple-system, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; }
 .chat-form textarea:focus { outline: none; border-color: #007fd4; }
 .chat-form button { background: #0e639c; color: #fff; border: none; border-radius: 4px; padding: 0 14px; cursor: pointer; }
 #right .row .count { flex: none; min-width: 18px; padding: 0 5px; border-radius: 9px; background: rgba(210, 153, 34, .25); color: var(--wait); font-size: 11px; text-align: center; }
@@ -873,7 +887,7 @@ body { display: flex; }
 #usage .agent-kind { font-size: 10px; color: var(--muted); }
 #usage .usage-form { display: flex; flex-direction: column; gap: 5px; margin-top: 8px; padding: 8px; border: 1px solid #3794ff; border-radius: 6px; }
 #usage .usage-form input, #usage .usage-form select { background: #2d2d30; color: var(--text); border: 1px solid #3c3c3c; border-radius: 4px;
-  padding: 5px 7px; font: 12px "Segoe UI", "Malgun Gothic", sans-serif; }
+  padding: 5px 7px; font: 12px "Segoe UI", -apple-system, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; }
 #usage .usage-new { display: flex; flex-direction: column; gap: 5px; }
 #usage .usage-new[hidden] { display: none; }
 #usage .usage-btns { display: flex; gap: 6px; }
@@ -921,10 +935,10 @@ body { display: flex; }
 .modal.login-dialog .login-status { font-size: 13px; }
 .modal.login-dialog .login-step[hidden], .modal.login-dialog .login-code[hidden] { display: none; }
 .modal.login-dialog .login-url { display: flex; gap: 6px; align-items: center; }
-.modal.login-dialog .login-url input { flex: 1; min-width: 0; background: #2d2d30; color: var(--text); border: 1px solid #3c3c3c; border-radius: 4px; padding: 6px 8px; font: 12px Consolas, monospace; }
+.modal.login-dialog .login-url input { flex: 1; min-width: 0; background: #2d2d30; color: var(--text); border: 1px solid #3c3c3c; border-radius: 4px; padding: 6px 8px; font: 12px Consolas, Menlo, monospace; }
 .modal.login-dialog .login-url input:focus { outline: none; border-color: #007fd4; }
 .modal.login-dialog .login-code { display: flex; gap: 10px; align-items: center; margin: 6px 0 8px; }
-.modal.login-dialog .login-code .code { font: 600 22px/1.2 Consolas, monospace; letter-spacing: 2px; color: #fff; padding: 4px 10px; border: 1px solid var(--line); border-radius: 4px; user-select: all; }
+.modal.login-dialog .login-code .code { font: 600 22px/1.2 Consolas, Menlo, monospace; letter-spacing: 2px; color: #fff; padding: 4px 10px; border: 1px solid var(--line); border-radius: 4px; user-select: all; }
 /* 설정: paths for the admin, folded */
 .page details.advanced > summary { cursor: pointer; color: var(--muted); margin-bottom: 6px; }
 .page details.advanced[open] > summary { margin-bottom: 10px; }
@@ -975,12 +989,15 @@ body { display: flex; }
 #side .row.win { gap: 6px; padding: 3px 8px; font-size: 12px; }
 #side .row.win .ico { width: 13px; height: 13px; color: var(--muted); }
 #side .row.win.active .ico { color: #fff; }
-#side .row.win .idx { font-family: Consolas, "Cascadia Mono", monospace; font-size: 10.5px; }
+#side .row.win .idx { font-family: Consolas, Menlo, "Cascadia Mono", monospace; font-size: 10.5px; }
 #side .row.win.active .idx { color: #cfe3f5; }
 /* the login of the window's agent (the e-mail's name part): short, cut with an ellipsis */
 #side .row.win .name { flex: 1 1 auto; min-width: 40px; } /* the window's name never shrinks to nothing next to it */
 #side .row.win .login { flex: 0 1 auto; min-width: 0; max-width: 35%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #side .row.win.active .login { color: #cfe3f5; }
+#side .row.agent-pane { gap: 6px; padding: 2px 8px 2px 22px; font-size: 11.5px; color: var(--muted); } /* a Claude of a split window (not .pane: that is a terminal, absolutely placed) */
+#side .row.agent-pane:hover, #side .row.agent-pane.attn { color: var(--text); }
+#side .row.agent-pane .dot { width: 6px; height: 6px; }
 #side .row.wt-head { gap: 6px; }
 #side .row.wt-head .ico { width: 13px; height: 13px; }
 /* saved ssh sessions: a list of their own under the projects, folders like MobaXterm's */
@@ -1013,7 +1030,7 @@ body.mode-ssh #ssh-sessions { flex: 1; max-height: none; }
 #project-add { background: none; border: none; color: var(--muted); cursor: pointer; font-size: 15px; line-height: 1; padding: 0 5px; border-radius: 3px; }
 #project-add:hover { color: #fff; background: var(--hover); }
 .ssh-tools { display: flex; align-items: center; gap: 2px; }
-#ssh-multi { background: none; border: none; color: var(--muted); cursor: pointer; font: 11px "Segoe UI", "Malgun Gothic", sans-serif; padding: 1px 5px; border-radius: 3px; letter-spacing: 0; }
+#ssh-multi { background: none; border: none; color: var(--muted); cursor: pointer; font: 11px "Segoe UI", -apple-system, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; padding: 1px 5px; border-radius: 3px; letter-spacing: 0; }
 #ssh-multi:hover { color: #fff; background: var(--hover); }
 #side .ses-check { flex: none; margin: 0; width: 13px; height: 13px; accent-color: #0e639c; cursor: pointer; }
 /* 일괄 명령 */
@@ -1029,8 +1046,8 @@ body.mode-ssh #ssh-sessions { flex: 1; max-height: none; }
 .multi-chip.warn { color: var(--error); }
 .multi-chip .x { cursor: pointer; color: var(--muted); padding: 0 3px; border-radius: 8px; }
 .multi-chip .x:hover { color: #fff; background: var(--hover); }
-.multi-row { border: 1px solid var(--line); border-radius: 4px; font: 12px Consolas, "D2Coding", "Malgun Gothic", monospace; }
-.multi-out { flex: 1; min-height: 0; overflow: auto; padding: 6px 0 16px; user-select: text; font: 12px Consolas, "D2Coding", "Malgun Gothic", monospace; }
+.multi-row { border: 1px solid var(--line); border-radius: 4px; font: 12px Consolas, Menlo, "D2Coding", "Malgun Gothic", "Apple SD Gothic Neo", monospace; }
+.multi-out { flex: 1; min-height: 0; overflow: auto; padding: 6px 0 16px; user-select: text; font: 12px Consolas, Menlo, "D2Coding", "Malgun Gothic", "Apple SD Gothic Neo", monospace; }
 .multi-batch + .multi-batch { margin-top: 10px; padding-top: 8px; }
 .multi-items { margin-top: 4px; }
 .multi-item { border-left: 2px solid var(--line); margin: 3px 0 3px 2px; padding-left: 8px; }
@@ -1063,7 +1080,7 @@ body.mode-ssh #ssh-sessions { flex: 1; max-height: none; }
 .rdp-pane { position: absolute; inset: 0; display: none; flex-direction: column; background: #000; }
 .rdp-pane.shown { display: flex; }
 .rdp-bar { flex: none; display: flex; align-items: center; gap: 4px; height: 26px; padding: 0 4px 0 8px; background: var(--side);
-  border-bottom: 1px solid var(--line); font: 12px "Segoe UI", "Malgun Gothic", sans-serif; user-select: none; }
+  border-bottom: 1px solid var(--line); font: 12px "Segoe UI", -apple-system, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; user-select: none; }
 .rdp-bar button { flex: none; background: #3a3d41; color: var(--text); border: none; border-radius: 3px; padding: 2px 9px; cursor: pointer; font: inherit; }
 .rdp-bar button:hover:not(:disabled) { background: #45494e; }
 .rdp-bar button:disabled { opacity: .45; cursor: default; }
@@ -1079,7 +1096,7 @@ body.mode-ssh #ssh-sessions { flex: 1; max-height: none; }
 .rdp-msg .rdp-text { display: flex; align-items: center; gap: 10px; }
 .rdp-msg.error .rdp-text { color: var(--error); }
 .rdp-buttons { display: flex; gap: 8px; }
-.rdp-buttons button { background: #3a3d41; color: var(--text); border: none; border-radius: 4px; padding: 7px 14px; cursor: pointer; font: 13px "Segoe UI", "Malgun Gothic", sans-serif; }
+.rdp-buttons button { background: #3a3d41; color: var(--text); border: none; border-radius: 4px; padding: 7px 14px; cursor: pointer; font: 13px "Segoe UI", -apple-system, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; }
 .rdp-buttons button.primary { background: #0e639c; color: #fff; }
 .rdp-buttons button:focus-visible { outline: 1px solid var(--accent); outline-offset: 2px; }
 .tabbar button.ended { opacity: .55; }
@@ -1166,20 +1183,20 @@ body.mode-ssh #ssh-sessions { flex: 1; max-height: none; }
 /* button bar, 동시 입력, terminal settings */
 #tool-bar { flex: none; display: flex; align-items: center; gap: 4px; padding: 3px 6px; background: var(--side); border-bottom: 1px solid var(--line); overflow-x: auto; white-space: nowrap; }
 #tool-bar[hidden] { display: none; }
-#tool-bar button { flex: none; background: #2d2d30; color: var(--text); border: 1px solid transparent; border-radius: 3px; padding: 2px 9px; font: 12px "Segoe UI", "Malgun Gothic", sans-serif; cursor: pointer; }
+#tool-bar button { flex: none; background: #2d2d30; color: var(--text); border: 1px solid transparent; border-radius: 3px; padding: 2px 9px; font: 12px "Segoe UI", -apple-system, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; cursor: pointer; }
 #tool-bar button:hover:not(:disabled) { background: #3a3d41; }
 #tool-bar button:disabled { opacity: .45; cursor: default; }
 #tool-bar .tb-bcast.on { background: #6b3e00; color: #ffd28a; border-color: #b36b00; }
 #tool-bar .tb-add, #tool-bar .tb-gear { background: none; color: var(--muted); }
 #tool-bar .tb-pane { display: inline-flex; align-items: center; padding: 3px 6px; }
 #tool-bar .tb-pane .ico { width: 15px; height: 15px; }
-#tool-bar .tb-dir { flex: none; display: inline-flex; align-items: center; gap: 4px; padding: 0 4px; color: var(--text); font: 12px "Segoe UI", "Malgun Gothic", sans-serif; max-width: 240px; overflow: hidden; text-overflow: ellipsis; }
+#tool-bar .tb-dir { flex: none; display: inline-flex; align-items: center; gap: 4px; padding: 0 4px; color: var(--text); font: 12px "Segoe UI", -apple-system, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; max-width: 240px; overflow: hidden; text-overflow: ellipsis; }
 #tool-bar .tb-dir .ico { width: 14px; height: 14px; flex: none; color: var(--muted); }
 #tool-bar .tb-dir span { overflow: hidden; text-overflow: ellipsis; }
 #tool-bar .tb-sep { flex: none; width: 1px; height: 16px; background: var(--line); margin: 0 3px; }
 #tool-bar .tb-fill { flex: 1; align-self: stretch; }
 .tabbar button.ssh.bcast { box-shadow: inset 0 -2px 0 #d48a00; }
-.modal textarea.tb-text { width: 100%; min-height: 64px; resize: vertical; background: #2d2d30; color: var(--text); border: 1px solid #3c3c3c; border-radius: 4px; padding: 6px 8px; font: 12px Consolas, "D2Coding", "Malgun Gothic", monospace; }
+.modal textarea.tb-text { width: 100%; min-height: 64px; resize: vertical; background: #2d2d30; color: var(--text); border: 1px solid #3c3c3c; border-radius: 4px; padding: 6px 8px; font: 12px Consolas, Menlo, "D2Coding", "Malgun Gothic", "Apple SD Gothic Neo", monospace; }
 .modal textarea.tb-text:focus { outline: none; border-color: #007fd4; }
 .modal .ses-form h3 { grid-column: 1 / -1; margin: 6px 0 0; font-size: 13px; color: #fff; font-weight: 600; }
 .modal .ses-form .wide { grid-column: 1 / -1; }
@@ -1223,9 +1240,9 @@ body.mode-ssh #ssh-sessions { flex: 1; max-height: none; }
 .multi-bar[hidden] { display: none; }
 .multi-chips { flex: 1; min-width: 0; display: flex; gap: 4px; overflow-x: auto; padding-bottom: 2px; }
 .page.multi .multi-chips button.multi-chipb { flex: none; display: inline-flex; align-items: center; gap: 6px; max-width: 260px; padding: 3px 9px; border-radius: 12px;
-  background: #2d2d30; border: 1px solid #3c3c3c; color: var(--text); font: 12px Consolas, "D2Coding", "Malgun Gothic", monospace; }
+  background: #2d2d30; border: 1px solid #3c3c3c; color: var(--text); font: 12px Consolas, Menlo, "D2Coding", "Malgun Gothic", "Apple SD Gothic Neo", monospace; }
 .multi-chipb .c { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.multi-chipb .n { flex: none; font-family: "Segoe UI", "Malgun Gothic", sans-serif; font-size: 11px; opacity: .85; }
+.multi-chipb .n { flex: none; font-family: "Segoe UI", -apple-system, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; font-size: 11px; opacity: .85; }
 .multi-chipb.ok .n { color: var(--claude); }
 .multi-chipb.error .n { color: var(--error); }
 .multi-chipb.running .n { color: var(--wait); }
@@ -1242,7 +1259,7 @@ body.mode-ssh #ssh-sessions { flex: 1; max-height: none; }
 .multi-item.st-ok { border-left-color: #16c60c; }
 .multi-item.st-fail { border-left-color: #e74856; }
 .multi-item.st-run { border-left-color: #c19c00; }
-.multi-ihead { gap: 8px; padding: 5px 8px; background: #2a2d2e; border-bottom: 1px solid #3c3c3c; font-family: "Segoe UI", "Malgun Gothic", sans-serif; }
+.multi-ihead { gap: 8px; padding: 5px 8px; background: #2a2d2e; border-bottom: 1px solid #3c3c3c; font-family: "Segoe UI", -apple-system, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; }
 .multi-item.shut .multi-ihead { border-bottom: none; }
 .multi-ihead .dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: #777; }
 .st-ok .multi-ihead .dot { background: #16c60c; }
@@ -1251,7 +1268,7 @@ body.mode-ssh #ssh-sessions { flex: 1; max-height: none; }
 @keyframes pulse { from { opacity: .35; } to { opacity: 1; } }
 .multi-name { font-weight: 600; color: #fff; }
 .multi-ihead .multi-target { font-size: 11px; }
-pre.term-out { margin: 0; padding: 8px 10px; background: var(--term-bg); color: var(--term-fg, #ccc); font: 12.5px/1.45 "D2Coding", "Cascadia Mono", Consolas, "Malgun Gothic", monospace;
+pre.term-out { margin: 0; padding: 8px 10px; background: var(--term-bg); color: var(--term-fg, #ccc); font: 12.5px/1.45 "D2Coding", "Cascadia Mono", Consolas, Menlo, "Malgun Gothic", "Apple SD Gothic Neo", monospace;
   white-space: pre-wrap; word-break: break-all; tab-size: 8; user-select: text; }
 .multi-item pre.term-out { max-height: 300px; overflow: auto; }
 .multi-out.gridview .multi-item pre.term-out { height: 240px; max-height: none; }
@@ -1265,14 +1282,21 @@ pre.term-out .cmd-none { color: #8a8a8a; }
 .cmd-panel .cmd-out { background: var(--term-bg); }
 .cmd-panel pre.term-out { padding: 2px 0 4px; background: transparent; }
 .modal.out-modal { width: min(1100px, 94vw); max-height: 92vh; display: flex; flex-direction: column; }
-.modal.out-modal .muted { font: 12px Consolas, "D2Coding", "Malgun Gothic", monospace; }
+.modal.out-modal .muted { font: 12px Consolas, Menlo, "D2Coding", "Malgun Gothic", "Apple SD Gothic Neo", monospace; }
 .modal.out-modal pre.out-full { flex: 1; min-height: 200px; max-height: 70vh; overflow: auto; border: 1px solid #3c3c3c; border-radius: 4px; }
 /* the hint over a link in a terminal (links.js); takes no mouse events, so selection is untouched */
 .term-link-tip { position: fixed; z-index: 60; max-width: min(560px, 90vw); padding: 4px 8px; border-radius: 4px; pointer-events: none;
   background: #252526; border: 1px solid #3c3c3c; color: var(--text); box-shadow: 0 4px 12px rgba(0, 0, 0, .45);
-  font: 12px "Segoe UI", "Malgun Gothic", sans-serif; white-space: pre-line; overflow-wrap: anywhere; }
+  font: 12px "Segoe UI", -apple-system, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; white-space: pre-line; overflow-wrap: anywhere; }
 /* 요청 기록 (tool bar, pane buttons) */
 .modal.history { width: min(860px, 94%); }
+.modal.summary { width: min(640px, 94%); }
+.modal.summary .sum-body { max-height: 64vh; overflow-y: auto; margin-bottom: 12px; user-select: text; }
+.sum-status { margin: 4px 0 10px; color: var(--text); }
+.sum-head { font-size: 13px; margin: 12px 0 4px; color: #4ec9b0; }
+.sum-head.mine { color: #d29922; }
+.sum-list { margin: 0; padding-left: 20px; }
+.sum-list li { margin: 3px 0; line-height: 1.45; }
 .modal.history .hist-list { max-height: 64vh; overflow-y: auto; margin-bottom: 12px; border-top: 1px solid #3c3c3c; }
 .hist-ses { border-bottom: 1px solid #3c3c3c; }
 .hist-ses > summary { display: flex; gap: 10px; align-items: baseline; padding: 7px 4px; cursor: pointer; font-size: 12px; }
@@ -1287,7 +1311,7 @@ pre.term-out .cmd-none { color: #8a8a8a; }
 .hist-head { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .hist-item .hist-copy { font-size: 11px; padding: 0 8px; height: 18px; line-height: 16px; opacity: .45; }
 .hist-item:hover .hist-copy, .hist-item .hist-copy:focus { opacity: 1; }
-.hist-text { grid-column: 1 / -1; white-space: pre-wrap; word-break: break-word; font: 12.5px Consolas, "Malgun Gothic", monospace; line-height: 1.5; user-select: text; }
+.hist-text { grid-column: 1 / -1; white-space: pre-wrap; word-break: break-word; font: 12.5px Consolas, Menlo, "Malgun Gothic", "Apple SD Gothic Neo", monospace; line-height: 1.5; user-select: text; }
 
 /* ===== 대화형 (renderer/agentchat.js): a project's Claude/Codex as a chat in a main-area tab ===== */
 .agentchat-pane { position: absolute; inset: 0; display: none; flex-direction: column; background: var(--bg); }
@@ -1296,7 +1320,7 @@ pre.term-out .cmd-none { color: #8a8a8a; }
 .ac-head { flex: none; display: flex; align-items: center; gap: 8px; padding: 6px 12px; border-bottom: 1px solid var(--line); background: var(--side); }
 .ac-title { font-weight: 600; color: #fff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ac-head select, .ac-head button, .ac-btns button { background: #2d2d30; color: var(--text); border: 1px solid #3c3c3c; border-radius: 4px; padding: 3px 10px;
-  font: 12px "Segoe UI", "Malgun Gothic", sans-serif; cursor: pointer; }
+  font: 12px "Segoe UI", -apple-system, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; cursor: pointer; }
 .ac-head button:disabled, .ac-head select:disabled, .ac-btns button:disabled { opacity: .45; cursor: default; }
 .ac-status { flex: 1; min-width: 0; color: var(--wait); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ac-log { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 18px; display: flex; flex-direction: column; gap: 8px; user-select: text; }
@@ -1307,7 +1331,7 @@ pre.term-out .cmd-none { color: #8a8a8a; }
 .ac-msg.agent { align-self: flex-start; font-size: 13.5px; }
 .ac-msg.agent > :first-child { margin-top: 0; }
 .ac-msg.agent > :last-child { margin-bottom: 0; }
-.ac-tool { align-self: flex-start; max-width: min(860px, 92%); font: 12px Consolas, "D2Coding", "Malgun Gothic", monospace; color: var(--muted); }
+.ac-tool { align-self: flex-start; max-width: min(860px, 92%); font: 12px Consolas, Menlo, "D2Coding", "Malgun Gothic", "Apple SD Gothic Neo", monospace; color: var(--muted); }
 .ac-tool > summary { display: flex; gap: 8px; cursor: pointer; padding: 2px 6px; border-radius: 4px; list-style: none; white-space: nowrap; overflow: hidden; }
 .ac-tool > summary::-webkit-details-marker { display: none; }
 .ac-tool > summary::before { content: '▸'; flex: none; }
@@ -1325,7 +1349,7 @@ pre.term-out .cmd-none { color: #8a8a8a; }
 .ac-done.fail { color: var(--error); }
 .ac-form { flex: none; display: flex; gap: 8px; padding: 10px 12px; border-top: 1px solid var(--line); background: var(--side); }
 .ac-form textarea { flex: 1; resize: none; background: #2d2d30; color: var(--text); border: 1px solid #3c3c3c; border-radius: 4px; padding: 7px 9px;
-  font: 13px/1.5 "Segoe UI", "Malgun Gothic", sans-serif; }
+  font: 13px/1.5 "Segoe UI", -apple-system, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; }
 .ac-form textarea:focus { outline: none; border-color: #007fd4; }
 .ac-btns { display: flex; flex-direction: column; gap: 6px; }
 .ac-btns button { flex: 1; min-width: 72px; }
@@ -1356,7 +1380,7 @@ pre.term-out .cmd-none { color: #8a8a8a; }
 .page.deploy .page-head h1, .page.deploy .page-head button, .page.deploy .head-right .who { white-space: nowrap; }
 .page.deploy .head-right { flex-wrap: wrap; justify-content: flex-end; }
 .ophosts td.oph-cell, .ophosts td.oph-deploy { vertical-align: top; }
-.ophosts .oph-val { color: #fff; font-family: Consolas, "Malgun Gothic", monospace; }
+.ophosts .oph-val { color: #fff; font-family: Consolas, Menlo, "Malgun Gothic", "Apple SD Gothic Neo", monospace; }
 .ophosts .oph-none { color: var(--muted); }
 .ophosts .oph-badge { display: inline-block; margin: 2px 0; padding: 0 6px; border-radius: 8px; font-size: 11px; background: rgba(210, 153, 34, .18); color: var(--wait); }
 .ophosts .oph-def { color: var(--idle); font-size: 11px; }
@@ -1372,15 +1396,16 @@ pre.term-out .cmd-none { color: #8a8a8a; }
 /* 주의 표시: a window whose agent waits for an answer (renderer.js renderAttention). The cell is its own stacking
    context, so the ring and the bar stay under pages and dialogs that lie over the terminals. */
 .cell { isolation: isolate; }
-.cell.attn::before { content: ""; position: absolute; inset: 0; z-index: 9; pointer-events: none; border: 2px solid var(--accent); border-radius: 2px;
+.cell.attn::before { content: ""; position: absolute; inset: 0; z-index: 9; pointer-events: none; border: 2px solid var(--wait); border-radius: 2px;
   animation: attn-ring 1.6s ease-in-out infinite alternate; }
 @keyframes attn-ring { from { border-color: rgba(55, 148, 255, .35); } to { border-color: rgba(55, 148, 255, .95); } }
-.dot.attn { background: var(--accent); box-shadow: 0 0 0 3px rgba(55, 148, 255, .3); animation: attn-dot 1.6s ease-in-out infinite alternate; }
-@keyframes attn-dot { from { box-shadow: 0 0 0 1px rgba(55, 148, 255, .2); } to { box-shadow: 0 0 0 4px rgba(55, 148, 255, .45); } }
+.dot.attn { background: var(--wait); box-shadow: 0 0 0 3px rgba(210, 153, 34, .3); animation: attn-dot 1.6s ease-in-out infinite alternate; } /* 응답 대기: yellow, as .dot.wait and the phone */
+@keyframes attn-dot { from { box-shadow: 0 0 0 1px rgba(210, 153, 34, .2); } to { box-shadow: 0 0 0 4px rgba(210, 153, 34, .45); } }
 #side .row.win.attn .name { color: #fff; }
-.tabbar button.attn { box-shadow: inset 0 -2px 0 var(--accent); }
+.tabbar button.attn { box-shadow: inset 0 -2px 0 var(--wait); }
 @media (prefers-reduced-motion: reduce) {
   .cell.attn::before, .dot.attn { animation: none; }
+  #side .dot.claude::after, .tabbar .dot.claude::after { content: none; animation: none; }
 }
 /* 알림 기록 and 내 MR: one row per notice or MR, a status dot in front */
 .alert-list { list-style: none; margin: 0; padding: 0 0 16px; }
@@ -1456,3 +1481,11 @@ pre.term-out .cmd-none { color: #8a8a8a; }
 .ph-steps { margin: 4px 0 4px 18px; padding: 0; }
 .ph-ask { margin: 8px 0; padding: 10px; border: 1px solid var(--line); border-radius: 6px; }
 .ph-ask .ph-fp { font-family: monospace; font-size: 18px; letter-spacing: .08em; color: #fff; }
+/* Tailscale 준비 (renderer/phone.js tailscaleGuideCard) */
+.ts-guide .ts-step { margin: 0 0 6px; font-weight: 600; }
+.ts-guide .ts-text { white-space: pre-line; }
+.ts-guide .ts-ask span { margin-right: 4px; }
+.ts-qrs { display: flex; flex-wrap: wrap; gap: 16px; }
+.ts-qr { text-align: center; }
+.ts-qr .ph-qr { width: 150px; margin: 4px 0; }
+.ts-qr .muted { margin: 0; }

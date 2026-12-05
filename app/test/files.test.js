@@ -154,3 +154,50 @@ test('inbox lists folders too; the shared folder takes uploads, shows owners and
   assert.strictEqual(fs.readFileSync(path.join(dl, 'x.png'), 'utf8'), 'img');
   assert.deepStrictEqual(await files.deleteOutbox(fakeSsh, prof, ['공유할.png'], 'shared'), { deleted: 1, failed: [] });
 });
+
+test('freeName and freePath: a phone upload never replaces a server file; the next free " (n)" name in its folder', async () => {
+  assert.strictEqual(files.freeName('a.txt', new Set(['b.txt'])), 'a.txt');
+  assert.strictEqual(files.freeName('a.txt', new Set(['a.txt', 'a (2).txt'])), 'a (3).txt');
+  assert.strictEqual(files.freeName('README', new Set(['README'])), 'README (2)');
+  assert.strictEqual(files.freeName('x.tar.gz', new Set(['x.tar.gz'])), 'x.tar (2).gz');
+  const home = path.join(root, 'home-free');
+  fs.mkdirSync(path.join(home, 'inbox'), { recursive: true });
+  fs.mkdirSync(path.join(home, 'screenshots'));
+  fs.writeFileSync(path.join(home, 'inbox', '메모.txt'), 'old');
+  fs.writeFileSync(path.join(home, 'inbox', '메모 (2).txt'), 'old');
+  fs.writeFileSync(path.join(home, 'screenshots', 'clip-1.png'), 'old');
+  process.env.WA_TEST_HOME = home;
+  const src = path.join(root, 'free-src');
+  fs.mkdirSync(src);
+  for (const n of ['메모.txt', 'clip-1.png', 'new.txt']) fs.writeFileSync(path.join(src, n), 'new');
+  assert.strictEqual(await files.freePath(fakeSsh, profile, path.join(src, '메모.txt')), path.join(src, '메모 (3).txt'));
+  assert.strictEqual(await files.freePath(fakeSsh, profile, path.join(src, 'clip-1.png')), path.join(src, 'clip-1 (2).png'), 'images: the image folder is looked at');
+  assert.strictEqual(await files.freePath(fakeSsh, profile, path.join(src, 'new.txt')), path.join(src, 'new.txt'));
+  const r = await files.upload(fakeSsh, profile, [path.join(src, '메모 (3).txt'), path.join(src, 'clip-1 (2).png')]);
+  assert.deepStrictEqual(r.paths.sort(), [`${home}/inbox/메모 (3).txt`, `${home}/screenshots/clip-1 (2).png`].sort());
+  assert.strictEqual(fs.readFileSync(path.join(home, 'inbox', '메모.txt'), 'utf8'), 'old', 'the old file is kept');
+  assert.deepStrictEqual(fs.readdirSync(path.join(home, 'inbox')).sort(), ['메모 (2).txt', '메모 (3).txt', '메모.txt']);
+});
+
+test('a 한글 name a Mac gives decomposed (NFD) goes to the server composed (NFC)', async () => {
+  const dir = path.join(root, 'nfd');
+  const nfd = '보고서'.normalize('NFD');
+  fs.mkdirSync(path.join(dir, '자료'.normalize('NFD')), { recursive: true });
+  fs.writeFileSync(path.join(dir, `${nfd}.txt`), 'a');
+  fs.writeFileSync(path.join(dir, '자료'.normalize('NFD'), `${nfd}.md`), 'b');
+  const planned = await files.plan([path.join(dir, `${nfd}.txt`), path.join(dir, '자료'.normalize('NFD'))], profile);
+  const names = Object.values(planned.groups).flatMap((g) => g.entries.map((e) => e.name)).sort();
+  assert.deepStrictEqual(names, ['보고서.txt', '자료', '자료/보고서.md'].map((n) => n.normalize('NFC')).sort());
+  for (const n of names) assert.strictEqual(n, n.normalize('NFC'));
+});
+
+test('two names that differ only in their Unicode form upload once, the other is listed as skipped', async () => {
+  const dir = path.join(root, 'twins', '자료');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, '보고서.md'.normalize('NFC')), 'a');
+  fs.writeFileSync(path.join(dir, '보고서.md'.normalize('NFD')), 'b'); // Linux and Windows can hold both
+  const planned = await files.plan([dir], profile);
+  const names = Object.values(planned.groups).flatMap((g) => g.entries.map((e) => e.name));
+  assert.deepStrictEqual(names.filter((n) => n === '자료/보고서.md'), ['자료/보고서.md'], 'one entry, not one overwriting the other');
+  assert.deepStrictEqual(planned.skipped, ['자료/보고서.md']);
+});

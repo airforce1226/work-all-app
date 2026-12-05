@@ -6,6 +6,7 @@
 // 'exit' (id, { code, reconnect }), 'notify' (entry), 'compact' ({ sent, reason?, session, window, project, percent, ... }),
 // 'log' (a line for the app log). Each tree window carries `agents`: the logins of its claude/codex (lib/agents.js),
 // per pane, and `activePane`: the id of its active pane (remote.parseProbe), whose agent the 사용량 cards mark;
+// an agent there carries `menu` (true/false) and `menuAt` once its screen was read for a Claude menu (readMenus);
 // `awaiting`: { app, at, event, pane, count } while an agent there ended its turn (or asks) and nobody answered it:
 // pane and event are those of the one the window stands for (lib/awaiting.js target), null when that cannot be told.
 // A Claude's ended turn is left out while its session record says it still works (stopState).
@@ -18,6 +19,7 @@ const os = require('os');
 const crypto = require('crypto');
 const pty = require('@lydell/node-pty');
 const remote = require('./remote');
+const platform = require('./platform').current;
 const projnames = require('./projnames');
 const accounts = require('./accounts');
 const { ControlChannel } = require('./control');
@@ -37,6 +39,10 @@ const AGENTS_MS = 15000;         // logins of the windows' agents: they change o
 const AGENTS_FAILS = 3;          // reads failed in a row before the logins shown are dropped
 const STOP_HOLD_MS = 15000;      // a Claude's ended turn waits at most this long for an agent read made after it
 const STOP_STALE_MS = 2000;      // a read sooner after it may still find the record busy from that same turn
+const MENUS_MS = 3000;           // the screens of the Claudes not at work are read for a menu at most this often
+const MENUS_AGAIN_MS = 15000;    // a screen whose session record did not change is read again after this
+const MENUS_MAX = 12;            // screens per read
+const MENUS_LINES = 60;          // the last lines of each that leave the server
 
 const isTmuxId = (id) => id === 'tmux' || /^tmux-\d{1,3}$/.test(String(id));
 
@@ -48,7 +54,8 @@ class Hub extends EventEmitter {
     this.profile = profile;
     this.sshPath = sshPath;
     this.pollMs = pollMs;
-    this.localShell = localShell || (process.platform === 'win32' ? 'powershell.exe' : process.env.SHELL || 'bash');
+    this.localShell = localShell || platform.localShell;
+    this.localShellArgs = localShell ? [] : platform.localShellArgs; // a Mac's zsh as a login shell (PATH)
     this.control = new ControlChannel(sshPath, server ? remote.sshArgs(profile, { tty: false }) : []);
     this.panes = [];          // parseProbe: sessions with their windows
     this.dirs = [];           // parseProjects: folders under ~/project and their repo
@@ -84,6 +91,12 @@ class Hub extends EventEmitter {
     this.agentsSeen = new Map(); // 'session\twindow' -> { claude, codex }: the probe's flags at that read
     this.agentsBusy = false;
     this.agentsFails = 0;        // reads failed in a row
+    this.paneNames = new Map();  // pane -> { at, name }: names set here, kept over an agents read that started before
+    // pane -> { on, at, readAt, sig }: a Claude menu on its screen at the last read (on), since when (at), when it was
+    // read and the session record's status:statusAt then (sig)
+    this.menus = new Map();
+    this.menusAt = 0;            // when the last screen read started
+    this.menusBusy = false;
   }
 
   start() {
@@ -175,7 +188,53 @@ class Hub extends EventEmitter {
       if (this.isWatching(c.session, c.window)) { this.waiting.delete(`${c.session}:${c.window}`); this.done.delete(`${c.session}:${c.window}`); }
     }
     this.readAgents(); // first: it drops agents that ended before this tree goes out
+    this.readMenus();
     this.emitTree();
+  }
+
+  // 응답 대기 from the screen: a question form (AskUserQuestion) or a permission prompt may stand there without any
+  // hook saying so, while the session record reads idle or waiting. The screens of the Claudes whose record does not
+  // say busy (a background shell may run under a question), all in one run on the channel, at most every MENUS_MS:
+  // a pane whose record changed since its last read (or never read) at once, the others every MENUS_AGAIN_MS, at
+  // most MENUS_MAX of them, the longest unread first; MENUS_LINES lines each. lib/phone.js menuOf tells a menu, as
+  // for the phone's 답할 것. A pane that works again or is gone drops out.
+  readMenus() {
+    const cands = this.menuPanes();
+    for (const p of [...this.menus.keys()]) if (!cands.has(p)) this.menus.delete(p); // before the tree refresh() sends
+    const now = Date.now();
+    if (!cands.size || this.closed || this.menusBusy || now - this.menusAt < MENUS_MS) return null;
+    const stale = (p, sig) => { const m = this.menus.get(p); return !m || m.sig !== sig; };
+    const readAt = (p) => (this.menus.get(p) || {}).readAt || 0;
+    const due = [...cands].filter(([p, sig]) => stale(p, sig) || now - readAt(p) >= MENUS_AGAIN_MS)
+      .sort(([a, sa], [b, sb]) => stale(b, sb) - stale(a, sa) || readAt(a) - readAt(b)).slice(0, MENUS_MAX);
+    if (!due.length) return null;
+    this.menusAt = now;
+    this.menusBusy = true;
+    const P = require('./phone');
+    const nonce = crypto.randomBytes(6).toString('hex');
+    return this.control.run(P.pendingScript(due.map(([p]) => p), nonce, MENUS_LINES, { tail: MENUS_LINES }), 15000).then((r) => {
+      if (this.closed) return;
+      const found = P.screenMenus(r.out, nonce);
+      const live = this.menuPanes(); // busy since the read started: its screen is history
+      let changed = false;
+      for (const [p, sig] of due) {
+        const was = this.menus.get(p);
+        if (!live.has(p) || !found.has(p)) { if (was) { this.menus.delete(p); changed = true; } continue; }
+        const on = found.get(p);
+        this.menus.set(p, { on, at: on ? (was && was.on ? was.at : Date.now()) : null, readAt: Date.now(), sig });
+        if (!was || was.on !== on) changed = true;
+      }
+      if (changed) this.emitTree();
+    }).catch(() => { /* kept as read last; the next probe tries again */ }).finally(() => { this.menusBusy = false; });
+  }
+
+  // The Claude panes whose screen may hold a menu: Map pane -> its record's 'status:statusAt'.
+  menuPanes() {
+    const out = new Map();
+    for (const list of this.agents.values()) {
+      for (const a of list) if (a.kind === 'claude' && /^%\d+$/.test(String(a.pane)) && a.status !== 'busy') out.set(a.pane, `${a.status}:${a.statusAt}`);
+    }
+    return out;
   }
 
   // The agents' logins, every AGENTS_MS and as soon as a window starts or ends claude/codex; one read at a
@@ -210,6 +269,9 @@ class Hub extends EventEmitter {
         const cls = agents.errorOf(r.out);
         throw new Error(cls ? `the script stopped on ${cls}` : 'no python3 or tmux did not answer');
       }
+      // A name set after this read started (setPaneName) stays: the read may have seen the pane before it.
+      for (const list of m.values()) for (const a of list) { const n = this.paneNames.get(a.pane); if (n && n.at >= started) a.name = n.name; }
+      for (const [pane, n] of this.paneNames) if (n.at < started) this.paneNames.delete(pane);
       this.agents = m;
       this.agentsFrom = started; // what this.agents shows was read after this
       this.agentsSeen = seen;
@@ -236,7 +298,10 @@ class Hub extends EventEmitter {
         // clients: the terminals whose tmux client is on this window; active: the first one is.
         w.clients = [...this.clients].filter(([tid, c]) => this.terms.has(tid) && c.session === pr.session && c.window === w.index).map(([tid]) => tid);
         w.active = pr.session === this.tmux.session && w.index === this.tmux.window;
-        w.agents = this.agents.get(`${pr.session}\t${w.index}`) || [];
+        w.agents = (this.agents.get(`${pr.session}\t${w.index}`) || []).map((a) => {
+          const m = this.menus.get(a.pane);
+          return m ? { ...a, menu: m.on, menuAt: m.at } : a;
+        });
         w.awaiting = this.awaitingOf(pr.session, w);
         w.waiting = this.waiting.get(`${pr.session}:${w.index}`) || null; // awaitingOf may have let a held notice out
         w.done = this.doneOf(pr.session, w); // after awaitingOf: it drops the Stops of a new turn
@@ -352,7 +417,7 @@ class Hub extends EventEmitter {
     if (this.closed || this.terms.has(id)) return;
     let file, args;
     if (id === 'local') {
-      file = this.localShell; args = [];
+      file = this.localShell; args = this.localShellArgs;
     } else if (isTmuxId(id)) {
       const c = this.client(id);
       if (!c.session) return; // attaches to the session's current window (selectWindow set it)
@@ -373,7 +438,7 @@ class Hub extends EventEmitter {
     const size = this.ownSize.get(id) || this.size;
     const t = pty.spawn(file, args, {
       name: 'xterm-256color', cols: size.cols, rows: size.rows,
-      cwd: id === 'local' ? os.homedir() : undefined, env: process.env,
+      cwd: id === 'local' ? os.homedir() : undefined, env: id === 'local' ? platform.localShellEnv(process.env) : process.env,
     });
     const term = { pty: t };
     this.terms.set(id, term);
@@ -455,6 +520,15 @@ class Hub extends EventEmitter {
     return { pane: m[1], panes: Number(m[2]), command: m[3].trim() };
   }
 
+  // Where the panes of the window terminal `id` shows sit (lib/remote.js parsePaneLayout), read on a held press.
+  async paneLayout(id = 'tmux') {
+    if (!isTmuxId(id)) throw new Error('not a tmux terminal: ' + id);
+    const r = await this.control.run(remote.paneLayoutCommand(await this.clientTty(id)));
+    const layout = remote.parsePaneLayout(r.out);
+    if (r.code !== 0 || !layout) throw new Error('list-panes failed: ' + r.out.trim());
+    return layout;
+  }
+
   // 요청 기록 of the pane terminal `id` shows: what was asked of its agent and before in its folder (lib/prompts.js).
   async paneHistory(id = 'tmux') {
     const { pane } = await this.paneInfo(id);
@@ -478,6 +552,32 @@ class Hub extends EventEmitter {
     const r = await this.control.run(remote.killPaneCommand(pane));
     if (/WA_LAST/.test(r.out)) throw new Error('나눈 화면이 없습니다');
     if (r.code !== 0) throw new Error('kill-pane failed: ' + r.out.trim());
+  }
+
+  // Makes `pane` the active pane of window `session`:`window`: only a pane the window's agents list (lib/agents.js).
+  async selectPane(session, window, pane) {
+    if (!/^%\d+$/.test(String(pane))) throw new Error('pane id must look like %12');
+    if (!(this.agents.get(`${session}\t${window}`) || []).some((a) => a.pane === pane)) throw new Error(`no agent in pane ${pane} of ${session}:${window}`);
+    const r = await this.control.run(remote.selectPaneCommand(pane));
+    if (r.code !== 0) throw new Error('select-pane failed: ' + r.out.trim());
+  }
+
+  // 이 AI 이름 바꾸기: names agent pane `pane` of window `session`:`window` (one its agents list, as selectPane);
+  // an empty name clears it (back to "Claude N"). Shown at once; the next agents read confirms it.
+  async setPaneName(session, window, pane, name) {
+    const list = this.agents.get(`${session}\t${window}`) || [];
+    if (!/^%\d+$/.test(String(pane)) || !list.some((a) => a.pane === pane)) throw new Error('이 AI 칸을 찾지 못했습니다');
+    const clean = remote.paneName(name);
+    const r = await this.control.run(remote.paneNameCommand(pane, clean), 15000);
+    if (r.code !== 0) {
+      this.emit('log', `pane name ${pane}: set-option failed: ${r.out.trim()}`); // tmux's words: the log only
+      throw new Error('서버에서 이름을 저장하지 못했습니다');
+    }
+    this.paneNames.set(pane, { at: Date.now(), name: clean || null });
+    for (const a of list) if (a.pane === pane) a.name = clean || null;
+    this.readAgentsSoon();
+    if (!this.closed) this.emitTree();
+    return true;
   }
 
   // Starts Claude, Codex or a shell in a new window of a project (its folder, or one of its worktrees)
@@ -738,11 +838,14 @@ class Hub extends EventEmitter {
     const t = this.terms.get(id);
     if (t) t.pty.write(data);
     const c = t && isTmuxId(id) && this.clients.get(id);
-    const m = c && c.session && this.awaiting.get(`${c.session}:${c.window}`);
-    if (!m || !awaiting.isReply(data)) return;
-    // The keys go to the window's active pane: its entry and an unnamed one go; with no active pane known, all.
+    if (!c || !c.session || !awaiting.isReply(data)) return;
+    // The keys go to the window's active pane: its screen is read again at the next probe (a menu may be answered);
+    // its awaiting entry and an unnamed one go; with no active pane known, all.
     const s = this.panes.find((x) => x.session === c.session);
     const active = s && (s.windows.find((x) => x.index === c.window) || {}).activePane;
+    if (active && this.menus.has(active)) this.menus.get(active).readAt = 0;
+    const m = this.awaiting.get(`${c.session}:${c.window}`);
+    if (!m) return;
     if (active) { m.delete(active); m.delete(''); } else m.clear();
     if (!m.size) this.awaiting.delete(`${c.session}:${c.window}`);
     this.emitTree();

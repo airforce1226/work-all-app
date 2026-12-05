@@ -1,6 +1,37 @@
 // Helpers shared by the main window (renderer.js) and the MD editor's own window (docs-window.js).
 'use strict';
 
+// The day of the week in the screen language (renderer/i18n.js WA_LANG; Korean in tests).
+function weekday(d) {
+  const en = typeof WA_LANG !== 'undefined' && WA_LANG === 'en';
+  return (en ? ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] : ['일', '월', '화', '수', '목', '금', '토'])[d.getDay()];
+}
+
+// Text people, agents or servers wrote (names, titles, messages, output): an English screen (i18n.js)
+// leaves it as is, so a project called 배포 is not shown as "Deploy".
+function keepText(node) { if (node && node.setAttribute) node.setAttribute('translate', 'no'); return node; }
+
+// macOS from the page's side (navigator.platform is 'MacIntel' on every Mac, Apple Silicon too).
+function isMacPlatform(navPlatform) { return /^Mac/.test(String(navPlatform || '')); }
+const IS_MAC = typeof navigator !== 'undefined' && isMacPlatform(navigator.platform);
+
+// The app's own shortcut modifier held alone: Cmd on a Mac (its Ctrl keys go to the terminal, as in
+// Terminal.app), Ctrl elsewhere. Shift is left to the caller.
+function appMod(e, mac = IS_MAC) {
+  return mac ? !!e.metaKey && !e.ctrlKey && !e.altKey : !!e.ctrlKey && !e.altKey && !e.metaKey;
+}
+
+// Features only a Windows PC has (main.js refuses them elsewhere): the external mstsc window and the
+// MobaXterm import. And where ssh keeps its keys, as people know it on this OS.
+const IS_WINDOWS = typeof navigator !== 'undefined' && /^Win/.test(String(navigator.platform || ''));
+const SSH_DIR = IS_WINDOWS ? '%USERPROFILE%\\.ssh\\' : '~/.ssh/';
+
+// A shortcut's name for people: 'Shift+M' -> 'Ctrl+Shift+M', or '⇧⌘M' on a Mac (its own order, no plus).
+function keyLabel(rest, mac = IS_MAC) {
+  if (!mac) return `Ctrl+${rest}`;
+  return rest.startsWith('Shift+') ? `⇧⌘${rest.slice(6)}` : `⌘${rest}`;
+}
+
 function el(tag, cls, text) {
   const e = document.createElement(tag);
   if (cls) e.className = cls;
@@ -26,6 +57,88 @@ const fmtTime = (ms) => { const d = new Date(ms); const two = (x) => String(x).p
 // reach xterm.js, whose mouse reporting would send them on (tmux with mouse on opens its pane menu, and the
 // paste then types into that menu, where X kills the pane). contextmenu still fires; other buttons pass.
 const isAppMouse = (e) => (e.type === 'mousedown' || e.type === 'mouseup') && e.button === 2;
+
+// A plain left press on a terminal whose program asked for mouse reports (tmux with mouse on, an agent's full-screen
+// mode) may be held back until it turns out a click or a drag (renderer.js setupDragSelect): the program's own
+// selection breaks off when it redraws (a spinner, streamed text), so work-all selects instead. Other buttons, a press
+// with a modifier (Shift+drag: xterm's own selection), and terminals without mouse reports go on as before.
+const holdsPress = (e, tracking) => !!tracking && e.type === 'mousedown' && e.button === 0 && !(e.shiftKey || e.ctrlKey || e.altKey || e.metaKey);
+
+// Whether the pointer held down at `start` ({ x, y }, client px) has moved far enough at `now` to be a drag: `px`
+// either way. Less stays a click, as the '!' command links count one (links.js setupBangLinks, more than 3 px).
+const dragStarts = (start, now, px = 4) => Math.max(Math.abs(now.x - start.x), Math.abs(now.y - start.y)) >= px;
+
+// The pane of a tmux window holding cell x, y of its terminal (0-based; layout as lib/remote.js parsePaneLayout gives
+// it, rows counted from the terminal's top), or null: a border, the status line, no layout.
+const paneAt = (layout, x, y) => (layout && layout.panes.find((p) => x >= p.left && x < p.left + p.width && y >= p.top && y < p.top + p.height)) || null;
+
+// What a drag from cell a to cell b ({ x, y }) selects in pane p, read on like tmux's copy mode but kept inside the
+// pane: [{ y, x0, x1 }], x1 exclusive. b (and a) are held to the pane's edges; the first row runs from a to the
+// pane's right edge, the rows between are whole, the last runs from the left edge to b. Either direction.
+function paneSpans(p, a, b) {
+  const right = p.left + p.width - 1;
+  const bottom = p.top + p.height - 1;
+  const hold = (q) => ({ x: Math.min(Math.max(q.x, p.left), right), y: Math.min(Math.max(q.y, p.top), bottom) });
+  let s = hold(a);
+  let e = hold(b);
+  if (e.y < s.y || (e.y === s.y && e.x < s.x)) [s, e] = [e, s];
+  if (s.y === e.y) return [{ y: s.y, x0: s.x, x1: e.x + 1 }];
+  const out = [{ y: s.y, x0: s.x, x1: right + 1 }];
+  for (let y = s.y + 1; y < e.y; y++) out.push({ y, x0: p.left, x1: right + 1 });
+  out.push({ y: e.y, x0: p.left, x1: e.x + 1 });
+  return out;
+}
+
+// The text of paneSpans' spans: read(y, x0, x1) gives that part of a row; trailing spaces go, rows join with \n.
+const spansText = (spans, read) => spans.map((s) => read(s.y, s.x0, s.x1).replace(/\s+$/, '')).join('\n');
+
+// How far the text of a pane moved up between two reads of its rows (strings, top row first): the k for which
+// now[i] === prev[i + k] holds for most rows, negative when it moved down. The bottom `skip` rows are left out (an
+// agent redraws its input box, status and spinner there), and only rows found once in `prev` vote: blank rows and
+// repeated ones (rules, separators) would match at a wrong k. A k needs 3 votes and half of the rows it compares.
+// 0 when nothing changed or no move matches better than none; null when it is lost (a full redraw, a jump too big
+// to overlap, /clear), since a guess would move a selection onto other text.
+function rowsShift(prev, now, skip = 0) {
+  const n = Math.min(prev.length, now.length) - skip;
+  if (n <= 0) return 0;
+  let same = true;
+  for (let i = 0; i < n && same; i++) same = prev[i] === now[i];
+  if (same) return 0;
+  const count = new Map();
+  for (let i = 0; i < n; i++) if (prev[i].trim()) count.set(prev[i], (count.get(prev[i]) || 0) + 1);
+  let best = null;
+  let bestScore = 0;
+  for (let k = 1 - n; k < n; k++) {
+    let score = 0;
+    let seen = 0;
+    for (let i = Math.max(0, -k); i < n && i + k < n; i++) {
+      if (!now[i].trim() || count.get(now[i]) > 1) continue;
+      seen++;
+      if (now[i] === prev[i + k]) score++;
+    }
+    if (score < 3 || score * 2 < seen) continue;
+    if (score > bestScore || (score === bestScore && Math.abs(k) < Math.abs(best))) { best = k; bestScore = score; }
+  }
+  return best;
+}
+
+// A selection that follows the text: rows are numbered v (virtual), the pane's top screen row being v = off, so a
+// row keeps its number as the text scrolls. virtualSpans: paneSpans' spans between cells a and b ({ x, v }), the
+// columns held to pane p, the rows not (y = v). virtualText: their text, rowAt(v) giving a row's cells across the
+// pane's columns ('' after a wide character), or null for a row never read.
+function virtualSpans(p, a, b) {
+  const top = Math.min(a.v, b.v);
+  return paneSpans({ left: p.left, width: p.width, top, height: Math.abs(a.v - b.v) + 1 }, { x: a.x, y: a.v }, { x: b.x, y: b.v });
+}
+const virtualText = (p, a, b, rowAt) => spansText(virtualSpans(p, a, b), (v, x0, x1) => (rowAt(v) || []).slice(x0 - p.left, x1 - p.left).join(''));
+
+// The MouseEvent init of a press replayed from the held one `e`, at its point and with its click count (detail:
+// xterm selects a word on 2 and a row on 3, and needs 1 to start a selection at all); `over` replaces fields.
+function pressInit(e, over = {}) {
+  const init = { bubbles: true, cancelable: true, composed: true, view: e.view, detail: e.detail };
+  for (const k of ['screenX', 'screenY', 'clientX', 'clientY', 'button', 'buttons', 'ctrlKey', 'shiftKey', 'altKey', 'metaKey']) init[k] = e[k];
+  return Object.assign(init, over);
+}
 
 // Where the text being composed with an IME (한글) goes in a terminal: on the cursor cell as drawn, relative to
 // the terminal's screen element; null without a drawn cursor (the cursor is hidden), which leaves xterm's own
@@ -187,6 +300,61 @@ function agentGroups(agents) {
 const agentKind = (g) => (g.count > 1 ? `${g.kind} ×${g.count}` : g.kind);
 // Tooltip lines: "claude · user@example.com (.claude-2)", "claude ×3 · ..." for three alike.
 const agentTitles = (agents) => agentGroups(agents).map((g) => `${agentKind(g)} · ${agentLogin(g)} (${agentFolder(g)})`);
+// One colour per state, the same on the phone (user, 2026-12-02: the colours had stopped telling them apart):
+// yellow = an agent asks (a question or permission prompt, or an older hook that does not say) and nobody answered
+// (응답 대기; pulsing once seen, a halo while its notice is unread), red = its last turn just ended (작업 종료),
+// green = an agent is at work (its session record: busy, or a background shell; an agent without one, such as
+// Codex, counts while it runs; it ripples), a green ring = an agent open but idle, grey = no agent (a shell).
+// A Claude pane asks by its screen as well: a menu open there (a permission prompt, an AskUserQuestion form or its
+// review screen; `menu`, lib/hub.js readMenus), which no hook may have told; before its screen is read, its session
+// record saying 'waiting'. A record saying busy wins over a menu read before it.
+const paneAsks = (a) => !!a && a.status !== 'busy' && (a.menu != null ? !!a.menu : a.status === 'waiting');
+// The hook's question is over once its pane went back to work after it (answered at the PC: no hook says so until the
+// turn ends): that pane's record says busy since a time later than the question, and its screen shows no menu.
+function hookAsks(w) {
+  const aw = w && w.awaiting;
+  if (!aw || aw.event === 'stop') return false;
+  const agents = (w.agents || []);
+  const a = agents.find((x) => x.pane && x.pane === aw.pane) || (agents.length === 1 ? agents[0] : null);
+  return !(a && a.status === 'busy' && !a.menu && (a.statusAt || 0) > (aw.at || 0));
+}
+const askingOf = (w) => !!(w && (hookAsks(w) || (w.agents || []).some(paneAsks)));
+// A window's wait as 주의 표시 (the cell ring, Ctrl+Shift+U) and the phone read it, one rule with the sidebar: the
+// hook's question; else the first pane that asks (paneAsks) as a question of that pane, at: since its menu showed or
+// its record changed (0: not known); else the hook's turn end, or null.
+function askOf(w) {
+  const aw = (w && w.awaiting) || null;
+  if (aw && aw.event !== 'stop' && hookAsks(w)) return aw;
+  const a = ((w && w.agents) || []).find(paneAsks);
+  if (a) return { app: a.kind === 'codex' ? 'Codex' : 'Claude', event: 'prompt', at: a.menuAt || a.statusAt || (aw && aw.at) || 0, pane: a.pane || null };
+  return aw && aw.event === 'stop' ? aw : null;
+}
+const finishedOf = (w) => !!(w && (w.done || (w.awaiting && w.awaiting.event === 'stop')));
+const workingOf = (w) => {
+  const known = ((w && w.agents) || []).filter((a) => a.status);
+  return known.length ? known.some((a) => a.status === 'busy' || a.status === 'shell') : !!(w && (w.claude || w.codex));
+};
+const agentOpenOf = (w) => !!(w && (w.claude || w.codex || (w.agents || []).length));
+// A window row's (and tab's) dot: 'wait' (an unread question notice), 'attn', 'done', 'claude', 'open' or '' (a shell).
+const winState = (w) => (w && w.waiting ? 'wait' : askingOf(w) ? 'attn' : finishedOf(w) ? 'done' : workingOf(w) ? 'claude' : agentOpenOf(w) ? 'open' : '');
+
+// A window running several agents (split panes): a sidebar row each, as on the phone, numbered per kind ('Claude 1',
+// 'Claude 2', 'Codex 1'; num), labelled by the name the person gave the pane where there is one (이 AI 이름 바꾸기). state, the dot: 'attn' while that pane is the one asking (awaiting.pane) or shows a menu (paneAsks), 'done' when its
+// turn just ended there, 'claude' while its session record says it works (busy, a background shell), else 'open'.
+// [] for a window with one agent or none: its own row says it all.
+function agentPaneRows(w) {
+  const agents = (w && w.agents) || [];
+  if (agents.length < 2) return [];
+  const aw = w.awaiting;
+  const n = { Claude: 0, Codex: 0 };
+  return agents.map((a) => {
+    const kind = a.kind === 'codex' ? 'Codex' : 'Claude';
+    const mine = !!aw && aw.pane === a.pane;
+    const state = (mine && aw.event !== 'stop') || paneAsks(a) ? 'attn' : mine ? 'done' : a.status === 'busy' || a.status === 'shell' ? 'claude' : 'open';
+    const num = `${kind} ${++n[kind]}`; // counted for every pane, so the unnamed ones keep their numbers
+    return { pane: a.pane, label: a.name || num, num, state, title: agentTitles([a])[0] };
+  });
+}
 // The 사용량 card to mark for the pane the user is looking at: the registered agent (an entry of the registry,
 // { id, kind, server, dir }) on the main server whose kind and config folder are those of the agent in the
 // active pane of tab's window (w, the tree window). dir as the card has it: empty for ~/.claude / ~/.codex.
@@ -251,7 +419,7 @@ function resetClock(ms, now = Date.now()) {
   const days = Math.round((day(d) - day(n)) / 86400000);
   if (days === 0) return `오늘 ${hm}`;
   if (days === 1) return `내일 ${hm}`;
-  return `${d.getMonth() + 1}/${d.getDate()}(${'일월화수목금토'[d.getDay()]}) ${hm}`;
+  return `${d.getMonth() + 1}/${d.getDate()}(${weekday(d)}) ${hm}`;
 }
 
 // A terminal asking for a secret it does not echo (ssh, sudo, su, passwd and PAM, ssh-keygen, git, mysql, psql,
@@ -391,4 +559,4 @@ function sesTabMove(order, kind, target, after) {
   return out;
 }
 
-if (typeof module !== 'undefined') module.exports = { SES_TABS, sesTabOrder, sesTabMove, ACCOUNT_RE, accountName, LIST_COLORS, listColor, setListColor, resetClock, isAppMouse, compositionAt, cursorRest, restPlace, restUpdate, charCells, cellChars, paneTail, echoAhead, echoAt, echoPending, compositionCells, secretPrompt, secretKey, agentTitles, paneAgentCard, cardAction, hintClashes, agentHint };
+if (typeof module !== 'undefined') module.exports = { keepText, weekday, isMacPlatform, appMod, keyLabel, SES_TABS, sesTabOrder, sesTabMove, ACCOUNT_RE, accountName, LIST_COLORS, listColor, setListColor, resetClock, isAppMouse, holdsPress, dragStarts, paneAt, paneSpans, spansText, rowsShift, virtualSpans, virtualText, pressInit, compositionAt, cursorRest, restPlace, restUpdate, charCells, cellChars, paneTail, echoAhead, echoAt, echoPending, compositionCells, secretPrompt, secretKey, agentTitles, paneAsks, askingOf, askOf, winState, agentPaneRows, paneAgentCard, cardAction, hintClashes, agentHint };

@@ -2,7 +2,7 @@
 // deploys: the GitLab project's production CI variables, with the repo's .gitlab-ci.yml value greyed beside them
 // when it differs (repo YAML still carries old hosts). 컨테이너 확인 runs docker ps on a registered 모니터링 서버
 // whose host is that PROD_HOST.
-/* global wa, el, errText, localTime */
+/* global keepText, wa, el, errText, localTime */
 'use strict';
 
 const OPH_KEYS = ['PROD_HOST', 'PROD_DOCKER_NAME', 'PROD_COMPOSE_FILE', 'DEPLOY_DIR'];
@@ -63,7 +63,7 @@ function opHostsView(body, ctx) {
     t.appendChild(hr);
     for (const r of rows) {
       const tr = el('tr');
-      tr.appendChild(el('td', 'oph-name', r.name));
+      tr.appendChild(keepText(el('td', 'oph-name', r.name)));
       if (!r.target || r.error) {
         const td = el('td', 'muted', r.error || '운영 배포 대상이 아닙니다');
         td.colSpan = OPH_KEYS.length + 2;

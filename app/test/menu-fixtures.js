@@ -58,6 +58,7 @@ const MULTI = [
   '     SSO 로그인',
   '  2. [×] 검색',
   '  3. [ ] Type something',
+  '     Submit',
   RULE,
   '  4. Chat about this',
   '',
@@ -135,6 +136,27 @@ const TOOLONG = [
   ' Esc to cancel',
 ].join('\n');
 
+// The last screen of a multi-question AskUserQuestion: no footer, the options are the last lines (trailing spaces as
+// the terminal pads them).
+const REVIEW = [
+  '● 두 가지를 여쭙겠습니다.',
+  '  ⎿  Allowed by auto mode',
+  '',
+  RULE,
+  '←  ☒ 이름 선점  ☒ 패키지 보호  ✔ Submit  →',
+  '',
+  'Review your answers',
+  '',
+  ' │ ● alpha 이름을 다른 사람이 먼저 잡으면 잘못된 패키지가 들어올 수 있습니다. 빈 패키지를 올려 이름을   ',
+  ' │   먼저 잡아 둘까요?',
+  '   → 하지 않음 (Recommended)',
+  ' │ ● alpha 레지스트리에는 보호 규칙이 없습니다. Maintainer 이상만 올리도록 규칙을 걸까요?',
+  '   → 걸기 (Recommended)',
+  '',
+  '❯ 1. Submit answers   ',
+  '  2. Cancel',
+].join('\n');
+
 const IDLE = [
   '● 끝났습니다. 다음 순서를 고르세요:',
   '  1. 테스트',
@@ -172,5 +194,9 @@ module.exports = [
   { name: 'its start past the capture', screen: TOOLONG, start: 6, blocked: false, toolong: true, menu: {
     title: 'Bash command', question: './run.sh\nDo you want to proceed?', multi: false,
     options: [{ n: 1, label: 'Yes', hint: '' }, { n: 2, label: 'Yes, and don\u2019t ask again for: ./run.sh', hint: '', pc: true }, { n: 3, label: 'No', hint: '' }] } },
+  { name: 'the review screen', screen: REVIEW, start: 3, blocked: false, menu: {
+    title: 'Review your answers', question: '● alpha 이름을 다른 사람이 먼저 잡으면 잘못된 패키지가 들어올 수 있습니다. 빈 패키지를 올려 이름을 먼저 잡아 둘까요?\n' +
+      '→ 하지 않음 (Recommended)\n● alpha 레지스트리에는 보호 규칙이 없습니다. Maintainer 이상만 올리도록 규칙을 걸까요?\n→ 걸기 (Recommended)', multi: false,
+    options: [{ n: 1, label: 'Submit answers', hint: '' }, { n: 2, label: 'Cancel', hint: '' }] } },
   { name: 'no menu: the input box', screen: IDLE, start: null, blocked: false, menu: null },
 ];

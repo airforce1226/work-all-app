@@ -2,8 +2,11 @@
 // read only. The server's read (every 5 minutes) gives the git items; agents waiting long for an answer come from the
 // sidebar tree, so they follow it at once. The 도구 row counts the warnings. Nothing is done from here but going to
 // the folder or window.
-/* global wa, el, errText, flash, askYes, showPage, pageCloser, sub, activateSub, render, more, tree, projLabel, selectWindow, openWorktree */
+/* global keepText, wa, el, errText, flash, askYes, showPage, pageCloser, sub, activateSub, render, more, tree, projLabel, selectWindow, openWorktree */
 'use strict';
+
+// A prompt for an agent in the screen language (renderer/i18n.js waTr; as is in tests).
+const promptText = (text) => (typeof waTr === 'function' ? waTr(text) : text);
 
 // The pure part (test/assistant.test.js).
 const WaAssistant = (() => {
@@ -83,8 +86,8 @@ const WaAssistant = (() => {
       const pane = a.pane || (agents.length === 1 ? agents[0].pane : null);
       if (!pane) return [];
       return [
-        { label: '이어서 진행', verb: 'send', tier: 'auto', pane, text: '이어서 진행해 주세요.' },
-        { label: '한 일 정리', verb: 'send', tier: 'auto', pane, text: '지금까지 한 일과 남은 일을 짧게 정리해 주세요.' },
+        { label: '이어서 진행', verb: 'send', tier: 'auto', pane, text: promptText('이어서 진행해 주세요.') },
+        { label: '한 일 정리', verb: 'send', tier: 'auto', pane, text: promptText('지금까지 한 일과 남은 일을 짧게 정리해 주세요.') },
       ];
     }
     const pl = placeOf(projects, item);
@@ -92,7 +95,7 @@ const WaAssistant = (() => {
     const p = pl.project;
     const repo = item.repo || p.main;
     const branch = item.branch ? ` (${item.branch})` : '';
-    const at = (dir, label, tier, text) => (dir ? [{ label, verb: 'dispatch', tier, session: p.session, dir, kind: 'claude', text }] : []);
+    const at = (dir, label, tier, text) => (dir ? [{ label, verb: 'dispatch', tier, session: p.session, dir, kind: 'claude', text: promptText(text) }] : []);
     switch (item.kind) {
       case 'unpushed': return at(item.dir, '남은 작업 확인', 'auto', `이 작업 폴더${branch}에 원격 어느 브랜치에도 없는 커밋이 있습니다. `
         + 'git log로 그 커밋들을 보고, 같은 내용이 원격 기본 브랜치에 이미 들어갔는지(다른 이름의 브랜치로 squash 머지된 경우 포함) 비교해 주세요. '
@@ -194,13 +197,13 @@ function assistantRenderPage() {
   const items = assistantItems();
   if (v && v.at && !items.length) parts.push(el('div', 'muted as-empty', '지금 확인할 작업이 없습니다.'));
   for (const g of WaAssistant.groups(tree, items, projLabel)) {
-    parts.push(el('h2', 'as-h', g.name));
+    parts.push(keepText(el('h2', 'as-h', g.name)));
     for (const it of g.items) {
       const r = el('div', 'as-row as-' + it.level);
       r.title = it.more || '';
       const go = el('button', 'mini', '열기');
       go.addEventListener('click', () => assistantGo(it));
-      r.append(el('span', 'as-dot'), el('span', 'as-title', it.title), el('span', 'as-where muted', it.where), go);
+      r.append(el('span', 'as-dot'), el('span', 'as-title', it.title), keepText(el('span', 'as-where muted', it.where)), go);
       const ideas = WaAssistant.suggestions(tree, it);
       if (ideas.length) {
         const give = el('button', 'mini', '맡기기');
@@ -218,7 +221,7 @@ function assistantRenderPage() {
       const r = el('div', 'as-row as-act' + (a.ok ? '' : ' as-refused'));
       r.title = a.text;
       r.append(el('span', 'as-when muted', assistantClock(a.at)), el('span', 'as-title', a.label || (a.verb === 'send' ? '창에 입력' : '새 창에 맡김')),
-        el('span', 'as-where muted', a.message));
+        keepText(el('span', 'as-where muted', a.message)));
       parts.push(r);
     }
   }

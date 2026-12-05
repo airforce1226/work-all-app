@@ -199,6 +199,8 @@ test('GitLab client: https only, redirects refused, HTTP errors without bodies, 
   await assert.rejects(api.get('/user'), /redirect refused/);
   await assert.rejects(api.get('/user'), (e) => e.message === 'GitLab GET returned HTTP 500');
   assert.match(d.friendlyError('GitLab GET returned HTTP 401'), /인증이 만료/);
+  assert.match(d.friendlyError('GitLab connection failed (ENOTFOUND); check status before repeating a write'), /닿지 못했습니다 \(ENOTFOUND\)/);
+  assert.match(d.friendlyError('GitLab connection failed; check status before repeating a write'), /닿지 못했습니다\. /);
 });
 
 test('배포 현황 shows for group docker or a saved token; unknown groups hide it; the SSH-session user keeps it', () => {

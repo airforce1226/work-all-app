@@ -7,16 +7,25 @@ function on(channel, fn) {
 }
 
 contextBridge.exposeInMainWorld('wa', {
+  // Screen language (renderer/i18n.js): { lang, dict } asked once, before the page's scripts run.
+  i18n: ipcRenderer.sendSync('wa:i18n'),
+  i18nMissing: (text) => ipcRenderer.send('wa:i18n-missing', String(text).slice(0, 300)),
+  language: () => ipcRenderer.invoke('wa:language'), // { pref: 'auto' | 'ko' | 'en', lang }
+  setLanguage: (pref) => ipcRenderer.invoke('wa:set-language', pref),
   init: () => ipcRenderer.invoke('wa:init'),
   // term: the tmux terminal of the cell to show the window in ('tmux', 'tmux-2', ...).
   select: (session, window, term) => ipcRenderer.invoke('wa:select', session, window, term),
   worktree: (dir, term) => ipcRenderer.invoke('wa:worktree', dir, term),
   paneInfo: (term) => ipcRenderer.invoke('wa:pane-info', term),
+  paneLayout: (term) => ipcRenderer.invoke('wa:pane-layout', term), // the panes of the window `term` shows, for a drag there
   splitPane: (term, dir) => ipcRenderer.invoke('wa:split-pane', term, dir), // dir: 'h' left/right, 'v' top/bottom
   killPane: (term, pane) => ipcRenderer.invoke('wa:kill-pane', term, pane),
+  selectPane: (session, window, pane) => ipcRenderer.invoke('wa:select-pane', session, window, pane), // a Claude pane of that window
+  paneName: (session, window, pane, name) => ipcRenderer.invoke('wa:pane-name', { session, window, pane, name }), // 이 AI 이름 바꾸기 ('' clears)
   webLinks: () => ipcRenderer.invoke('wa:web-links'), // 도구 > 바로가기 (site deploy.json webLinks)
   openWeb: (url) => ipcRenderer.invoke('wa:open-web', url),
   paneHistory: (term) => ipcRenderer.invoke('wa:pane-history', term), // 요청 기록 of the pane terminal `term` shows
+  paneSummary: (session, window, pane, fresh) => ipcRenderer.invoke('wa:pane-summary', { session, window, pane, fresh }), // 남은 일 요약 of a Claude pane
   startAgent: (key, kind, dir, term, agentId) => ipcRenderer.invoke('wa:start-agent', key, kind, dir, term, agentId),
   addProject: (name, term) => ipcRenderer.invoke('wa:add-project', name, term),
   deleteProject: (key) => ipcRenderer.invoke('wa:delete-project', key),
@@ -83,6 +92,9 @@ contextBridge.exposeInMainWorld('wa', {
   updateCheck: () => ipcRenderer.invoke('wa:update-check'),
   onUpdateAvailable: (fn) => on('wa:update-available', fn),
   onUpdateProgress: (fn) => on('wa:update-progress', fn),
+  onAutoUpdatePrompt: (fn) => on('wa:auto-update-prompt', fn),
+  onAutoUpdateClose: (fn) => on('wa:auto-update-close', fn),
+  autoUpdateAnswer: (id, answer) => ipcRenderer.send('wa:auto-update-answer', id, answer),
   passwordChange: (target, current, next, mode) => ipcRenderer.invoke('wa:password-change', target, current, next, mode),
   passwordCopiesUpdate: (target, ids, next) => ipcRenderer.invoke('wa:password-copies-update', target, ids, next),
   accountsList: () => ipcRenderer.invoke('wa:accounts-list'),
@@ -222,15 +234,22 @@ contextBridge.exposeInMainWorld('wa', {
   phoneEnable: (on) => ipcRenderer.invoke('wa:phone-enable', !!on),
   phonePair: () => ipcRenderer.invoke('wa:phone-pair'),
   phonePairCancel: () => ipcRenderer.invoke('wa:phone-pair-cancel'),
+  phoneInstallQr: () => ipcRenderer.invoke('wa:phone-install-qr'), // 앱 설치 QR
+  phoneInstallCancel: () => ipcRenderer.invoke('wa:phone-install-cancel'),
+  phoneIosQr: () => ipcRenderer.invoke('wa:phone-ios-qr'), // 아이폰 설치 QR
   phoneRemove: (id) => ipcRenderer.invoke('wa:phone-remove', String(id)),
   onPhone: (fn) => on('wa:phone', fn),
   onPhonePaired: (fn) => on('wa:phone-paired', fn),
   phonePairAnswer: (ok) => ipcRenderer.invoke('wa:phone-pair-answer', !!ok),
   onPhonePairRequest: (fn) => on('wa:phone-pair-request', fn),
+  tailscaleStatus: () => ipcRenderer.invoke('wa:tailscale-status'), // 폰 연결 > Tailscale 준비 (lib/tailscale.js)
+  tailscaleInstall: () => ipcRenderer.invoke('wa:tailscale-install'),
+  tailscaleLogin: () => ipcRenderer.invoke('wa:tailscale-login'),
   keepAwake: (mode) => ipcRenderer.invoke('wa:keep-awake', mode), // 컴퓨터 절전 방지: no mode reads it
   onKeepAwake: (fn) => on('wa:keep-awake', fn),
   assistantGet: (fresh) => ipcRenderer.invoke('wa:assistant-get', !!fresh), // 비서 (lib/assistant.js), read only
   assistantAct: (req) => ipcRenderer.invoke('wa:assistant-act', req), // 비서 step 2 (lib/assistact.js): send or dispatch
+  typeCommand: (session, window, x, y, text) => ipcRenderer.invoke('wa:type-command', session, window, x, y, text), // a clicked '!' command into Claude's box, no Enter
   onAssistant: (fn) => on('wa:assistant', fn),
   onAssistantOpen: (fn) => on('wa:assistant-open', fn),
   // 내 MR (lib/mrwatch.js): the watched MRs and pipelines, read-only; 'wa:mr' pushes the state.

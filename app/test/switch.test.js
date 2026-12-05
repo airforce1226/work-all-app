@@ -105,6 +105,10 @@ test('switchScript validates its target and parse names the reason', () => {
   assert.match(sw.parse('WA_SWITCH\terr\tnoshell\tclaude --resume x').message, /직접 입력하세요: claude --resume x$/);
   assert.strictEqual(sw.parse('garbage').reason, 'failed');
   assert.match(sw.switchScript('p', 3, '.claude-2', 'force'), /'\.claude-2' 'force' <<'WA_PY'/);
+  assert.match(sw.switchScript('p', 3, '.claude-2', 'check', '%12'), /python3 - '%12' '\.claude-2' 'check' <<'WA_PY'/, 'a pane the phone names');
+  assert.match(sw.switchScript('p', 3, '', 'check'), /python3 - '=p:3' '' 'check'/, 'else the window');
+  assert.throws(() => sw.switchScript('p', 3, '', 'check', "%1';x"), /pane id/);
+  assert.throws(() => sw.switchScript('x;y', 3, '', 'check', '%1'), /tmux session name/, 'the window is checked all the same');
   const soft = sw.parse('WA_SWITCH\tcurrent\t.claude\nWA_SWITCH\terr\tbusy\tforce\n');
   assert.deepStrictEqual([soft.reason, soft.force, soft.message], ['busy', true, sw.REASONS.busy]);
   assert.strictEqual(sw.parse('WA_SWITCH\terr\ttyped\n').force, false);

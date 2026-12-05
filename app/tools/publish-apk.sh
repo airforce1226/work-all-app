@@ -24,7 +24,7 @@ for a in "$@"; do
   esac
 done
 
-TOKEN=$(grep '^GITHUB_TOKEN=' ~/.claude-secrets.env | cut -d= -f2-)
+TOKEN=$(grep '^GITHUB_TOKEN=' ~/.claude-secrets.env 2>/dev/null | cut -d= -f2- || true)
 [ -n "$TOKEN" ] || { echo "no GITHUB_TOKEN in ~/.claude-secrets.env" >&2; exit 1; }
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

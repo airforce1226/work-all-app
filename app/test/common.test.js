@@ -15,6 +15,119 @@ test('a terminal keeps the right button for the app and passes every other mouse
   ]) assert.strictEqual(isAppMouse(e), false, `${e.type} ${e.button}`);
 });
 
+test('a plain left press is held while the program takes the mouse; other presses and plain terminals pass', () => {
+  const { holdsPress } = require('../renderer/common');
+  const press = { type: 'mousedown', button: 0 };
+  assert.strictEqual(holdsPress(press, true), true);
+  assert.strictEqual(holdsPress(press, false), false, 'no mouse reports: xterm selects by itself');
+  for (const e of [
+    { type: 'mousedown', button: 1 }, { type: 'mousedown', button: 2 }, // middle, the app's right button
+    { ...press, shiftKey: true }, { ...press, ctrlKey: true }, { ...press, altKey: true }, { ...press, metaKey: true },
+    { type: 'mouseup', button: 0 }, { type: 'mousemove', button: 0 }, { type: 'wheel', button: 0 },
+  ]) assert.strictEqual(holdsPress(e, true), false, JSON.stringify(e));
+});
+
+test('a held press becomes a drag at 4 px either way; less is a click, as the command links count one', () => {
+  const { dragStarts } = require('../renderer/common');
+  const at = { x: 100, y: 200 };
+  assert.strictEqual(dragStarts(at, at), false);
+  assert.strictEqual(dragStarts(at, { x: 103, y: 197 }), false, 'a shaky click');
+  assert.strictEqual(dragStarts(at, { x: 104, y: 200 }), true);
+  assert.strictEqual(dragStarts(at, { x: 100, y: 196 }), true);
+  assert.strictEqual(dragStarts(at, { x: 90, y: 220 }), true);
+  assert.strictEqual(dragStarts(at, { x: 102, y: 200 }, 2), true, 'threshold given');
+});
+
+test('a cell maps to the tmux pane holding it; borders and the status line map to none', () => {
+  const { paneAt } = require('../renderer/common');
+  // Two panes side by side as a split window shows them: a border column at 110, pane titles on row 0, status at the bottom.
+  const layout = { window: '@1', panes: [
+    { id: '%1', left: 0, top: 1, width: 110, height: 60, mouse: true },
+    { id: '%2', left: 111, top: 1, width: 109, height: 60, mouse: false },
+  ] };
+  assert.strictEqual(paneAt(layout, 0, 1).id, '%1');
+  assert.strictEqual(paneAt(layout, 109, 60).id, '%1');
+  assert.strictEqual(paneAt(layout, 111, 30).id, '%2');
+  assert.strictEqual(paneAt(layout, 219, 60).id, '%2');
+  assert.strictEqual(paneAt(layout, 110, 30), null, 'the border');
+  assert.strictEqual(paneAt(layout, 5, 0), null, 'the title row');
+  assert.strictEqual(paneAt(layout, 5, 61), null, 'the status line');
+  assert.strictEqual(paneAt(null, 5, 5), null, 'no layout');
+});
+
+test('a drag in a pane selects within it, row by row like copy mode, in either direction', () => {
+  const { paneSpans } = require('../renderer/common');
+  const p = { left: 111, top: 1, width: 109, height: 60 }; // columns 111..219
+  assert.deepStrictEqual(paneSpans(p, { x: 120, y: 5 }, { x: 130, y: 5 }), [{ y: 5, x0: 120, x1: 131 }]);
+  assert.deepStrictEqual(paneSpans(p, { x: 130, y: 5 }, { x: 120, y: 5 }), [{ y: 5, x0: 120, x1: 131 }], 'backwards on a row');
+  const down = [{ y: 5, x0: 120, x1: 220 }, { y: 6, x0: 111, x1: 220 }, { y: 7, x0: 111, x1: 116 }];
+  assert.deepStrictEqual(paneSpans(p, { x: 120, y: 5 }, { x: 115, y: 7 }), down);
+  assert.deepStrictEqual(paneSpans(p, { x: 115, y: 7 }, { x: 120, y: 5 }), down, 'upwards');
+  // Out of the pane: into the pane on the left, above it, past its right edge.
+  assert.deepStrictEqual(paneSpans(p, { x: 120, y: 5 }, { x: 40, y: 6 }), [{ y: 5, x0: 120, x1: 220 }, { y: 6, x0: 111, x1: 112 }]);
+  assert.deepStrictEqual(paneSpans(p, { x: 120, y: 2 }, { x: 150, y: 0 }), [{ y: 1, x0: 150, x1: 220 }, { y: 2, x0: 111, x1: 121 }]);
+  assert.deepStrictEqual(paneSpans(p, { x: 200, y: 3 }, { x: 250, y: 3 }), [{ y: 3, x0: 200, x1: 220 }]);
+});
+
+test('the text of a pane selection: each row\'s part, trailing spaces gone, rows joined by newlines', () => {
+  const { spansText } = require('../renderer/common');
+  const rows = { 5: 'left pane text    │ right one   ', 6: 'more left         │ right two' };
+  const read = (y, x0, x1) => rows[y].slice(x0, x1);
+  assert.strictEqual(spansText([{ y: 5, x0: 20, x1: 31 }, { y: 6, x0: 20, x1: 29 }], read), 'right one\nright two');
+  assert.strictEqual(spansText([{ y: 5, x0: 0, x1: 18 }], read), 'left pane text');
+});
+
+test('how far a pane\'s text moved between two reads: up when the agent appends lines, 0 for a spinner redraw', () => {
+  const { rowsShift } = require('../renderer/common');
+  const screen = (lines, bottom) => [...lines, ...bottom];
+  const chat = ['⏺ First answer line', '  second line of it', '', '> my question', '⏺ The sentence I select', '  goes on here', '', '  more text'];
+  const box = ['─────', '> ', '─────', '  status'];
+  const before = screen(chat, ['✻ Thinking…', ...box]);
+  // Claude appends three lines: everything above its input box moves up three rows.
+  const after = screen([...chat.slice(3), 'new line one', 'new line two', 'new line three'], ['✢ Thinking…', ...box]);
+  assert.strictEqual(rowsShift(before, after, 5), 3);
+  assert.strictEqual(after[4 - 3], before[4], 'the selected sentence is three rows higher');
+  // Only the spinner and status change: no move.
+  assert.strictEqual(rowsShift(before, screen(chat, ['✢ Thinking…', '─────', '> ', '─────', '  status 2']), 5), 0);
+  // The text moved down two rows (a line folded away above it).
+  const down = screen(['x', 'y', ...chat.slice(0, 6)], ['✻ Thinking…', ...box]);
+  assert.strictEqual(rowsShift(before, down, 5), -2);
+  // Nothing in common (the screen was redrawn, /clear): lost, not a guess.
+  assert.strictEqual(rowsShift(before, screen(['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'], ['', ...box]), 5), null);
+  assert.strictEqual(rowsShift(before, screen(['', '', '', '', '', '', '', ''], ['', ...box]), 5), null);
+  assert.strictEqual(rowsShift(['a'], ['a'], 0), 0, 'unchanged');
+  assert.strictEqual(rowsShift(['x', 'a', 'b'], ['a', 'b', 'c'], 0), null, 'two rows are not enough to say it moved');
+  // A sparse screen with a repeated separator: the two rules would match at k = -2, but repeated rows do not vote.
+  const sparse = ['────────', '', '  a', '', '────────', '', '', ''];
+  assert.strictEqual(rowsShift(sparse, ['', '', '────────', '', '  b', '', '────────', ''], 0), null);
+  assert.strictEqual(rowsShift(sparse, ['────────', '', '  a', '', '────────', '', '  b', ''], 0), null, 'one unique row moved nowhere: not enough');
+});
+
+test('a selection in rows numbered as the text scrolls: spans and text, rows that left the screen included', () => {
+  const { virtualSpans, virtualText } = require('../renderer/common');
+  const p = { left: 41, top: 1, width: 10, height: 5 };
+  const cells = (t) => [...t.padEnd(10)].slice(0, 10);
+  const rows = new Map([[-2, cells('gone row')], [-1, cells('second one')], [0, cells('on screen')], [1, cells('last')]]);
+  // From column 43 of row -2 (scrolled off the top) to column 44 of row 1, columns held to the pane.
+  assert.deepStrictEqual(virtualSpans(p, { x: 43, v: -2 }, { x: 44, v: 1 }), [
+    { y: -2, x0: 43, x1: 51 }, { y: -1, x0: 41, x1: 51 }, { y: 0, x0: 41, x1: 51 }, { y: 1, x0: 41, x1: 45 }]);
+  assert.strictEqual(virtualText(p, { x: 43, v: -2 }, { x: 44, v: 1 }, (v) => rows.get(v)), 'ne row\nsecond one\non screen\nlast');
+  assert.strictEqual(virtualText(p, { x: 44, v: 1 }, { x: 43, v: -2 }, (v) => rows.get(v)), 'ne row\nsecond one\non screen\nlast', 'backwards');
+  assert.strictEqual(virtualText(p, { x: 0, v: 0 }, { x: 99, v: 0 }, (v) => rows.get(v)), 'on screen', 'columns held to the pane');
+  assert.strictEqual(virtualText(p, { x: 41, v: 5 }, { x: 45, v: 5 }, (v) => rows.get(v)), '', 'a row never read');
+  const wide = new Map([[0, ['한', '', '글', '', ' ', 'a', ' ', ' ', ' ', ' ']]]);
+  assert.strictEqual(virtualText(p, { x: 41, v: 0 }, { x: 46, v: 0 }, (v) => wide.get(v)), '한글 a', 'wide characters by column');
+});
+
+test('a replayed press keeps the point, buttons and click count of the held one, with fields replaced', () => {
+  const { pressInit } = require('../renderer/common');
+  const held = { type: 'mousedown', view: 'win', detail: 2, screenX: 1, screenY: 2, clientX: 30, clientY: 40, button: 0, buttons: 1, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false, target: 'span' };
+  const init = pressInit(held);
+  assert.deepStrictEqual(init, { bubbles: true, cancelable: true, composed: true, view: 'win', detail: 2, screenX: 1, screenY: 2, clientX: 30, clientY: 40, button: 0, buttons: 1, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false });
+  assert.strictEqual(pressInit(held, { shiftKey: true }).shiftKey, true, 'Shift: xterm selects and reports nothing');
+  assert.strictEqual(held.shiftKey, false, 'the held press is not changed');
+});
+
 test('the IME preview goes on the drawn cursor cell, or stays with xterm when no cursor is drawn', () => {
   const { compositionAt } = require('../renderer/common');
   const screen = { left: 106, top: 50, width: 910, height: 620 };
@@ -315,4 +428,27 @@ test('the session tabs keep a dragged order, default SSH then RDP, and survive a
   assert.deepStrictEqual(sesTabMove(['ssh', 'rdp'], 'ssh', 'rdp', false), ['ssh', 'rdp']);
   assert.deepStrictEqual(sesTabMove(['rdp', 'ssh'], 'rdp', 'rdp', true), ['rdp', 'ssh']);
   assert.deepStrictEqual(sesTabMove(['ssh', 'rdp'], 'x', 'ssh', false), ['ssh', 'rdp']);
+});
+
+test('the app shortcut key is Cmd alone on a Mac and Ctrl alone elsewhere', () => {
+  const { appMod } = require('../renderer/common');
+  assert.strictEqual(appMod({ ctrlKey: true }, false), true);
+  assert.strictEqual(appMod({ ctrlKey: true, shiftKey: true }, false), true);
+  assert.strictEqual(appMod({ metaKey: true }, false), false);
+  assert.strictEqual(appMod({ ctrlKey: true, altKey: true }, false), false);
+  assert.strictEqual(appMod({ metaKey: true }, true), true);
+  assert.strictEqual(appMod({ ctrlKey: true }, true), false); // a Mac's Ctrl+C reaches the server
+  assert.strictEqual(appMod({ metaKey: true, altKey: true }, true), false);
+  assert.strictEqual(appMod({ metaKey: true, ctrlKey: true }, true), false);
+});
+
+test('shortcut names follow the OS, and a Mac is told by navigator.platform', () => {
+  const { keyLabel, isMacPlatform } = require('../renderer/common');
+  assert.strictEqual(keyLabel('Shift+M', false), 'Ctrl+Shift+M');
+  assert.strictEqual(keyLabel('W', true), '⌘W');
+  assert.strictEqual(keyLabel('Shift+M', true), '⇧⌘M', "a Mac's own order: Shift before Cmd, no plus");
+  assert.strictEqual(isMacPlatform('MacIntel'), true);
+  assert.strictEqual(isMacPlatform('Win32'), false);
+  assert.strictEqual(isMacPlatform('Linux x86_64'), false);
+  assert.strictEqual(isMacPlatform(undefined), false);
 });

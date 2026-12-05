@@ -29,8 +29,12 @@ class GitLab {
         headers: { 'PRIVATE-TOKEN': this.token, 'Content-Type': 'application/json' },
         body: data === undefined || data === null ? undefined : JSON.stringify(data),
       });
-    } catch {
-      throw new ReleaseError('GitLab connection failed; check status before repeating a write');
+    } catch (err) {
+      // The cause's code (ENOTFOUND, ECONNREFUSED, a certificate error, ERR_PROXY_…) tells a network problem apart;
+      // the message itself is not shown (it can carry the URL with a query).
+      const c = err && (err.cause && (err.cause.code || err.cause.name) || err.code || /net::[A-Z_]+/.exec(String(err.message || ''))?.[0]
+        || (!['TypeError', 'Error'].includes(err.name) && err.name));
+      throw new ReleaseError(`GitLab connection failed${c ? ` (${String(c).slice(0, 60)})` : ''}; check status before repeating a write`);
     }
     if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
       throw new ReleaseError('GitLab redirect refused; check gitlab_url');

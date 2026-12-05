@@ -1,107 +1,118 @@
 # work-all
 
-**AI 코딩 에이전트는 서버에 맡기고, PC에서는 화면만 봅니다.**
+**Run your AI coding agents on a server. Watch and answer them from your PC.**
 
-Claude Code와 Codex를 내 노트북이 아니라 Linux 작업 서버에서 여러 개 돌리고, Windows PC의 앱 하나로 모두 지켜보고 답하는 데스크톱 앱입니다. 노트북을 덮어도 에이전트는 서버에서 계속 일하고, 끝나거나 질문하면 알림이 옵니다.
+[한국어](README.ko.md)
 
-**다운로드**: [Windows 설치 파일 (work-all-Setup.exe)](https://github.com/airforce1226/work-all-releases/releases/latest/download/work-all-Setup.exe) · [모든 릴리스 파일](https://github.com/airforce1226/work-all-releases/releases/latest). 작업 서버를 먼저 준비해야 쓸 수 있습니다(아래 1단계).
+work-all is a desktop app for Windows and macOS for running many Claude Code and Codex sessions on a Linux work server instead of your laptop. Each agent runs in tmux on the server; one app on the PC shows them all and lets you answer them. Close the laptop and the agents keep working. When one finishes or asks a question, you get a notification.
 
-## 이런 분께 맞습니다
+**Download**: [Windows (work-all-Setup.exe)](https://github.com/airforce1226/work-all-releases/releases/latest/download/work-all-Setup.exe) · [macOS, Apple Silicon (work-all-mac.dmg)](https://github.com/airforce1226/work-all-releases/releases/latest/download/work-all-mac.dmg) · [all release files](https://github.com/airforce1226/work-all-releases/releases/latest). You need to set up a work server first (step 1 below).
 
-- Claude Code나 Codex를 여러 개 띄워 두고 일하는데, 노트북이 뜨거워지고 느려지는 분
-- 긴 작업을 맡겨 놓고 퇴근하거나 자리를 비우고 싶은 분
-- 회사 PC, 집 PC, 노트북 어디서든 하던 작업에 그대로 이어 붙고 싶은 분
-- 팀원 여럿이 서버 한 대를 나눠 쓰면서 계정과 AI 사용량을 한눈에 보고 싶은 팀
+## Who it is for
 
-## 할 수 있는 일
+- You run several Claude Code or Codex sessions at once and your laptop gets hot and slow.
+- You want to hand off a long task and walk away, or go home, while it runs.
+- You want to pick up the same work from your office PC, your home PC or your laptop.
+- Your team shares one server and wants to see accounts and AI usage in one place.
 
-- 프로젝트마다 서버에 작업 공간(tmux 세션)을 두고, 사이드바에서 누르면 바로 그 창으로 바뀝니다.
-- 화면을 나눠 에이전트 여러 개를 나란히 봅니다.
-- AI가 질문하거나 권한 확인을 기다리면 Windows 알림과 함께 `응답 대기`로 표시하고, 할 일을 마친 창은 `작업 종료`로 조용히 표시합니다. Ctrl+Shift+U를 누르면 답을 기다리는 창으로 차례로 갑니다.
-- 터미널이 낯설면 대화형 화면에서 채팅하듯 일을 시킵니다.
-- 대화가 길어져 컨텍스트가 차면 `/compact`를 대신 넣어 주는 옵션이 있습니다.
-- 비서 패널이 커밋하지 않은 변경, push하지 않은 커밋, 오래 답을 기다리는 에이전트처럼 하다 만 일을 모아 보여 줍니다.
-- 계정별 Claude·Codex 사용량, 서버 CPU·메모리, 파일 주고받기, 저장한 SSH·원격 데스크톱 세션을 같은 앱에서 씁니다.
-- 관리자는 앱에서 팀원의 서버 계정을 만들고 비밀번호를 초기화합니다.
+## What it does
 
-## 내 PC에서 돌릴 때와 무엇이 다른가요
+- Each project gets a workspace (a tmux session) on the server. Click it in the sidebar to switch to that window.
+- Split the view to watch several agents side by side.
+- When an agent asks a question or waits for a permission, a desktop notification appears and the window is marked `Waiting for you`. A window whose agent has finished its turn gets a quiet mark, with no notification. Ctrl+Shift+U (⌘⇧U on a Mac) steps through the windows that are waiting for an answer.
+- If you would rather not use a terminal, the chat view lets you give instructions as in a chat.
+- An option types `/compact` for you when a conversation fills up its context.
+- An assistant panel collects unfinished work: uncommitted changes, unpushed commits, agents that have waited a long time for an answer.
+- The same app shows Claude and Codex usage per account, server CPU and memory, file transfer between PC and server, and saved SSH and remote desktop sessions.
+- An admin creates team members' server accounts and resets their passwords from the app.
 
-먼저 짚어 둘 점이 있습니다. Claude와 Codex의 모델은 어느 쪽이든 각 회사의 클라우드에서 돕니다. 내 컴퓨터가 맡는 것은 에이전트 프로그램과 에이전트가 시키는 일(빌드, 테스트, 패키지 설치, 컨테이너 실행 같은 것)입니다. work-all은 이 부분을 작업 서버로 옮기고, PC에는 화면과 SSH 연결만 남깁니다.
+## How it differs from running agents on your PC
 
-| | 내 PC에서 직접 | work-all과 작업 서버 |
+One thing first: the Claude and Codex models run in each vendor's cloud either way. What your computer runs is the agent program and the work the agent starts: builds, tests, package installs, containers. work-all moves that part to a work server. The PC keeps only the screen and an SSH connection.
+
+| | Directly on your PC | work-all with a work server |
 |---|---|---|
-| 노트북을 덮거나 끄면 | 에이전트도 멈춥니다 | 서버에서 계속 일합니다. 다시 열면 그 자리에 붙습니다 |
-| 동시에 돌리는 에이전트 수 | PC의 메모리와 CPU만큼 | 서버 자원만큼. 프로젝트마다 창을 나눠 둡니다 |
-| 빌드와 테스트 부하 | PC가 느려지고 팬이 돕니다 | 서버가 받습니다. PC는 가볍게 유지됩니다 |
-| 다른 PC에서 이어서 하기 | 작업이 그 PC에만 있습니다 | 어느 PC든 같은 서버에 붙으면 그대로 이어집니다 |
-| 끝났는지 확인 | 창을 계속 들여다봐야 합니다 | 끝나거나 질문하면 알림과 표시가 옵니다 |
-| 팀으로 쓸 때 | 사람마다 환경과 설정이 따로입니다 | 서버 한 대에 계정별로, 관리자가 앱에서 계정을 만듭니다 |
-| 코드가 있는 곳 | 각자의 PC | 작업 서버 |
-| 필요한 것 | PC 하나 | sudo가 되는 Linux 서버 하나와, PC에서 SSH로 닿는 주소 |
+| Closing or shutting down the laptop | The agents stop too | They keep working on the server. Reopen and you are back where you were |
+| Agents running at once | As many as your PC's memory and CPU allow | As many as the server allows, one window per project |
+| Build and test load | The PC slows down and the fans spin up | The server takes it. The PC stays light |
+| Continuing on another PC | The work lives on that one PC | Any PC that connects to the same server picks it up |
+| Knowing when it is done | You keep checking the window | A notification and a status mark when it finishes or asks |
+| Using it as a team | Everyone has their own setup | One server with an account per person, created by an admin in the app |
+| Where the code lives | Each person's PC | The work server |
+| What you need | A PC | A Linux server with sudo, and an address the PC can reach over SSH |
 
-### 실제 서버에서 잰 값
+### Measured on a real server
 
-실제로 쓰고 있는 작업 서버 한 대(32코어, 메모리 62 GB)에서 2026년 12월 2일에 잰 값입니다.
+Measured on December 2, 2026 on one work server in daily use (32 cores, 62 GB of memory):
 
-- 9개 계정이 Claude Code 세션 32개를 동시에 돌리고 있었고, 한 사람이 혼자 15개를 띄워 둔 경우도 있었습니다.
-- 세션 하나가 쓰는 메모리는 중간값이 약 260 MB, 가장 큰 것이 약 550 MB였습니다. 32개를 모두 합쳐도 약 9 GB입니다.
-- 같은 수를 노트북 한 대에서 띄운다고 하면 세션만으로 메모리 9 GB 남짓을 쓰고, 에이전트가 돌리는 빌드와 테스트는 그 위에 더해집니다. 서버에서는 이 부담을 PC가 지지 않습니다.
+- 9 accounts were running 32 Claude Code sessions at the same time. One person alone had 15 open.
+- The median session used about 260 MB of memory and the largest about 550 MB. All 32 together came to about 9 GB.
+- The same number of sessions on one laptop would use a little over 9 GB of memory for the sessions alone, and the builds and tests the agents run come on top of that. With a server, the PC carries none of it.
 
-세션 수와 메모리는 그날의 작업에 따라 달라집니다. 빌드와 테스트가 쓰는 자원은 위 수치에 들어 있지 않습니다.
+Session counts and memory vary with the day's work. These numbers do not include the resources that builds and tests use.
 
-## 맞지 않는 경우
+## When it does not fit
 
-- 쓸 수 있는 Linux 서버가 없으면 쓸 수 없습니다. 서버 없이 저장한 SSH 세션만 다루는 방식도 있지만, 이 앱의 장점은 대부분 작업 서버에서 나옵니다.
-- PC 앱은 지금 Windows용만 있습니다.
-- PC에서 서버로 SSH 연결이 늘 닿아야 합니다.
+- You need a Linux server you can use. Without one, the app can still manage saved SSH sessions, but most of what it offers comes from the work server.
+- On a Mac, Apple Silicon (M1 or later) is required; Intel Macs are not supported. A few Windows-only extras are missing on the Mac: opening a remote desktop in the separate Windows Remote Desktop window (the remote desktop tab inside the app works), importing MobaXterm sessions, and installing Tailscale from the app.
+- The PC needs a working SSH connection to the server at all times.
 
-화면과 기능의 자세한 설명은 [app/README.md](app/README.md)에 있습니다.
+The screens and features are described in detail in [app/README.md](app/README.md).
 
-## 준비물
+## Requirements
 
-- 작업 서버: Ubuntu 22.04·24.04·26.04, Debian 12·13, RHEL·Rocky Linux·AlmaLinux 9 가운데 하나, sudo 권한, PC에서 SSH(22번)로 닿는 주소
-- PC: Windows 10 또는 11. OpenSSH 클라이언트가 필요합니다(최신 Windows에는 기본으로 들어 있고, 없으면 설정 > 앱 > 선택적 기능에서 켭니다).
+- Work server: Ubuntu 22.04, 24.04 or 26.04, Debian 12 or 13, or RHEL, Rocky Linux or AlmaLinux 9; sudo rights; an address the PC can reach over SSH (port 22).
+- PC: Windows 10 or 11 with the OpenSSH client. Recent Windows versions include it; if yours does not, turn it on under Settings > Apps > Optional features.
+- Mac: macOS 12 or later on Apple Silicon. The built-in ssh is all it needs.
 
-## 1. 작업 서버 준비 (관리자, 한 번)
+## 1. Set up the work server (admin, once)
 
-빈 서버에서 서버 묶음을 받아 체크섬을 확인하고 실행합니다.
+On a fresh server, download the server bundle, verify its checksum and run it:
 
 ```bash
 base=https://github.com/airforce1226/work-all-releases/releases/latest/download
 curl -fL -O "$base/work-all-server.tar.gz" -O "$base/SHA256SUMS"
 sha256sum -c --ignore-missing SHA256SUMS && tar xzf work-all-server.tar.gz
-sudo bash work-all-server/bootstrap.sh --admin <관리자 계정> --allow-password-login
+sudo bash work-all-server/bootstrap.sh --admin <admin account> --allow-password-login
 ```
 
-패키지(tmux, git, python3 등), 그룹, 공유 폴더, tmux 설정, 알림 훅, 관리자 계정을 차례로 준비합니다. `--allow-password-login`은 work-all 계정에만 SSH 비밀번호 로그인을 켭니다. 새 계정이 처음 비밀번호로 로그인해 PC의 키를 등록할 때 필요합니다. 같은 명령을 다시 실행하면 업데이트이고, `bash work-all-server/bootstrap.sh --check`는 아무것도 바꾸지 않고 상태만 봅니다.
+It installs packages (tmux, git, python3 and others), then sets up groups, a shared folder, the tmux configuration, the notification hooks and the admin account. `--allow-password-login` turns on SSH password login for work-all accounts only. New accounts need it the first time they log in with their initial password to register the PC's key. Running the same command again updates the server. `bash work-all-server/bootstrap.sh --check` changes nothing and only reports what is in place.
 
-## 2. PC에 설치
+## 2. Install on the PC
 
-[work-all-Setup.exe](https://github.com/airforce1226/work-all-releases/releases/latest/download/work-all-Setup.exe)를 받아 실행합니다(늘 최신 릴리스의 설치 파일). 관리자 권한 없이 `%LOCALAPPDATA%\Programs\work-all`에 설치되고, 이후 업데이트는 앱이 같은 곳에서 받습니다.
+Download and run [work-all-Setup.exe](https://github.com/airforce1226/work-all-releases/releases/latest/download/work-all-Setup.exe) (this link always points to the latest release). It installs to `%LOCALAPPDATA%\Programs\work-all` without admin rights, and the app fetches later updates from the same place.
 
-서명하지 않은 설치 파일이라 Windows SmartScreen이 경고하면 `추가 정보` > `실행`을 누릅니다.
+The installer is not code-signed, so Windows SmartScreen may warn you. Click `More info`, then `Run anyway`.
 
-## 3. 처음 실행
+**Mac**: download [work-all-mac.dmg](https://github.com/airforce1226/work-all-releases/releases/latest/download/work-all-mac.dmg), open it and drag work-all into the Applications folder. The app is not signed with an Apple Developer ID or notarized, so the first time you open it, macOS blocks it, saying it cannot be verified. Go to System Settings > Privacy & Security, scroll down and click `Open Anyway` once; after that it opens normally. If the keychain asks about "work-all Safe Storage" after a reinstall, allow it so the app can read the passwords it saved. Updates arrive in the app the same way as on Windows.
 
-1. 사용 방식에서 `작업 서버에서 프로젝트별로 일하기`를 고릅니다(서버 없이 저장한 SSH 세션만 쓰려면 `SSH 세션`).
-2. 서버 주소, 포트, 계정, 비밀번호를 넣고 `연결 테스트`를 누릅니다. 키가 없으면 앱이 만들고, 그 비밀번호로 한 번 로그인해 공개키를 서버에 등록합니다. 새 계정의 처음 비밀번호면 새 비밀번호를 정하는 창이 뜹니다.
-3. `저장 후 연결`을 누르면 메인 화면으로 넘어갑니다.
+## 3. First run
 
-관리자 계정으로 연결한 뒤 설정 > 계정 관리에서 팀원 계정을 만들고, 팀원에게 서버 주소와 처음 비밀번호를 알려 줍니다. 팀원은 2~3단계를 그대로 하면 됩니다.
+1. For the usage mode, choose `Work per project on the work server (recommended)` (or `SSH connections only` if you only want saved SSH sessions, without a work server).
+2. Enter the server address, port, account and password, then click `Test connection`. If there is no key yet, the app creates one and logs in once with that password to register the public key on the server. If this is a new account's initial password, a dialog asks you to set a new one.
+3. Click `Save and connect` to open the main window.
 
-## 사내 전용 빌드 (선택)
+Once connected with the admin account, create team members' accounts under Settings > Accounts and give each person the server address and their initial password. They then follow steps 2 and 3.
 
-서버 주소와 SSO를 빌드에 넣은 사내용 판을 만들 수 있습니다. 그 판의 처음 화면은 `SSO로 로그인`과 `관리자에게 계정 요청`만 보여 줍니다. 만드는 방법은 [app/README.md](app/README.md)의 `사내용 빌드와 계정 요청`을 보세요. 사이트마다 다른 값(`app/tools/site/`, `server/agent.site/`)은 저장소에 넣지 않습니다.
+## Language
 
-## 개발
+The app has an English and a Korean interface. In Settings, the `언어 · Language` card offers `Auto (follows the system language)`, `한국어` and `English`. Auto shows Korean when the Windows or macOS display language is Korean and English otherwise. A new install starts on Auto; a PC that already had work-all set up stays in Korean until you change it. A change takes effect when the app restarts.
+
+The phone companion app is not publicly available yet, so the `Phone link` section in Settings has nothing to pair with for now.
+
+## Site builds (optional)
+
+You can make a build with your server address and SSO built in. Its first screen shows only `Log in with SSO` and `Request an account from your admin`. See the section on site builds and account requests in [app/README.md](app/README.md) for how to make one. Site-specific values (`app/tools/site/`, `server/agent.site/`) are not kept in the repository.
+
+## Development
 
 ```bash
 cd app
 npm install
-npm test            # 단위 테스트와 가짜 ssh로 private tmux 서버를 쓰는 통합 테스트
-npm run build:win   # Windows용 묶음 (Linux에서 빌드)
+npm test            # unit tests, plus integration tests that run a private tmux server through a fake ssh
+npm run build:win   # Windows bundle (built on Linux)
 ```
 
-## 라이선스
+## License
 
 [MIT](LICENSE)

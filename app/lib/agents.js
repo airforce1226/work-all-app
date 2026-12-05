@@ -166,7 +166,7 @@ def clean(s):
 
 
 def main():
-    r = subprocess.run(['tmux', 'list-panes', '-a', '-F', '#{session_name}\t#{window_index}\t#{pane_id}\t#{pane_pid}'],
+    r = subprocess.run(['tmux', 'list-panes', '-a', '-F', '#{session_name}\t#{window_index}\t#{pane_id}\t#{pane_pid}\t#{@wa_name}'],
                        capture_output=True, text=True, timeout=5)
     lines = r.stdout.splitlines() if r.returncode == 0 else []  # no server: no agents
 
@@ -202,10 +202,10 @@ def main():
 
     by_pane, logins = {}, {}
     for line in lines:
-        f = line.split('\t')
-        if len(f) != 4 or not f[3].isdigit():
+        f = line.split('\t', 4)
+        if len(f) != 5 or not f[3].isdigit():
             continue
-        session, window, pane, shell = f
+        session, window, pane, shell, name = f
         if pane not in by_pane:  # a grouped session lists the same panes again
             rows = []
             for pid, kind in agents_of(int(shell)):
@@ -218,7 +218,7 @@ def main():
                 rows.append((kind, folder, logins.get(key, 'unknown'), st, age))
             by_pane[pane] = rows
         for row in by_pane[pane]:
-            print('\t'.join(clean(x) for x in ('WA_AGENT', session, window, pane) + row))
+            print('\t'.join(clean(x) for x in ('WA_AGENT', session, window, pane) + row + (name[:200],)))
     print('WA_AGENTS_END')
 
 
@@ -228,8 +228,9 @@ except BaseException as e:  # the class only: a message could carry a path or a 
     print('WA_AGENTS_ERR ' + type(e).__name__)
 `;
 
-// One WA_AGENT<TAB>session<TAB>window<TAB>pane<TAB>kind<TAB>folder<TAB>login<TAB>status<TAB>age line per agent
-// (status and age empty for a Codex or a Claude without a session record), then WA_AGENTS_END
+// One WA_AGENT<TAB>session<TAB>window<TAB>pane<TAB>kind<TAB>folder<TAB>login<TAB>status<TAB>age<TAB>name line per
+// agent (status and age empty for a Codex or a Claude without a session record; name: the pane's @wa_name as
+// remote.paneNameCommand set it, base64, empty without one), then WA_AGENTS_END
 // (WA_AGENTS_ERR <exception class> instead when it failed). Bounded by timeout(1) where there is one. In a
 // subshell: the control channel is one long-lived sh, which an exit here would end.
 const SCRIPT = `(command -v python3 >/dev/null 2>&1 || exit 0
@@ -243,11 +244,12 @@ WA_PY
 const EMAIL_RE = /^[a-z0-9._%+-]{1,64}@[a-z0-9-]{1,63}(\.[a-z0-9-]{1,63})+$/;
 const normLogin = (v) => (v === 'none' || v === 'API key' || EMAIL_RE.test(v) ? v : 'unknown');
 
-// -> Map 'session\twindow' -> [{ pane, kind, folder, login, status, statusAt }], or null when the script did not
+// -> Map 'session\twindow' -> [{ pane, kind, folder, login, status, statusAt, name }], or null when the script did not
 // finish (no python3, tmux hung, an error: errorOf). folder: '' when the config folder is not one of the home's;
 // login: an e-mail, 'API key', 'none' (not logged in) or 'unknown'. status: a Claude's session record status
 // ('idle', 'busy', 'waiting', 'shell', ...), null for a Codex or without a record; statusAt: when it was set, in
-// this clock (at: when the read started, so never later than it was), null when not known. Grouped sessions
+// this clock (at: when the read started, so never later than it was), null when not known. name: the name the
+// person gave the pane (이 AI 이름 바꾸기), null without one. Grouped sessions
 // (another cell's client) are left out.
 function parse(text, at = Date.now()) {
   const s = String(text);
@@ -255,12 +257,12 @@ function parse(text, at = Date.now()) {
   const out = new Map();
   for (const raw of s.split('\n')) {
     const p = raw.replace(/\r$/, '').split('\t');
-    if (p[0] !== 'WA_AGENT' || p.length !== 9) continue;
-    const [, session, win, pane, kind, folder, login, st, age] = p;
+    if (p[0] !== 'WA_AGENT' || (p.length !== 9 && p.length !== 10)) continue;
+    const [, session, win, pane, kind, folder, login, st, age, b64] = p;
     if (!remote.isSafeName(session) || remote.isGroup(session) || !/^\d+$/.test(win) || !/^%\d+$/.test(pane) || !Object.hasOwn(remote.DEFAULT_DIRS, kind)) continue;
     const status = kind === 'claude' && /^[a-z_]{1,32}$/.test(st) ? st : null;
     const statusAt = status && /^\d{1,13}$/.test(age) ? at - Number(age) : null;
-    const a = { pane, kind, folder: remote.isConfigDir(folder) ? folder : '', login: normLogin(login), status, statusAt };
+    const a = { pane, kind, folder: remote.isConfigDir(folder) ? folder : '', login: normLogin(login), status, statusAt, name: remote.decodePaneName(b64) };
     const key = `${session}\t${Number(win)}`;
     const list = out.get(key) || [];
     if (!list.some((x) => x.pane === a.pane && x.kind === a.kind && x.folder === a.folder && x.login === a.login)) list.push(a);

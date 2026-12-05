@@ -123,3 +123,84 @@ test('joining stops at the row cap, and a URL running past it is left out', () =
   const fits = 'https://example.com/' + 'x'.repeat(cols * 6 + 5); // 8 rows
   assert.deepStrictEqual(findLinks(rows(full(fits, cols)), cols).map((l) => l.url), [fits]);
 });
+
+// '!' commands: rows as cells, one per column ('' after a wide character), padded to the terminal's width.
+const { bangAt, BANG_MAX } = require('../renderer/links');
+const wide = (ch) => /[ᄀ-ᅟ　-鿿가-힣]/.test(ch);
+const cellsOf = (s, cols) => {
+  const c = [];
+  for (const ch of s) { c.push(ch); if (wide(ch)) c.push(''); }
+  while (c.length < cols) c.push(' ');
+  return c;
+};
+const screen = (lines, cols) => { const r = lines.map((l) => cellsOf(l, cols)); return (i) => r[i] || null; };
+const bang = (lines, cols, y) => bangAt(screen(lines, cols), y).map(({ rows, ...c }) => c); // eslint-disable-line no-unused-vars
+
+test("'!' commands: a line starting with '! ' after Claude's indentation, and nothing else", () => {
+  const lines = ['⏺ 아래 명령을 실행해 주세요.', '', '  ! ls -la /tmp', '', '  then run ! ls', '  !ls', '  ! ', '  -! x'];
+  assert.deepStrictEqual(bang(lines, 60, 2), [{ text: '! ls -la /tmp', start: 2, end: 14 }]);
+  for (const y of [0, 1, 3, 4, 5, 6, 7]) assert.deepStrictEqual(bang(lines, 60, y), [], `row ${y}`);
+  assert.deepStrictEqual(bang(['⏺ ! git status'], 60, 0), [{ text: '! git status', start: 2, end: 13 }], 'the first line of a message');
+});
+
+test("'!' commands: a path broken at the pane's edge joins with nothing, a word wrap with a space, from any of its rows", () => {
+  // 40 columns, Claude's text from column 2: the path is longer than a row, so it is broken where the row ends.
+  const lines = [
+    "  ! ssh ops@10.0.0.5 'bash -s' -- <",
+    '  /tmp/claude-1002/aaaa/bbbb/cccc/ddddd/',
+    '  eeee/ci-int-check.sh',
+    '',
+    '  끝나면 결과를 알려 주세요.',
+  ];
+  const want = "! ssh ops@10.0.0.5 'bash -s' -- < /tmp/claude-1002/aaaa/bbbb/cccc/ddddd/eeee/ci-int-check.sh";
+  assert.deepStrictEqual(bang(lines, 40, 0), [{ text: want, start: 2, end: 34 }]);
+  assert.deepStrictEqual(bang(lines, 40, 1), [{ text: want, start: 2, end: 39 }]);
+  assert.deepStrictEqual(bang(lines, 40, 2), [{ text: want, start: 2, end: 21 }]);
+  assert.deepStrictEqual(bang(lines, 40, 4), [], 'prose after the blank row');
+  // Words wrapped at a space, the row ending short of the edge: one space between them.
+  const words = ['  ! git commit -m "fix the login timeout on', '  the gateway"'];
+  assert.deepStrictEqual(bang(words, 45, 1), [{ text: '! git commit -m "fix the login timeout on the gateway"', start: 2, end: 13 }]);
+  // A full row whose space went down to the next one.
+  assert.strictEqual(bang(['  ! echo aaaaaaaaaa bbbbbbbbbb', '   cccc'], 30, 0)[0].text, '! echo aaaaaaaaaa bbbbbbbbbb cccc');
+});
+
+test("'!' commands end at a row that would have fitted on the one before, a new item, another indent or Claude's box", () => {
+  assert.deepStrictEqual(bang(['  ! ls', '  그 다음 결과를 보여 주세요.'], 60, 0).map((c) => c.text), ['! ls'], 'a short command, then prose');
+  assert.deepStrictEqual(bang(['  ! ls -la /very/long/path/name/that/fills/', '  - 둘째 항목'], 44, 0).map((c) => c.text), ['! ls -la /very/long/path/name/that/fills/']);
+  assert.deepStrictEqual(bang(['  ! ls -la /very/long/path/name/that/fills/', '  ! pwd'], 44, 1).map((c) => c.text), ['! pwd'], 'the next command is its own');
+  assert.deepStrictEqual(bang(['  ! ls -la /very/long/path/name/that/fills/', '      indented'], 44, 0).map((c) => c.text), ['! ls -la /very/long/path/name/that/fills/']);
+  assert.deepStrictEqual(bang(['─'.repeat(40), '! ls', '─'.repeat(40)], 40, 1), [], "Claude's input box in shell mode");
+});
+
+test("'!' commands in tmux panes side by side stay inside their pane", () => {
+  const left = (s) => s.padEnd(30) + '│';
+  const lines = [
+    left('  some prose on the left') + '  ! cat /etc/hostname',
+    left('  ! echo left pane command') + '  right pane prose',
+  ];
+  assert.deepStrictEqual(bang(lines, 60, 0), [{ text: '! cat /etc/hostname', start: 33, end: 51 }]);
+  assert.deepStrictEqual(bang(lines, 60, 1), [{ text: '! echo left pane command', start: 2, end: 25 }]);
+  // A path broken at the left pane's edge (the border) goes on in the left pane only.
+  const broken = [left('  ! cat /srv/aaaaaaaaaa/bbbbbb') + '  ! ls', left('  bbbb/cccc/file.txt') + '  other'];
+  assert.deepStrictEqual(bang(broken, 60, 1), [{ text: '! cat /srv/aaaaaaaaaa/bbbbbbbbbb/cccc/file.txt', start: 2, end: 19 }]);
+  assert.deepStrictEqual(bang(broken, 60, 0).map((c) => c.text), ['! cat /srv/aaaaaaaaaa/bbbbbbbbbb/cccc/file.txt', '! ls']);
+});
+
+test("'!' commands: none past the caps (characters, rows) or from rows that cannot be read", () => {
+  const cols = 40;
+  const long = ['  ! echo ' + 'x'.repeat(cols - 9)];
+  for (let i = 0; i < 40; i++) long.push('  ' + 'x'.repeat(cols - 2));
+  assert.deepStrictEqual(bang(long, cols, 0), [], `over ${BANG_MAX} characters or 12 rows`);
+  const rows = screen(['  ! ls -la /very/long/path/name/that/fills/', '  rest/of/it'], 44);
+  assert.deepStrictEqual(bangAt((i) => (i === 0 ? null : rows(i)), 1), [], 'its first row is not on the screen');
+});
+
+test("'!' commands: every row of a wrapped command comes with its own columns, so all of them get underlined", () => {
+  const lines = ['  ! scp /tmp/aaaa/bbbb/cccc.env ops@10.0.0.5:/srv/x', '  && ssh ops@10.0.0.5 run', '', 'next'];
+  const got = bangAt(screen(lines, 52), 1);
+  assert.strictEqual(got.length, 1);
+  assert.deepStrictEqual(got[0].rows.map((w) => w.y), [0, 1]);
+  assert.strictEqual(got[0].rows[0].a, 2);
+  assert.strictEqual(got[0].rows[1].a, 2);
+  assert.ok(got[0].rows[1].b < 30, 'the second row ends where its text ends, not at the pane edge');
+});

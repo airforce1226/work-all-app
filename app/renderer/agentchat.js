@@ -5,7 +5,7 @@
 // The pure part (WaAgentChat) is tested in test/agentchat-view.test.js; the rest uses renderer.js's
 // cells and tabs (loaded after this file, called only at run time).
 'use strict';
-/* global el, errText, wa, markdown, DOMPurify, $, tree, current, activeCell, same, cellOf, allCells, pinTabs, stripOf,
+/* global keepText, el, errText, wa, markdown, DOMPurify, $, tree, current, activeCell, same, cellOf, allCells, pinTabs, stripOf,
    tabHome, WaCellTabs, showNextInCell, render, syncCells, placeholder, mainTabs, tabWin, windowBeforeSsh, selectWindow, selectSesTab,
    askYes, icon, showMenu, splitDragButton, clickTab, dot, row, expanded, toggle, flash, card, mode */
 
@@ -347,7 +347,7 @@ function agentChatItem(it) {
   if (it.k === 'tool') {
     const d = el('details', 'ac-tool' + (it.error ? ' error' : '') + (it.result == null ? ' running' : ''));
     const s = el('summary');
-    s.append(el('span', 'ac-tool-name', it.name), el('span', 'ac-tool-sum', it.summary));
+    s.append(el('span', 'ac-tool-name', it.name), keepText(el('span', 'ac-tool-sum', it.summary)));
     d.appendChild(s);
     if (it.detail) d.appendChild(el('pre', 'ac-tool-in', it.detail));
     if (it.result) d.appendChild(el('pre', 'ac-tool-out', it.result));

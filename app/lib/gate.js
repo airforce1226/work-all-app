@@ -6,6 +6,9 @@
 const { spawn } = require('child_process');
 const crypto = require('crypto');
 const remote = require('./remote');
+const platform = require('./platform').current;
+// This PC's ed25519 key file, as people know its path on this OS.
+const keyHint = `${platform.sshDirHint}${platform.isWindows ? '\\' : '/'}id_ed25519`;
 
 // The account name rule and the company-id mapping are shared with the page (renderer/common.js).
 const { ACCOUNT_RE: USER_RE, accountName } = require('../renderer/common');
@@ -38,7 +41,7 @@ function checkForm(f) {
 // Windows user name in Korean would not pass).
 function pubkeyLine(pub) {
   const m = /^(ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43})(?:\s+(\S.*))?$/.exec(String(pub).trim());
-  if (!m) throw new Error('이 PC의 SSH 키가 ed25519가 아닙니다. %USERPROFILE%\\.ssh\\id_ed25519 키가 필요합니다');
+  if (!m) throw new Error(`이 PC의 SSH 키가 ed25519가 아닙니다. ${keyHint} 키가 필요합니다`);
   return m[1] + (m[2] && /^[A-Za-z0-9@._+-]{1,64}$/.test(m[2]) ? ' ' + m[2] : '');
 }
 

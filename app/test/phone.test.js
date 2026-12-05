@@ -52,7 +52,7 @@ const open = (port) => new Promise((resolve, reject) => {
   const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
   const queue = [];
   const waiting = [];
-  ws.on('message', (d) => { const m = JSON.parse(String(d)); if (waiting.length) waiting.shift()(m); else queue.push(m); });
+  ws.on('message', (d, binary) => { const m = JSON.parse(String(binary ? require('zlib').inflateSync(d) : d)); if (waiting.length) waiting.shift()(m); else queue.push(m); });
   ws.next = () => (queue.length ? Promise.resolve(queue.shift()) : new Promise((r) => waiting.push(r)));
   ws.closed = new Promise((r) => ws.on('close', (c) => r(c)));
   ws.on('open', () => resolve(ws));
@@ -238,6 +238,10 @@ test('talkScreen keeps what the agent says and drops its tool calls', () => {
   const codex = ['• 고쳤습니다.', '• Ran npm test', '  └ ok', '• Explored', '  └ Read a.js', '› 다음'].join('\n');
   assert.strictEqual(P.talkScreen(codex), ['• 고쳤습니다.', '› 다음'].join('\n'));
   assert.strictEqual(P.talkScreen('$ ls\na b'), '$ ls\na b', 'a shell stays');
+  // A finished turn whose shell or agent still runs says so (the PC shows it too); a plain finished one does not.
+  assert.strictEqual(P.talkScreen(['● 끝났습니다.', '', '✻ Worked for 2m 30s · done 9:45 PM · 1 shell still running   '].join('\n')),
+    ['● 끝났습니다.', '', '✻ Worked for 2m 30s · done 9:45 PM · 1 shell still running'].join('\n'));
+  assert.strictEqual(P.talkScreen('✻ Waiting for 1 background agent to finish'), '✻ Waiting for 1 background agent to finish');
 });
 
 test('menuOf: permission prompts and AskUserQuestion menus as buttons, typing options marked, multi-select told apart', () => {
@@ -290,4 +294,527 @@ test('menuOf: a rule inside the command starts the menu as shown; lasting grants
   assert.strictEqual(hidden.title, 'echo done', 'display only: assistact.js checks from the tool line above');
   const perm = P.menuOf(fx[0].screen);
   assert.deepStrictEqual(perm.options.map((o) => !!(o.pc || o.typing)), [false, true, false]);
+});
+
+test('menuOf: without a footer only the review screen of a multi-question AskUserQuestion is a menu', () => {
+  const review = require('./menu-fixtures').find((f) => f.name === 'the review screen').screen;
+  assert.strictEqual(P.menuOf(review).title, 'Review your answers');
+  assert.strictEqual(P.menuOf(review.replace('Review your answers', 'Your answers')), null, 'numbered lines at the end are not enough');
+  assert.strictEqual(P.menuOf(review.replace('❯ 1. Submit', '  1. Submit')), null, 'no cursor');
+  assert.strictEqual(P.menuOf(`${review}\n  next line`), null, 'the options are the last lines');
+});
+
+test('history: the page goes with a hash, same while unchanged; before passed on; none as is; one at a time', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-phone-'));
+  let page = { sid: 's1', messages: [{ i: 10, role: 'me', text: '안녕', at: 1 }], more: true };
+  const asked = [];
+  const link = makeLink(dir, { history: async (q) => { asked.push(q); return q.pane === '%9' ? { none: true } : page; } });
+  t.after(async () => { await link.stop(); rmTree(dir); });
+  const st = await link.start();
+  const { k, id, qr } = await pairNew(link, st.port);
+  const ws = await connect(st.port, qr, k, id);
+  await ws.next(); // state
+  ws.send(JSON.stringify({ t: 'req', id: 1, op: 'history', session: 'alpha', window: 2, pane: '%5', since: '' }));
+  const a = (await ws.next()).data;
+  assert.deepStrictEqual(a.messages, page.messages);
+  assert.strictEqual(a.more, true);
+  ws.send(JSON.stringify({ t: 'req', id: 2, op: 'history', session: 'alpha', window: 2, pane: '%5', since: a.h }));
+  assert.deepStrictEqual((await ws.next()).data, { h: a.h, same: true });
+  page = { ...page, messages: [...page.messages, { i: 20, role: 'ai', text: '네', at: 2 }] };
+  ws.send(JSON.stringify({ t: 'req', id: 3, op: 'history', session: 'alpha', window: 2, pane: '%5', since: a.h }));
+  const b = (await ws.next()).data;
+  assert.notStrictEqual(b.h, a.h);
+  assert.strictEqual(b.messages.length, 2);
+  ws.send(JSON.stringify({ t: 'req', id: 4, op: 'history', session: 'alpha', window: 2, pane: '%5', before: 10 }));
+  await ws.next();
+  assert.deepStrictEqual(asked[3], { session: 'alpha', window: 2, pane: '%5', before: 10 });
+  assert.strictEqual(asked[0].before, null);
+  ws.send(JSON.stringify({ t: 'req', id: 5, op: 'history', session: 'alpha', window: 2, pane: '%9', since: '' }));
+  assert.deepStrictEqual((await ws.next()).data, { none: true });
+});
+
+test('summary: the request passed on (fresh only when true), the answer as view() has it, none as is', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-phone-'));
+  const asked = [];
+  const link = makeLink(dir, { summary: async (q) => { asked.push(q); return q.pane === '%9' ? { none: true } : { status: '중', done: ['a'], todo: [], mine: ['b'], at: 5, cached: false, secret: 'x' }; } });
+  t.after(async () => { await link.stop(); rmTree(dir); });
+  const st = await link.start();
+  const { k, id, qr } = await pairNew(link, st.port);
+  const ws = await connect(st.port, qr, k, id);
+  await ws.next(); // state
+  ws.send(JSON.stringify({ t: 'req', id: 1, op: 'summary', session: 'alpha', window: 2, pane: '%5', fresh: 'yes' }));
+  assert.deepStrictEqual((await ws.next()).data, { status: '중', done: ['a'], todo: [], mine: ['b'], at: 5, cached: false });
+  assert.deepStrictEqual(asked[0], { session: 'alpha', window: 2, pane: '%5', fresh: false });
+  ws.send(JSON.stringify({ t: 'req', id: 2, op: 'summary', session: 'alpha', window: 2, pane: '%9', fresh: true }));
+  assert.deepStrictEqual((await ws.next()).data, { none: true });
+  assert.strictEqual(asked[1].fresh, true);
+});
+
+test('mrView: what the PC 내 MR page shows of each row, nothing else', () => {
+  const v = P.mrView({ on: true, connected: true, auth: false, error: null, updatedAt: 5, unseen: 2, user: 'me',
+    rows: [{ key: 'k', kind: 'mr', projectId: 9, project: 'grp/alpha', iid: 12, title: 'feat: x', branch: 'feature/12-x', url: 'https://g/mr/12', sha: 'abc',
+      pipeline: { id: 7, status: 'running', url: 'https://g/p/7' } },
+    { key: 'm', kind: 'merged', project: 'grp/beta', iid: 3, title: 'fix', branch: 'dev', url: null, pipeline: null }] });
+  assert.deepStrictEqual(v, { on: true, connected: true, auth: false, error: null, updatedAt: 5, rows: [
+    { kind: 'mr', project: 'grp/alpha', iid: 12, title: 'feat: x', branch: 'feature/12-x', url: 'https://g/mr/12', pipeline: 'running', pipelineUrl: 'https://g/p/7' },
+    { kind: 'merged', project: 'grp/beta', iid: 3, title: 'fix', branch: 'dev', url: null, pipeline: null, pipelineUrl: null }] });
+  assert.deepStrictEqual(P.mrView(null), { on: true, connected: false, auth: false, error: null, updatedAt: null, rows: [] });
+  assert.strictEqual(P.mrView({ on: false }).on, false);
+});
+
+test('usageView: per account the card rows (Claude 5시간, 주간, per model; Codex windows), clamped percents', () => {
+  const r = { results: [
+    { agent: { id: 'a1', name: '기본', kind: 'claude', server: 'main', dir: '' }, server: '작업 서버', error: null,
+      status: { running: 2, login: { state: 'ok' } },
+      data: { fiveHour: { used: 42.6, resetsAt: 1000 }, weekly: null, buckets: [{ label: 'Opus', used: 120, resetsAt: 2000 }], at: 900 } },
+    { agent: { id: 'a2', name: 'codex', kind: 'codex', server: 'main', dir: '.codex-2' }, server: '작업 서버', error: null, status: null,
+      data: { primary: { used: 10, resetsAt: 3000, windowMinutes: 300 }, secondary: { used: 0, resetsAt: null, windowMinutes: 10080 }, plan: 'plus', at: 800 } },
+    { agent: { id: 'a3', name: '다른 서버', kind: 'claude', server: 's2', dir: '.claude-3' }, server: 'dev', error: '읽지 못함', status: null, data: { fiveHour: { used: 1 } } },
+  ] };
+  const v = P.usageView({ at: 77, r });
+  assert.strictEqual(v.at, 77);
+  assert.deepStrictEqual(v.accounts[0], { id: 'a1', name: '기본', kind: 'claude', server: '작업 서버', main: true, dir: '.claude', login: 'ok', running: 2,
+    error: null, plan: null, at: 900, limits: [{ label: '5시간', used: 43, resetsAt: 1000 }, { label: '주간', used: null, resetsAt: null }, { label: '주간 · Opus', used: 100, resetsAt: 2000 }] });
+  assert.deepStrictEqual(v.accounts[1].limits, [{ label: '5시간', used: 10, resetsAt: 3000 }, { label: '주간', used: 0, resetsAt: null }]);
+  assert.strictEqual(v.accounts[1].dir, '.codex-2');
+  assert.strictEqual(v.accounts[1].plan, 'plus');
+  assert.deepStrictEqual(v.accounts[2].limits, [], 'an account that was not read shows its error only');
+  assert.strictEqual(v.accounts[2].main, false);
+  assert.deepStrictEqual(P.usageView(null), { at: null, accounts: [] });
+});
+
+test('mrs, usage and switch ops: passed on, modes checked, one switch at a time, unknown without a handler', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-phone-'));
+  const asked = [];
+  let release = null;
+  const link = makeLink(dir, {
+    mrs: ({ refresh }) => { asked.push(['mrs', refresh]); return { on: true, connected: true, rows: [{ kind: 'mr', project: 'aps/x', iid: 1, title: 't', pipeline: { status: 'failed' } }] }; },
+    usage: async () => ({ at: 5, r: { results: [{ agent: { id: 'a', name: 'n', kind: 'claude', server: 'main' }, data: null, status: null }] } }),
+    switchAccount: async (q) => { asked.push(['switch', q]); if (q.mode === 'force') await new Promise((r) => { release = r; });
+      return { ok: false, reason: 'busy', message: '작업 중', force: true, line: 'claude --resume x', current: '.claude' }; },
+  });
+  t.after(async () => { await link.stop(); rmTree(dir); });
+  const st = await link.start();
+  const { k, id, qr } = await pairNew(link, st.port);
+  const ws = await connect(st.port, qr, k, id);
+  await ws.next(); // state
+  ws.send(JSON.stringify({ t: 'req', id: 1, op: 'mrs', refresh: true }));
+  const m = await ws.next();
+  assert.strictEqual(m.data.rows[0].pipeline, 'failed');
+  assert.deepStrictEqual(asked.shift(), ['mrs', true]);
+  ws.send(JSON.stringify({ t: 'req', id: 2, op: 'usage' }));
+  const u = await ws.next();
+  assert.deepStrictEqual(u.data.accounts.map((a) => [a.id, a.dir, a.limits.length]), [['a', '.claude', 0]]);
+  ws.send(JSON.stringify({ t: 'req', id: 3, op: 'switch', session: 'alpha', window: 2, pane: '%5', agent: 'a', mode: 'rm -rf' }));
+  const c = await ws.next();
+  assert.deepStrictEqual(asked.shift(), ['switch', { session: 'alpha', window: 2, pane: '%5', agent: 'a', mode: 'check' }], 'an unknown mode only checks');
+  assert.deepStrictEqual(c.data, { ok: false, reason: 'busy', message: '작업 중', force: true, started: false, current: '.claude', nudge: null, nudgeMessage: null });
+  ws.send(JSON.stringify({ t: 'req', id: 4, op: 'switch', session: 'alpha', window: 2, pane: '%5', agent: 'a', mode: 'force' }));
+  while (!release) await new Promise((r) => setTimeout(r, 10));
+  ws.send(JSON.stringify({ t: 'req', id: 5, op: 'switch', session: 'alpha', window: 2, pane: '%5', agent: 'a', mode: 'switch' }));
+  assert.deepStrictEqual(await ws.next(), { t: 'res', id: 5, ok: false, error: 'busy' }, 'one switch at a time');
+  release();
+  assert.strictEqual((await ws.next()).id, 4);
+  assert.strictEqual(asked.length, 1);
+
+  const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-phone-'));
+  const old = makeLink(dir2);
+  t.after(async () => { await old.stop(); rmTree(dir2); });
+  const st2 = await old.start();
+  const p2 = await pairNew(old, st2.port);
+  const ws2 = await connect(st2.port, p2.qr, p2.k, p2.id);
+  await ws2.next();
+  for (const [i, op] of ['mrs', 'usage', 'switch'].entries()) {
+    ws2.send(JSON.stringify({ t: 'req', id: i, op }));
+    assert.deepStrictEqual(await ws2.next(), { t: 'res', id: i, ok: false, error: 'unknown' });
+  }
+  ws.close();
+  ws2.close();
+});
+
+test('pane-name op: the request passed on as strings, the answer as is, an error as its message, unknown without a handler', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-phone-'));
+  const asked = [];
+  const link = makeLink(dir, { paneName: async (q) => { asked.push(q); if (q.name === 'bad') throw new Error('이름에 쓸 수 없는 글자가 있습니다'); return true; } });
+  t.after(async () => { await link.stop(); rmTree(dir); });
+  const st = await link.start();
+  const { k, id, qr } = await pairNew(link, st.port);
+  const ws = await connect(st.port, qr, k, id);
+  await ws.next(); // state
+  ws.send(JSON.stringify({ t: 'req', id: 1, op: 'pane-name', session: 'alpha', window: 2, pane: '%5', name: '리뷰 담당' }));
+  assert.deepStrictEqual(await ws.next(), { t: 'res', id: 1, ok: true, data: true });
+  assert.deepStrictEqual(asked.shift(), { session: 'alpha', window: 2, pane: '%5', name: '리뷰 담당' });
+  ws.send(JSON.stringify({ t: 'req', id: 2, op: 'pane-name', session: 'alpha', window: 2, pane: 5, name: { x: 1 } }));
+  await ws.next();
+  assert.deepStrictEqual(asked.shift(), { session: 'alpha', window: 2, pane: '', name: '' }, 'a pane or a name that is no string goes as empty');
+  ws.send(JSON.stringify({ t: 'req', id: 3, op: 'pane-name', session: 'alpha', window: 2, pane: '%5', name: 'bad' }));
+  assert.deepStrictEqual(await ws.next(), { t: 'res', id: 3, ok: false, error: '이름에 쓸 수 없는 글자가 있습니다' });
+  ws.close();
+
+  const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-phone-'));
+  const old = makeLink(dir2);
+  t.after(async () => { await old.stop(); rmTree(dir2); });
+  const st2 = await old.start();
+  const p2 = await pairNew(old, st2.port);
+  const ws2 = await connect(st2.port, p2.qr, p2.k, p2.id);
+  await ws2.next();
+  ws2.send(JSON.stringify({ t: 'req', id: 1, op: 'pane-name', session: 'alpha', window: 2, pane: '%5', name: 'x' }));
+  assert.deepStrictEqual(await ws2.next(), { t: 'res', id: 1, ok: false, error: 'unknown' });
+  ws2.close();
+});
+
+test('main.js: pane names go to the renderer (wa:pane-name) and the phone (paneName, agents[].name) through hub.setPaneName', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+  assert.match(src, /new PhoneLink\(\{[^}]*paneName,/);
+  assert.match(src, /function paneName\(\{ session, window, pane, name \}\) \{\n  tmuxOnly\(\);\n  return hub\.setPaneName\(/);
+  assert.match(src, /ipcMain\.handle\('wa:pane-name', \(_e, x\) => paneName\(/);
+  assert.match(src, /agents: \(w\.agents \|\| \[\]\)\.map\(\(x\) => \(\{[^}]*name: x\.name \|\| null \}\)\)/);
+  const pre = fs.readFileSync(path.join(__dirname, '..', 'preload.js'), 'utf8');
+  assert.match(pre, /paneName: \(session, window, pane, name\) => ipcRenderer\.invoke\('wa:pane-name', \{ session, window, pane, name \}\)/);
+});
+
+test('btop op: a stream per device at its size, frames pushed, stopped by btop-stop and when the socket closes', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-phone-'));
+  const ptys = [];
+  const link = makeLink(dir, {
+    btop: (size) => {
+      const p = new (require('events').EventEmitter)();
+      Object.assign(p, { size, killed: false, onData: (cb) => p.on('data', cb), onExit: (cb) => p.on('exit', cb),
+        resize: (c, r) => { p.size = { cols: c, rows: r }; }, kill: () => { p.killed = true; p.emit('exit', { exitCode: 0 }); } });
+      ptys.push(p);
+      return p;
+    },
+  });
+  t.after(async () => { await link.stop(); rmTree(dir); });
+  const st = await link.start();
+  const { k, id, qr } = await pairNew(link, st.port);
+  const ws = await connect(st.port, qr, k, id);
+  await ws.next(); // state
+  ws.send(JSON.stringify({ t: 'req', id: 1, op: 'btop', cols: 60, rows: 20 }));
+  assert.deepStrictEqual(await ws.next(), { t: 'res', id: 1, ok: true, data: { cols: 60, rows: 20, slot: 0, server: 'main' } }, 'an app before slots: slot 0 on main');
+  assert.deepStrictEqual(ptys[0].size, { cols: 60, rows: 20, server: 'main' });
+  ptys[0].emit('data', '\x1b[2J\x1b[1;1H\x1b[32mcpu\x1b[0m');
+  const f = await ws.next();
+  assert.deepStrictEqual([f.t, f.full, f.cols, f.rows, f.lines.length], ['btop', true, 60, 20, 20]);
+  assert.deepStrictEqual(f.lines[0][1][0], ['cpu', '#13a10e', null]);
+  ws.send(JSON.stringify({ t: 'req', id: 2, op: 'btop-stop' }));
+  assert.deepStrictEqual(await ws.next(), { t: 'res', id: 2, ok: true, data: { stopped: true } });
+  assert.ok(ptys[0].killed);
+
+  ws.send(JSON.stringify({ t: 'req', id: 3, op: 'btop', cols: 80, rows: 24 }));
+  assert.strictEqual((await ws.next()).ok, true);
+  assert.strictEqual(link.btop.count, 1);
+  ws.close();
+  await ws.closed;
+  for (let i = 0; i < 100 && link.btop.count; i++) await new Promise((r) => setTimeout(r, 10));
+  assert.strictEqual(link.btop.count, 0, 'a closed socket ends its stream');
+  assert.ok(ptys[1].killed);
+});
+
+test('btop op with slots and servers: btop-servers lists them, a server not among them is refused, frames carry the slot, stop per slot', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-phone-'));
+  const ptys = [];
+  const link = makeLink(dir, {
+    btopServers: () => [{ id: 'main', name: '작업 서버' }, { id: 'ssh:s1', name: 'db/web1' }],
+    btop: (size) => {
+      const p = new (require('events').EventEmitter)();
+      Object.assign(p, { size, killed: false, onData: (cb) => p.on('data', cb), onExit: (cb) => p.on('exit', cb),
+        resize: (c, r) => { p.size = { ...p.size, cols: c, rows: r }; }, kill: () => { p.killed = true; p.emit('exit', { exitCode: 0 }); } });
+      ptys.push(p);
+      return p;
+    },
+  });
+  t.after(async () => { await link.stop(); rmTree(dir); });
+  const st = await link.start();
+  const { k, id, qr } = await pairNew(link, st.port);
+  const ws = await connect(st.port, qr, k, id);
+  await ws.next(); // state
+  ws.send(JSON.stringify({ t: 'req', id: 1, op: 'btop-servers' }));
+  assert.deepStrictEqual((await ws.next()).data, { servers: [{ id: 'main', label: '작업 서버' }, { id: 'ssh:s1', label: 'db/web1' }] });
+  ws.send(JSON.stringify({ t: 'req', id: 2, op: 'btop', cols: 60, rows: 20, slot: 1, server: 'ssh:nope' }));
+  const no = await ws.next();
+  assert.strictEqual(no.ok, false);
+  assert.match(no.error, /찾지 못했습니다/);
+  assert.strictEqual(ptys.length, 0, 'nothing started for a server not offered');
+  ws.send(JSON.stringify({ t: 'req', id: 3, op: 'btop', cols: 60, rows: 20, slot: 0 }));
+  assert.deepStrictEqual(await ws.next(), { t: 'res', id: 3, ok: true, data: { cols: 60, rows: 20, slot: 0, server: 'main' } });
+  ws.send(JSON.stringify({ t: 'req', id: 4, op: 'btop', cols: 50, rows: 10, slot: 1, server: 'ssh:s1' }));
+  assert.deepStrictEqual(await ws.next(), { t: 'res', id: 4, ok: true, data: { cols: 50, rows: 10, slot: 1, server: 'ssh:s1' } });
+  assert.deepStrictEqual(ptys.map((p) => p.size.server), ['main', 'ssh:s1']);
+  ptys[1].emit('data', 'web');
+  const f = await ws.next();
+  assert.deepStrictEqual([f.t, f.slot, f.cols, f.rows], ['btop', 1, 50, 10]);
+  ws.send(JSON.stringify({ t: 'req', id: 5, op: 'btop-stop', slot: 1 }));
+  assert.deepStrictEqual(await ws.next(), { t: 'res', id: 5, ok: true, data: { stopped: true } });
+  assert.ok(ptys[1].killed && !ptys[0].killed, 'only that slot');
+  assert.strictEqual(link.btop.count, 1);
+  ws.send(JSON.stringify({ t: 'req', id: 6, op: 'btop', cols: 50, rows: 10, slot: 1, server: 'ssh:s1' }));
+  assert.strictEqual((await ws.next()).ok, true);
+  ws.send(JSON.stringify({ t: 'req', id: 8, op: 'btop-stop', slot: '1' }));
+  assert.deepStrictEqual(await ws.next(), { t: 'res', id: 8, ok: true, data: { stopped: false } }, 'a slot not 0 or 1 stops nothing');
+  ws.send(JSON.stringify({ t: 'req', id: 9, op: 'btop-stop', slot: 1, server: 'main' }));
+  assert.deepStrictEqual(await ws.next(), { t: 'res', id: 9, ok: true, data: { stopped: false } }, 'a stop for another server keeps it');
+  assert.strictEqual(link.btop.count, 2);
+  ws.send(JSON.stringify({ t: 'req', id: 7, op: 'btop-stop' }));
+  assert.deepStrictEqual(await ws.next(), { t: 'res', id: 7, ok: true, data: { stopped: true } });
+  assert.strictEqual(link.btop.count, 0, 'without a slot: both');
+  ws.close();
+});
+
+test('group-mrs op: the view bounded, a hash and same while unchanged, refresh passed on, unknown without a handler', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-phone-'));
+  const asked = [];
+  let view = { group: 'g', at: 5, connected: true, note: null, error: null,
+    items: [{ title: 't', draft: true, ref: 'g/p!1', author: 'a', assignees: ['담당', 7], mergeStatus: 'Not Ok', created: 1, updated: 2, target: 'main', defaultTarget: true, pipeline: 'weird', url: 'https://x/1', extra: 'no' }] };
+  const link = makeLink(dir, { groupMrs: async ({ refresh }) => { asked.push(refresh); return view; } });
+  t.after(async () => { await link.stop(); rmTree(dir); });
+  const st = await link.start();
+  const { k, id, qr } = await pairNew(link, st.port);
+  const ws = await connect(st.port, qr, k, id);
+  await ws.next(); // state
+  ws.send(JSON.stringify({ t: 'req', id: 1, op: 'group-mrs', refresh: true }));
+  const a = (await ws.next()).data;
+  assert.strictEqual(asked.shift(), true);
+  assert.strictEqual(typeof a.h, 'string');
+  assert.deepStrictEqual(a.items[0], { title: 't', draft: true, ref: 'g/p!1', author: 'a', assignees: ['담당', '7'], mergeStatus: null, created: 1, updated: 2, target: 'main', defaultTarget: true, pipeline: null, url: 'https://x/1' });
+  assert.deepStrictEqual([a.group, a.at, a.connected], ['g', 5, true]);
+  assert.deepStrictEqual(a.merged, [], 'a PC view without merged: an empty list');
+  ws.send(JSON.stringify({ t: 'req', id: 2, op: 'group-mrs', since: a.h }));
+  assert.deepStrictEqual((await ws.next()).data, { h: a.h, same: true });
+  assert.strictEqual(asked.shift(), false);
+  view = { ...view, merged: [{ title: 'm', ref: 'g/p!2', author: 'b', mergeStatus: 'mergeable', mergedAt: 9, target: 'main', pipeline: 'running', url: 'https://x/p/3', merged: false }] };
+  ws.send(JSON.stringify({ t: 'req', id: 4, op: 'group-mrs', since: a.h }));
+  const b = (await ws.next()).data;
+  assert.notStrictEqual(b.h, a.h);
+  assert.deepStrictEqual(b.items, a.items, 'items unchanged: the open MRs');
+  assert.deepStrictEqual([b.merged[0].merged, b.merged[0].mergedAt, b.merged[0].pipeline, b.merged[0].url, b.merged[0].mergeStatus, b.merged[0].assignees], [true, 9, 'running', 'https://x/p/3', 'mergeable', []]);
+  asked.shift();
+  view = { group: 'g', at: null, connected: false, note: '연결하면 보입니다', items: [] };
+  ws.send(JSON.stringify({ t: 'req', id: 3, op: 'group-mrs', since: a.h }));
+  const c = (await ws.next()).data;
+  assert.deepStrictEqual([c.connected, c.note, c.items.length], [false, '연결하면 보입니다', 0]);
+  ws.close();
+
+  const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-phone-'));
+  const old = makeLink(dir2);
+  t.after(async () => { await old.stop(); rmTree(dir2); });
+  const st2 = await old.start();
+  const p2 = await pairNew(old, st2.port);
+  const ws2 = await connect(st2.port, p2.qr, p2.k, p2.id);
+  await ws2.next();
+  ws2.send(JSON.stringify({ t: 'req', id: 1, op: 'group-mrs' }));
+  assert.deepStrictEqual(await ws2.next(), { t: 'res', id: 1, ok: false, error: 'unknown' });
+  ws2.close();
+});
+
+test('mr-pipeline op: the ref passed on, the view bounded (statuses known, extra fields dropped); unknown without a handler', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-phone-'));
+  const asked = [];
+  const link = makeLink(dir, { mrPipeline: async ({ ref }) => { asked.push(ref); return { ref, at: 3, secret: 'no',
+    pipeline: { id: 7, status: 'odd', ref: 'dev', sha: 'abcdef0123', source: 'push', created: 1, started: null, finished: null, duration: 4, url: 'https://x/p/7', token: 'no' },
+    jobs: [{ name: 'unit', stage: 'test', status: 'running', started: 2, finished: null, duration: null, extra: 1 }, { name: 'x', stage: 's', status: 'weird' }] }; } });
+  t.after(async () => { await link.stop(); rmTree(dir); });
+  const st = await link.start();
+  const { k, id, qr } = await pairNew(link, st.port);
+  const ws = await connect(st.port, qr, k, id);
+  await ws.next(); // state
+  ws.send(JSON.stringify({ t: 'req', id: 1, op: 'mr-pipeline', ref: 'g/p!5' }));
+  const a = (await ws.next()).data;
+  assert.deepStrictEqual(asked, ['g/p!5']);
+  assert.deepStrictEqual(a, { ref: 'g/p!5', at: 3,
+    pipeline: { id: 7, status: null, ref: 'dev', sha: 'abcdef01', source: 'push', created: 1, started: null, finished: null, duration: 4, url: 'https://x/p/7' },
+    jobs: [{ name: 'unit', stage: 'test', status: 'running', started: 2, finished: null, duration: null },
+      { name: 'x', stage: 's', status: 'pending', started: null, finished: null, duration: null }] });
+  ws.send(JSON.stringify({ t: 'req', id: 2, op: 'mr-pipeline', ref: 5 }));
+  await ws.next();
+  assert.strictEqual(asked[1], '', 'a ref that is not text: empty');
+  ws.close();
+
+  const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-phone-'));
+  const old = makeLink(dir2);
+  t.after(async () => { await old.stop(); rmTree(dir2); });
+  const st2 = await old.start();
+  const p2 = await pairNew(old, st2.port);
+  const ws2 = await connect(st2.port, p2.qr, p2.k, p2.id);
+  await ws2.next();
+  ws2.send(JSON.stringify({ t: 'req', id: 1, op: 'mr-pipeline', ref: 'g/p!5' }));
+  assert.deepStrictEqual(await ws2.next(), { t: 'res', id: 1, ok: false, error: 'unknown' });
+  ws2.close();
+});
+
+test('pending: the list goes with a hash, same while unchanged; unknown on a PC without it; one at a time', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-phone-'));
+  let items = [{ session: 'alpha', window: 1, pane: '%2', project: 'alpha', name: 'api', label: 'Claude 1', at: 5, menu: null }];
+  let calls = 0;
+  let hold = null;
+  const link = makeLink(dir, { pending: async () => { calls++; if (hold) await hold; return items; } });
+  t.after(async () => { await link.stop(); rmTree(dir); });
+  const st = await link.start();
+  const { k, id, qr } = await pairNew(link, st.port);
+  const ws = await connect(st.port, qr, k, id);
+  await ws.next(); // state
+  ws.send(JSON.stringify({ t: 'req', id: 1, op: 'pending', since: '' }));
+  const a = (await ws.next()).data;
+  assert.deepStrictEqual(a.items, items);
+  assert.match(a.h, /^[0-9a-f]{16}$/);
+  ws.send(JSON.stringify({ t: 'req', id: 2, op: 'pending', since: a.h }));
+  assert.deepStrictEqual((await ws.next()).data, { h: a.h, same: true });
+  items = [];
+  ws.send(JSON.stringify({ t: 'req', id: 3, op: 'pending', since: a.h }));
+  const b = (await ws.next()).data;
+  assert.deepStrictEqual(b.items, []);
+  assert.notStrictEqual(b.h, a.h, 'an answered card goes: another hash');
+  let release;
+  hold = new Promise((r) => { release = r; });
+  ws.send(JSON.stringify({ t: 'req', id: 4, op: 'pending', since: '' }));
+  ws.send(JSON.stringify({ t: 'req', id: 5, op: 'pending', since: '' }));
+  const busy = await ws.next();
+  assert.deepStrictEqual([busy.id, busy.ok, busy.error], [5, false, 'busy']);
+  release();
+  assert.strictEqual((await ws.next()).id, 4);
+  assert.strictEqual(calls, 4);
+
+  const bare = makeLink(fs.mkdtempSync(path.join(os.tmpdir(), 'wa-phone-')));
+  const d2 = bare.o.dir;
+  t.after(async () => { await bare.stop(); rmTree(d2); });
+  const st2 = await bare.start();
+  const p2 = await pairNew(bare, st2.port);
+  const ws2 = await connect(st2.port, p2.qr, p2.k, p2.id);
+  await ws2.next();
+  ws2.send(JSON.stringify({ t: 'req', id: 1, op: 'pending', since: '' }));
+  assert.deepStrictEqual(await ws2.next(), { t: 'res', id: 1, ok: false, error: 'unknown' });
+});
+
+test('앱 설치 QR: a 128-bit link for the cached APK, ten minutes, three downloads, one at a time; everything else 404', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-phone-'));
+  const apkDir = path.join(dir, 'android');
+  fs.mkdirSync(apkDir);
+  const apk = path.join(apkDir, 'work-all-42.apk');
+  const bytes = crypto.randomBytes(300 * 1024); // more than one stream chunk
+  fs.writeFileSync(apk, bytes);
+  const lines = [];
+  let file = apk;
+  const link = makeLink(dir, { apk: () => file, log: (l) => lines.push(l) });
+  t.after(async () => { await link.stop(); rmTree(dir); });
+  assert.throws(() => link.startInstall(), /켜져 있지 않습니다/, 'not before the link is on');
+  const st = await link.start();
+  const base = `http://127.0.0.1:${st.port}`;
+  const get = (p) => fetch(base + p);
+
+  const a = link.startInstall();
+  const m = a.url.match(/^http:\/\/127\.0\.0\.1:(\d+)\/install\/([A-Za-z0-9_-]+)\/work-all-42\.apk$/);
+  assert.ok(m, a.url);
+  assert.strictEqual(Number(m[1]), st.port);
+  assert.strictEqual(Buffer.from(m[2], 'base64url').length, 16, '128 random bits');
+  assert.deepStrictEqual([a.name, a.left], ['work-all-42.apk', 3]);
+  assert.ok(Math.abs(a.until - Date.now() - P.INSTALL_MS) < 2000);
+  assert.deepStrictEqual([P.INSTALL_MS, P.INSTALL_USES], [10 * 60 * 1000, 3]);
+  assert.deepStrictEqual(link.status().install, { until: a.until, left: 3 });
+  assert.ok(lines.some((l) => /install link for work-all-42\.apk/.test(l)));
+
+  // Wrong paths: all the same plain 404.
+  const p = new URL(a.url).pathname;
+  const other = m[2].slice(0, -1) + (m[2].endsWith('A') ? 'B' : 'A');
+  const wrong = [p.slice(0, -1) + 'x', p.replace(m[2], other), p + '?x=1', p + '/',
+    `/install/${m[2]}/work-all-41.apk`, '/install/', `/install/${m[2]}`, '/install/x/work-all-42.apk'];
+  for (const w of wrong) {
+    const r = await get(w);
+    assert.deepStrictEqual([r.status, await r.json()], [404, { error: 'notfound' }], w);
+  }
+  assert.strictEqual((await fetch(base + p, { method: 'POST' })).status, 404, 'GET only');
+  assert.strictEqual(link.status().install.left, 3, 'misses use nothing');
+
+  // A real download: streamed bytes and headers.
+  const r1 = await get(p);
+  assert.strictEqual(r1.status, 200);
+  assert.strictEqual(r1.headers.get('content-type'), 'application/vnd.android.package-archive');
+  assert.strictEqual(r1.headers.get('content-disposition'), 'attachment; filename="work-all-42.apk"');
+  assert.strictEqual(r1.headers.get('content-length'), String(bytes.length));
+  assert.strictEqual(r1.headers.get('cache-control'), 'no-store');
+  assert.ok(Buffer.from(await r1.arrayBuffer()).equals(bytes));
+  assert.strictEqual(link.status().install.left, 2);
+  assert.ok(lines.some((l) => /install download 1\/3 of work-all-42\.apk to /.test(l)));
+  for (let i = 0; i < 2; i++) { const r = await get(p); assert.strictEqual(r.status, 200); await r.arrayBuffer(); }
+  assert.strictEqual(link.status().install, null, 'used up');
+  assert.strictEqual((await get(p)).status, 404, 'a fourth download');
+  assert.ok(!lines.join('\n').includes(m[2]), 'the token is never logged');
+
+  // A new link voids the previous one; cancelInstall (the dialog closing) voids it too.
+  const b = link.startInstall();
+  const c = link.startInstall();
+  assert.notStrictEqual(b.url, c.url);
+  assert.strictEqual((await get(new URL(b.url).pathname)).status, 404, 'the replaced link');
+  link.cancelInstall();
+  assert.strictEqual(link.status().install, null);
+  assert.strictEqual((await get(new URL(c.url).pathname)).status, 404, 'the closed dialog');
+
+  // Expired.
+  const d = link.startInstall();
+  link.install.until = Date.now() - 1;
+  assert.strictEqual(link.status().install, null);
+  assert.strictEqual((await get(new URL(d.url).pathname)).status, 404, 'after ten minutes');
+  assert.strictEqual(link.install, null, 'dropped');
+
+  // installFor: the exact path only (constant-time compare; a different byte length is simply no match).
+  const e = link.startInstall();
+  const ep = new URL(e.url).pathname;
+  assert.strictEqual(link.installFor(ep), link.install);
+  assert.strictEqual(link.installFor(ep.toUpperCase()), null);
+  assert.strictEqual(link.installFor(ep + 'x'), null);
+  assert.strictEqual(link.installFor('é'.repeat(ep.length)), null, 'same length in UTF-16, not in bytes');
+
+  // The APK went away (a newer one replaced it): 404, nothing used; no APK at all: no link.
+  fs.renameSync(apk, apk + '.moved');
+  assert.strictEqual((await get(ep)).status, 404);
+  assert.strictEqual(link.status().install.left, 3);
+  assert.throws(() => link.startInstall(), /앱 설치 파일이 없습니다/);
+  file = null;
+  assert.throws(() => link.startInstall(), /앱 설치 파일이 없습니다/);
+
+  // Stopping the link drops it.
+  fs.renameSync(apk + '.moved', apk);
+  file = apk;
+  link.startInstall();
+  await link.stop();
+  assert.strictEqual(link.install, null);
+});
+
+test('아이폰 설치: the manifest names the IPA under the https base; the IPA as bytes; nothing else, nothing without one', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-phone-ios-'));
+  const ipaFile = path.join(dir, 'work-all-10.ipa');
+  const bytes = Buffer.from('ipa bytes'.repeat(100));
+  fs.writeFileSync(ipaFile, bytes);
+  let ipa = { file: ipaFile, version: '0.1.10', bundleId: 'kr.workall.app' };
+  const lines = [];
+  const link = makeLink(dir, { ipa: () => ipa, log: (l) => lines.push(l) });
+  // The handler over plain HTTP (the TLS part is Node's): the base is what the certificate's name makes it.
+  const http = require('http');
+  const srv = http.createServer((req, res) => link.iosHttp(req, res, 'https://pc.example.ts.net:47862'));
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  t.after(async () => { srv.close(); await link.stop(); rmTree(dir); });
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  const m = await fetch(base + '/ios/manifest.plist');
+  assert.strictEqual(m.status, 200);
+  assert.strictEqual(m.headers.get('content-type'), 'text/xml; charset=utf-8');
+  const x = await m.text();
+  assert.match(x, /<string>https:\/\/pc\.example\.ts\.net:47862\/ios\/work-all\.ipa<\/string>/);
+  assert.match(x, /<key>bundle-version<\/key><string>0\.1\.10<\/string>/);
+  const f = await fetch(base + '/ios/work-all.ipa');
+  assert.strictEqual(f.status, 200);
+  assert.strictEqual(f.headers.get('content-length'), String(bytes.length));
+  assert.deepStrictEqual(Buffer.from(await f.arrayBuffer()), bytes);
+  assert.ok(lines.some((l) => /ios ipa to /.test(l)));
+  const h = await fetch(base + '/ios/manifest.plist', { method: 'HEAD' });
+  assert.strictEqual(h.status, 200);
+  for (const p of ['/ios/', '/ios/work-all.apk', '/app.apk', '/ios/manifest.plist?x', '/']) assert.strictEqual((await fetch(base + p)).status, 404, p);
+  assert.strictEqual((await fetch(base + '/ios/manifest.plist', { method: 'POST' })).status, 405);
+  fs.rmSync(ipaFile);
+  assert.strictEqual((await fetch(base + '/ios/work-all.ipa')).status, 404, 'a file replaced meanwhile');
+  ipa = null;
+  assert.strictEqual((await fetch(base + '/ios/manifest.plist')).status, 404, 'no IPA yet');
+  // Without the link, or without a certificate, there is no HTTPS server.
+  assert.strictEqual(await link.serveIos({ cert: 'x', key: 'y', name: 'pc.example.ts.net' }), false);
+  await link.start();
+  assert.strictEqual(await link.serveIos(null), false);
+  assert.deepStrictEqual([link.status().ios, link.iosBase()], [null, null]);
 });

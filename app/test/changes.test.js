@@ -59,3 +59,16 @@ test('check names every bad note; the repo\'s release-notes.json passes and read
   const times = file.notes.map((n) => Date.parse(n.t));
   assert.deepStrictEqual(times, [...times].sort((a, b) => b - a), 'newest first, a new note goes on top');
 });
+
+test('an English screen shows the English version of a note and leaves out notes without one; new notes need it', () => {
+  const { between, check, EN_FROM } = require('../lib/changes');
+  const notes = [
+    { t: '2026-12-05T10:00:00+09:00', kind: '기능', title: '화면 언어', en: { title: 'Screen language', more: 'In Settings.' } },
+    { t: '2026-12-01T10:00:00+09:00', kind: '수정', title: '예전 것' },
+  ];
+  assert.deepStrictEqual(between({ notes }, 0, 0, 'en').map((n) => [n.title, n.more]), [['Screen language', 'In Settings.']]);
+  assert.deepStrictEqual(between({ notes }, 0, 0).map((n) => n.title), ['화면 언어', '예전 것']);
+  assert.ok(Date.parse(notes[0].t) >= EN_FROM);
+  assert.deepStrictEqual(check({ notes }), []);
+  assert.strictEqual(check({ notes: [{ t: '2026-12-05T10:00:00+09:00', kind: '기능', title: '영어판 없음' }] }).length, 1);
+});

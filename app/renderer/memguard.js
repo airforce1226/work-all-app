@@ -144,7 +144,7 @@ function memGuardRenderPage() {
     wrap.appendChild(t);
     parts.push(v.procs.length ? wrap : el('div', 'muted', '읽은 프로세스가 없습니다.'));
     parts.push(el('p', 'muted mg-note', `기준: 사용 가능 메모리 ${s.memAvailGb} GB 미만, 스왑 ${s.swapPct}% 초과, 작업 프로세스 하나가 ${s.rssKillGb} GB 초과면 위험(바로 종료 대상), `
-      + `${s.rssWarnGb}~${s.rssKillGb} GB에서 계속 늘어나면 주의입니다. 기준을 넘을 때 한 번 Windows 알림을 띄웁니다. 설정 > 서버 메모리 가드에서 바꿉니다.\n`
+      + `${s.rssWarnGb}~${s.rssKillGb} GB에서 계속 늘어나면 주의입니다. 기준을 넘을 때 한 번 알림을 띄웁니다. 설정 > 서버 메모리 가드에서 바꿉니다.\n`
       + '자동으로 종료하지 않습니다. 종료는 이 계정의 작업 프로세스(pytest, python, node·vitest, npm run, 개발 서버)에만 있고, Claude·Codex·tmux·sshd·btop과 다른 계정의 프로세스는 목록에 없거나 끌 수 없습니다.'));
   }
   body.replaceChildren(...parts);

@@ -3,7 +3,7 @@
 /* global Terminal, FitAddon, wa, WA_TERM_THEME, waTheme, setupLinks */
 
 const term = new Terminal({
-  fontFamily: '"D2Coding", "Cascadia Mono", Consolas, "Malgun Gothic", monospace',
+  fontFamily: '"D2Coding", "Cascadia Mono", Consolas, Menlo, "Malgun Gothic", "Apple SD Gothic Neo", monospace',
   fontSize: 13, cursorBlink: false, scrollback: 0, theme: WA_TERM_THEME,
 });
 const fit = new FitAddon.FitAddon();

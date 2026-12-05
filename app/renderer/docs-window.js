@@ -16,7 +16,7 @@
   document.body.appendChild(view.page);
   view.bClose.addEventListener('click', () => window.close());
   document.addEventListener('keydown', (e) => {
-    if (e.ctrlKey && !e.shiftKey && e.code === 'KeyW') { e.preventDefault(); window.close(); }
+    if (appMod(e) && !e.shiftKey && e.code === 'KeyW') { e.preventDefault(); window.close(); }
   });
   view.start(null, state);
 })();

@@ -2,7 +2,7 @@
 // Terminal ids: 'tmux' (one client shared by every window), 'tmux-2'... (the own clients of further cells of a
 // split main area), 'btop', 'local', 'ssh-…' (saved sessions).
 'use strict';
-/* global Terminal, FitAddon, wa, askYesBox, WaAttention, memGuardSetup, memGuardBadge, openMemGuard, memGuardSettingsCard, awakeSetup, awakeSettingsCard, phoneSettingsCard, PHONE_READY, assistantSetup, assistantBadge, assistantChanged, openAssistant, opHostsView, WA_TERM_THEME, WA_THEMES, WA_THEME_DEFAULT, waTheme, WaLayout, el, load, save, errText, fmtSize, fmtTime, isAppMouse, resetClock, setupIme, setupSecret, setupLinks, docsView */
+/* global Terminal, FitAddon, wa, askYesBox, WaAttention, memGuardSetup, memGuardBadge, openMemGuard, memGuardSettingsCard, awakeSetup, awakeSettingsCard, phoneSettingsCard, tailscaleGuideCard, PHONE_READY, assistantSetup, assistantBadge, assistantChanged, openAssistant, opHostsView, WA_TERM_THEME, WA_THEMES, WA_THEME_DEFAULT, waTheme, WaLayout, el, load, save, errText, fmtSize, fmtTime, isAppMouse, resetClock, holdsPress, dragStarts, paneAt, rowsShift, virtualSpans, virtualText, pressInit, setupIme, setupSecret, setupLinks, setupBangLinks, docsView */
 
 const TOOL_LABELS = { btop: '서버 모니터링 (새 창)', local: '내 PC 터미널' };
 const SUB_LABELS = { notes: '메모', todo: '할 일', chat: '채팅', local: '내 PC 터미널', files: '파일', deploy: '배포', docs: 'MD', multi: '일괄 명령', tmuxhelp: '단축키 도움말', teamusage: '사용량 현황', audit: '접속·명령 기록', memguard: '서버 메모리', assistant: '비서', mr: '내 MR', alerts: '알림 기록' };
@@ -13,7 +13,7 @@ const STATUS_TEXT = {
   expired: '서버 계정의 비밀번호를 바꿔야 연결됩니다(처음 로그인이거나 관리자가 재설정함). 여기를 눌러 새 비밀번호를 정하세요.',
 };
 
-const terms = new Map(); // id -> { term, fit, el }
+const terms = new Map(); // id -> { term, fit, el, gate, drag }
 let tree = [];
 let tools = [];
 // 도구 표시 설정: ids of the 도구 rows the user hid (localStorage wa.hiddenTools, this PC only); shownTools: the rows
@@ -61,7 +61,7 @@ let webLinks = []; // 도구 > 바로가기: [{ label, url }] from the site sett
 let current = null;      // the focused cell's tab: { kind: 'window', session, window } | { kind: 'ssh', id }
 let loaded = false;      // the first tree has arrived
 let fontSize = 14;       // settings: terminal font size
-const TERM_FONT = '"D2Coding", "Cascadia Mono", Consolas, "Malgun Gothic", monospace';
+const TERM_FONT = '"D2Coding", "Cascadia Mono", Consolas, Menlo, "Malgun Gothic", "Apple SD Gothic Neo", monospace';
 let ready = false;       // connected view (not setup or error): uploads are possible
 // 'tmux': the server's tmux sessions (projects, Claude windows); 'ssh': saved ssh sessions only, like
 // MobaXterm (the server's tmux is never touched). Chosen in the first-run setup and the settings.
@@ -110,11 +110,11 @@ function localTime(v) {
 
 const SELF_SIZED = new Set(['setup', 'local']);
 
-// Ctrl+wheel: every terminal's font, one step per notch (a touchpad sends many small deltas), kept in the settings.
+// Ctrl+wheel (Cmd+wheel on a Mac, whose pinch is a Ctrl wheel): every terminal's font, one step per notch (a touchpad sends many small deltas), kept in the settings.
 let fontDelta = 0;
 let fontSaveTimer = null;
 function fontWheel(e) {
-  if (!e.ctrlKey) return;
+  if (!appMod(e)) return;
   e.preventDefault();
   e.stopPropagation();
   fontDelta += e.deltaY;
@@ -139,6 +139,210 @@ function setFontSize(n) {
   clearTimeout(fontSaveTimer);
   fontSaveTimer = setTimeout(() => wa.setFontSize(n).catch((err) => flash('글꼴 크기를 저장하지 못했습니다: ' + errText(err))), 400);
 }
+
+// A plain left press while the program asked for mouse reports (common.js holdsPress) may be held on the terminal's
+// box, above xterm, until it turns out a click or a drag. A click (released within 4 px) is replayed as it was
+// and its release goes on, so clicks, double clicks, links and tmux's pane focus reach the program as before.
+// In a tmux terminal what a drag does depends on the pane under the press, read from the server on the press
+// (layout(): hub.paneLayout, kept 2 s for the presses after it; a drag waits at most LAYOUT_WAIT for it, then takes
+// the last one read if it is younger than LAYOUT_LAST). Over a pane whose program takes the mouse (an agent's
+// full-screen mode) work-all selects within that pane, drawn over the screen and copied on release, since xterm's
+// selection runs over whole rows and would take the pane beside it. The selection follows the text as the agent
+// streams and its text scrolls up: each write the pane's rows are read again and matched against the last read
+// (common.js rowsShift), the rows are numbered as the text moves (virtualSpans) and the selected ones kept while
+// dragging, so what scrolled off the top is still copied; with the pointer held on the pane's top row or below its
+// text the selection keeps reaching that row. When the move cannot be told (a full redraw, /clear) the selection
+// stays where it is and keeps the text already read. Anywhere else (a shell, copy mode, a border, no layout) the press goes on untouched and
+// tmux selects in copy mode. In other terminals a drag is xterm's own selection, the press replayed with Shift
+// (which xterm selects for and does not report), copied on select like a Shift+drag. Replays go to the screen
+// element: the row the press hit may have been redrawn meanwhile.
+// -> { text(): the copied selection drawn now, or '', clear() }.
+const LAYOUT_TTL = 2000;
+const LAYOUT_WAIT = 400;
+const LAYOUT_LAST = 15000;
+function setupDragSelect(term, box, layout = null) {
+  const screen = term.element.querySelector('.xterm-screen');
+  const marks = document.createElement('div');
+  marks.className = 'drag-marks';
+  screen.appendChild(marks);
+  let held = null; // { e, at: cell, pane: undefined while the layout is read, null outside tmux, av, drag: cell moved to, up }
+  let sel = null; // { a, b: virtual cells, live: the button still held, text: once released }
+  let track = null; // { p: the pane, off: virtual row of its top row, prev: its rows' text, rows: Map v -> cells (null once released), lost, skip }
+  let pointer = null; // the last move of a live selection
+  let replaying = false;
+  let cache = null; // { key, at, layout }
+  const cellOf = (e) => {
+    const r = screen.getBoundingClientRect();
+    const fit = (v, n) => Math.min(Math.max(Math.floor(v * n), 0), n - 1);
+    return { x: fit((e.clientX - r.left) / r.width, term.cols), y: fit((e.clientY - r.top) / r.height, term.rows) };
+  };
+  const replay = (e, over, type = 'mousedown') => {
+    replaying = true;
+    try { screen.dispatchEvent(new MouseEvent(type, pressInit(e, over))); } finally { replaying = false; }
+  };
+  // A screen row of the pane as text (for matching) or as cells across its columns ('' after a wide character).
+  const rowText = (p, y) => term.buffer.active.getLine(term.buffer.active.viewportY + y)?.translateToString(true, p.left, p.left + p.width) || '';
+  const rowCells = (p, y) => {
+    const line = term.buffer.active.getLine(term.buffer.active.viewportY + y);
+    const cell = term.buffer.active.getNullCell();
+    const cells = [];
+    for (let x = p.left; x < p.left + p.width; x++) cells.push(!line || !line.getCell(x, cell) ? ' ' : cell.getWidth() === 0 ? '' : cell.getChars() || ' ');
+    return cells;
+  };
+  const paneText = (p) => Array.from({ length: p.height }, (_, i) => rowText(p, p.top + i));
+  const follow = (p) => { track = { p, off: 0, prev: paneText(p), rows: new Map(), lost: false, skip: Math.min(6, Math.floor(p.height / 3)) }; };
+  // The virtual rows the selection (or the press still held) covers, or null.
+  const range = () => (sel ? [Math.min(sel.a.v, sel.b.v), Math.max(sel.a.v, sel.b.v)] : held && held.av ? [held.av.v, held.av.v] : null);
+  // Rows of the selection kept as cells, so what scrolls off the top can still be copied: those on screen read
+  // (again when `fresh`, never once the shift is lost: the screen may show other text there), the rest dropped.
+  const keep = (fresh) => {
+    const r = range();
+    if (!r || !track.rows) return;
+    for (const v of [...track.rows.keys()]) if (v < r[0] || v > r[1]) track.rows.delete(v);
+    const p = track.p;
+    for (let v = Math.max(r[0], track.off); v <= Math.min(r[1], track.off + p.height - 1); v++) {
+      if ((fresh && !track.lost) || !track.rows.has(v)) track.rows.set(v, rowCells(p, v - track.off + p.top));
+    }
+  };
+  // The pane read again after output: how far its text moved (rows). Lost (common.js rowsShift's null): the rows stay
+  // where they were and the selection stops following.
+  const resync = () => {
+    if (track.lost) return 0;
+    const now = paneText(track.p);
+    if (now.every((t, i) => t === track.prev[i])) return 0;
+    const k = rowsShift(track.prev, now, track.skip);
+    if (k === null) { track.lost = true; return 0; }
+    track.off += k;
+    track.prev = now;
+    keep(true);
+    return k;
+  };
+  const vOf = (cell) => { // a screen cell as a virtual one, its row held to the pane
+    const p = track.p;
+    return { x: cell.x, v: Math.min(Math.max(cell.y, p.top), p.top + p.height - 1) - p.top + track.off };
+  };
+  const draw = () => {
+    const p = track.p;
+    const r = screen.getBoundingClientRect();
+    const w = r.width / term.cols;
+    const h = r.height / term.rows;
+    const bg = (term.options.theme && term.options.theme.selectionBackground) || 'rgba(128, 128, 128, 0.4)';
+    const shown = virtualSpans(p, sel.a, sel.b).map((s) => ({ ...s, y: s.y - track.off + p.top })).filter((s) => s.y >= p.top && s.y < p.top + p.height);
+    marks.replaceChildren(...shown.map((s) => {
+      const d = document.createElement('div');
+      d.style.cssText = `left:${s.x0 * w}px;top:${s.y * h}px;width:${(s.x1 - s.x0) * w}px;height:${h}px;background:${bg}`;
+      return d;
+    }));
+  };
+  const clear = () => { sel = null; marks.replaceChildren(); if (!held) track = null; };
+  const unlisten = () => {
+    window.removeEventListener('mousemove', move, true);
+    window.removeEventListener('mouseup', up, true);
+  };
+  const done = () => { held = null; unlisten(); if (!sel) track = null; };
+  const start = (h, cell) => { held = null; sel = { a: h.av, b: vOf(cell), live: true, text: null }; keep(false); draw(); };
+  const finish = () => { // the drag is over: what is selected goes to the clipboard, as copy on select does
+    resync();
+    keep(false);
+    sel.live = false;
+    sel.text = virtualText(track.p, sel.a, sel.b, (v) => track.rows.get(v));
+    track.rows = null; // only the place is followed from now on
+    draw();
+    if (sel.text) wa.writeClipboard(sel.text);
+  };
+  // The end of a live selection taken to the pointer; held on the pane's top row it does not give back the rows
+  // already swept above the screen.
+  const toPointer = (e) => {
+    const c = cellOf(e);
+    const b = vOf(c);
+    if (!(c.y <= track.p.top && sel.b.v < b.v)) sel.b = b;
+  };
+  const known = (h, p) => { h.pane = p; follow(p); h.av = vOf(h.at); keep(false); };
+  // The layout now, or the last one read (within LAYOUT_LAST) when it does not come within LAYOUT_WAIT; null without.
+  const read = () => {
+    const key = layout.key();
+    const last = cache && cache.key === key && Date.now() - cache.at < LAYOUT_LAST ? cache.layout : null;
+    const ask = Promise.resolve().then(layout.fetch).then((l) => { cache = { key, at: Date.now(), layout: l }; return l; });
+    return Promise.race([ask, new Promise((res) => setTimeout(res, LAYOUT_WAIT))]).then((l) => l || last, () => last);
+  };
+  const decide = (h, l) => {
+    if (held !== h) return; // released (a click) or pressed again meanwhile
+    const p = paneAt(l, h.at.x, h.at.y);
+    if (!p || !p.mouse) { // tmux takes it: a move under way goes on as its drag, a release already made is replayed
+      done();
+      replay(h.e);
+      if (h.up) { replay(h.up, { button: 0, buttons: 1 }, 'mousemove'); replay(h.up, {}, 'mouseup'); } // press, motion, release
+      return;
+    }
+    known(h, p);
+    if (h.drag) start(h, h.drag);
+    if (h.up) { finish(); done(); }
+  };
+  function move(e) {
+    if (!(e.buttons & 1)) { if (sel && !held) finish(); done(); return; } // released where no mouseup reached the window
+    if (sel && !held) { pointer = e; toPointer(e); keep(false); draw(); return; }
+    if (!held) return; // the drawn selection was cleared while dragging (a resize)
+    if (!held.drag && !dragStarts({ x: held.e.clientX, y: held.e.clientY }, { x: e.clientX, y: e.clientY })) return;
+    held.drag = cellOf(e);
+    pointer = e;
+    if (held.pane === null) { const h = held; done(); replay(h.e, { shiftKey: true }); return; }
+    if (held.pane) start(held, held.drag);
+  }
+  function up(e) {
+    if (e.button !== 0) return;
+    if (sel && !held) {
+      toPointer(e);
+      finish();
+    } else if (held && held.drag && held.pane === undefined) { // a quick drag released before the layout came
+      held.drag = cellOf(e);
+      held.up = e;
+      unlisten();
+      return;
+    } else if (held) replay(held.e);
+    done();
+  }
+  box.addEventListener('mousedown', (e) => {
+    if (replaying || e.button === 2) return; // the right button copies what is drawn (getTerm's contextmenu)
+    clear();
+    if (!screen || !(e.target instanceof Node) || !screen.contains(e.target) || !holdsPress(e, term.modes.mouseTrackingMode !== 'none')) return;
+    const at = cellOf(e);
+    let p = null;
+    if (layout) {
+      const l = cache && cache.key === layout.key() && Date.now() - cache.at < LAYOUT_TTL ? cache.layout : null;
+      if (l) { p = paneAt(l, at.x, at.y); if (!p || !p.mouse) return; } else p = undefined;
+    }
+    e.stopImmediatePropagation();
+    e.preventDefault();
+    term.focus();
+    done();
+    const h = { e, at, pane: p, drag: null };
+    held = h;
+    if (p) known(h, p);
+    window.addEventListener('mousemove', move, true);
+    window.addEventListener('mouseup', up, true);
+    if (p === undefined) read().then((l) => decide(h, l));
+  }, true);
+  // Output: the pane's text may have moved under the selection (or under the press still held).
+  term.onWriteParsed(() => {
+    if (!track || track.lost) return;
+    const k = resync();
+    if (!k || !sel) return;
+    const p = track.p;
+    if (sel.live && pointer) { // held on the pane's top row or below its text: the selection reaches that row again
+      const c = cellOf(pointer);
+      const last = p.top + p.height - 1 - track.skip; // the last row compared (the agent's input box is below)
+      if (c.y <= p.top && sel.b.v > track.off) sel.b = { x: c.x, v: track.off };
+      else if (c.y >= last && sel.b.v < track.off + last - p.top) sel.b = { x: c.x, v: track.off + last - p.top };
+      keep(false);
+    }
+    draw();
+  });
+  term.onResize(() => { done(); clear(); }); // the panes moved: a press held is dropped too
+  return { text: () => (sel && sel.text) || '', clear };
+}
+
+// A press outside a terminal ends the selection drawn in it (the right button copies it instead).
+window.addEventListener('mousedown', (e) => { if (e.button !== 2) for (const t of terms.values()) if (!t.el.contains(e.target)) t.drag?.clear(); }, true);
 
 function getTerm(id, parent = $('panes')) {
   let t = terms.get(id);
@@ -170,6 +374,12 @@ function getTerm(id, parent = $('panes')) {
       if (type === 'mousedown') { e.preventDefault(); term.focus(); }
     }, true);
   }
+  // A plain drag selects even while the program takes the mouse; in tmux within the pane under it.
+  const drag = setupDragSelect(term, el, isTmux(id) ? { key: () => { const tab = tabOfTerm(id); return tab ? `${tab.session}:${tab.window}` : ''; }, fetch: () => wa.paneLayout(id) } : null);
+  // A key pressed (not a modifier alone; 한글 too) ends it, after keyHandler's Ctrl+C has copied it; mouse reports and
+  // the terminal's own replies do not. Capture, after xterm's own: xterm stops the keys it sends.
+  term.textarea.addEventListener('keydown', (e) => { if (!['Shift', 'Control', 'Alt', 'Meta', 'CapsLock'].includes(e.key)) drag.clear(); }, true);
+  term.textarea.addEventListener('compositionstart', () => drag.clear());
   // A copy inside tmux (mouse drag in copy mode, set-clipboard on) arrives as OSC 52; xterm.js drops it
   // by itself. Writes only: a query ('?') is not answered, so the server cannot read the PC clipboard.
   term.parser.registerOscHandler(52, (data) => {
@@ -181,6 +391,7 @@ function getTerm(id, parent = $('panes')) {
   setupIme(term, el); // IME composition (한글), ime.js
   secret = setupSecret(term, el, (e) => keyHandler(term, e, id)); // password prompts: no 한글, secret.js
   setupLinks(term, (url) => wa.openExternal(url)); // Ctrl+click on a URL opens the browser, links.js
+  if (isTmux(id)) setupBangLinks(term, (text, x, y) => typeCommand(id, text, x, y)); // a click on Claude's '! command' line, links.js
   // Copy on select, like Windows Terminal's copyOnSelect: a mouse selection goes to the clipboard.
   let copyTimer = null;
   term.onSelectionChange(() => {
@@ -189,7 +400,7 @@ function getTerm(id, parent = $('panes')) {
   });
   el.addEventListener('contextmenu', (e) => {
     e.preventDefault();
-    if (term.hasSelection()) { wa.writeClipboard(term.getSelection()); term.clearSelection(); } else paste(term, id, false);
+    if (term.hasSelection()) { wa.writeClipboard(term.getSelection()); term.clearSelection(); } else if (drag.text()) { wa.writeClipboard(drag.text()); drag.clear(); } else paste(term, id, false);
   });
   // Fires when the pane turns visible too, once xterm can measure its cells. Terminals outside the main
   // area (key registration, local in the side panel) size themselves; the main ones share a size.
@@ -201,9 +412,24 @@ function getTerm(id, parent = $('panes')) {
     if (term.cols !== dims.cols || term.rows !== dims.rows) term.resize(dims.cols, dims.rows);
     wa.resize(term.cols, term.rows, id);
   }).observe(el);
-  t = { term, fit, el, gate: null };
+  t = { term, fit, el, gate: null, drag };
   terms.set(id, t);
   return t;
+}
+
+// A '!' command clicked in a tmux terminal goes into the input box of the Claude in that pane, Enter left to the person.
+// x, y: where the command is on the cell's screen, which the server maps to the pane (lib/assistact.js 'type', with
+// its guards: a Claude, an empty box, the command on that pane's screen).
+async function typeCommand(id, text, x, y) {
+  const c = cellOfTerm(id);
+  const tab = c && c.tab;
+  if (!tab || tab.kind !== 'window') return;
+  try {
+    const r = await wa.typeCommand(tab.session, tab.window, x, y, text);
+    flash(r.message, r.ok ? 'info' : undefined);
+  } catch (err) {
+    flash('명령을 입력창에 넣지 못했습니다: ' + errText(err));
+  }
 }
 
 // Text pastes as text. With Ctrl+V (not a right click), a screenshot (no text) on a server terminal is
@@ -223,7 +449,8 @@ async function paste(term, id, images = true) {
 // Returns false for keys the app handles itself, so xterm does not send them on.
 function keyHandler(term, e, id) {
   if (e.isComposing || e.keyCode === 229) return true; // IME composition (한글) stays untouched
-  const ctrl = e.ctrlKey && !e.altKey && !e.metaKey;
+  // The app's keys are Ctrl+… (Cmd+… on a Mac, whose Ctrl keys all go to the terminal).
+  const ctrl = appMod(e);
   if (ctrl && e.shiftKey && e.code === 'KeyM') {
     // In the side panel's local the document listener closes the panel (setupNotes).
     if (e.type === 'keydown' && !$('notes').contains(term.element)) { e.preventDefault(); toggleNotes(); }
@@ -258,6 +485,11 @@ function keyHandler(term, e, id) {
   }
   if (ctrl && e.code === 'KeyC' && term.hasSelection()) {
     if (e.type === 'keydown') { e.preventDefault(); wa.writeClipboard(term.getSelection()); term.clearSelection(); }
+    return false;
+  }
+  const drawn = terms.get(id)?.drag;
+  if (ctrl && e.code === 'KeyC' && drawn && drawn.text()) { // a selection work-all drew in a tmux pane (setupDragSelect)
+    if (e.type === 'keydown') { e.preventDefault(); wa.writeClipboard(drawn.text()); drawn.clear(); }
     return false;
   }
   // Shift+Enter: a new line in Claude Code and Codex instead of sending the prompt. xterm.js would send
@@ -553,7 +785,7 @@ async function showTab(c, tab) {
   const id = tmuxTermFor(c);
   setCellTab(c, tab);
   c.term = id;
-  getTerm(id);
+  getTerm(id).drag.clear(); // drawn over the window shown before
   syncCells(c === activeCell);
   await wa.select(tab.session, tab.window, id);
 }
@@ -838,6 +1070,39 @@ function fitAll() {
   }
 }
 
+// 사용 중 자동 업데이트 (main.js autoUpdateTick): the countdown before the restart into a ready build. Main owns the
+// deadline and restarts by itself; this box only shows the time left and answers 'now' or 'cancel' (취소, Esc:
+// this build waits for the next start). Unsaved text in the MD editor tab answers 'busy'. A newer prompt or main's
+// close takes the old box away without an answer. In the page, not a native dialog (IME).
+let autoBox = null; // { id, ctrl } of the box on screen
+function closeAutoBox(id) {
+  if (!autoBox || (id !== undefined && autoBox.id !== id)) return;
+  const b = autoBox;
+  autoBox = null;
+  b.ctrl.abort();
+}
+async function autoUpdatePrompt({ id, build, deadline }) {
+  closeAutoBox();
+  const docs = sub.open.get('docs');
+  if (docs && docs.unsaved && docs.unsaved()) { wa.autoUpdateAnswer(id, 'busy'); return; }
+  const me = { id, ctrl: new AbortController() };
+  autoBox = me;
+  const line = () => {
+    const left = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+    return left ? `${left}초 뒤 다시 시작합니다. 서버의 tmux 창은 그대로 남습니다.` : '다시 시작하는 중입니다.';
+  };
+  const asked = askYesBox(`새 버전(build ${build})으로 다시 시작합니다\n${line()}`, '지금 다시 시작', '취소', null, { safe: true, signal: me.ctrl.signal });
+  const boxes = document.querySelectorAll('.modal-back');
+  const text = boxes.length ? boxes[boxes.length - 1].querySelector('p.muted') : null;
+  const timer = setInterval(() => { if (text) text.textContent = line(); }, 500);
+  const yes = await asked;
+  clearInterval(timer);
+  if (autoBox !== me) return; // closed by main or by a newer prompt
+  autoBox = null;
+  if (!yes) flash('이번 새 버전은 다음에 앱을 열 때 적용합니다', 'info');
+  wa.autoUpdateAnswer(id, yes ? 'now' : 'cancel');
+}
+
 function flash(text, kind) {
   const b = $('banner');
   b.textContent = text;
@@ -902,6 +1167,16 @@ async function selectWindow(session, window) {
     save('wa.last', { session, window });
   } catch (err) {
     flash('창을 바꾸지 못했습니다: ' + errText(err));
+  }
+}
+
+// A Claude (or Codex) row under a split window: shows the window as its row does, then makes that pane the active one.
+async function selectAgentPane(session, window, pane) {
+  await selectWindow(session, window);
+  try {
+    await wa.selectPane(session, window, pane);
+  } catch (err) {
+    flash('그 칸으로 가지 못했습니다: ' + errText(err));
   }
 }
 
@@ -974,7 +1249,7 @@ function renderSessions() {
   if (shut) return;
   const paths = sesFolderPaths(tab);
   if (!shown.length && !paths.length) {
-    list.replaceChildren(row('empty', [el('span', 'name', tab === 'rdp' ? '+로 RDP 세션을 추가하세요' : '+로 세션을 추가하거나 MobaXterm에서 가져오세요')]));
+    list.replaceChildren(row('empty', [el('span', 'name', tab === 'rdp' ? '+로 RDP 세션을 추가하세요' : IS_WINDOWS ? '+로 세션을 추가하거나 MobaXterm에서 가져오세요' : '+로 세션을 추가하세요')]));
     return;
   }
   const top = list.scrollTop;
@@ -984,7 +1259,7 @@ function renderSessions() {
     const open = sshTabs.filter((t) => t.sid === s.id);
     const active = current && current.kind === 'ssh' && open.some((t) => t.tid === current.id);
     const pw = s.passwordRefused ? ' · 저장한 비밀번호가 거부됨' : s.hasPassword ? ' · 비밀번호 저장됨' : '';
-    const r = row('ses' + (active ? ' active' : ''), [checking ? sesCheck([s.id]) : null, icon('key'), el('span', 'name', s.name), open.length ? el('span', 'hint', String(open.length)) : null],
+    const r = row('ses' + (active ? ' active' : ''), [checking ? sesCheck([s.id]) : null, icon('key'), keepText(el('span', 'name', s.name)), open.length ? el('span', 'hint', String(open.length)) : null],
       () => openSsh(s.id), `${sesTarget(s)}${pw}\n누르면 접속, 오른쪽 클릭은 메뉴`);
     r.addEventListener('contextmenu', (e) => { e.preventDefault(); sessionMenu(e, s); });
     return dragSesRow(r, s);
@@ -1275,9 +1550,9 @@ function sesFolderMenu(e, path, kind) {
 function addMenu(e) {
   showMenu(e, [
     { label: '새 SSH 세션', run: () => editSession(null) },
-    { label: '새 RDP 세션 (Windows 원격 데스크톱)', run: () => editRdp(null) },
+    { label: '새 RDP 세션 (원격 데스크톱)', run: () => editRdp(null) },
     { label: '새 폴더…', run: () => newSesFolder(''), title: '지금 보고 있는 탭(SSH 또는 RDP)에 폴더를 만듭니다. 세션을 끌어 넣을 수 있습니다' },
-    { label: 'MobaXterm 세션 가져오기', run: importSessions, title: 'MobaXterm.ini의 SSH 세션을 폴더째 가져옵니다 (비밀번호는 가져오지 않습니다)' },
+    ...(IS_WINDOWS ? [{ label: 'MobaXterm 세션 가져오기', run: importSessions, title: 'MobaXterm.ini의 SSH 세션을 폴더째 가져옵니다 (비밀번호는 가져오지 않습니다)' }] : []),
   ]);
 }
 
@@ -1351,7 +1626,7 @@ function editSession(s) {
   user.addEventListener('input', namePlaceholder);
   namePlaceholder();
   const folder = sesFolderSuggest(input('폴더', v.folder, '비우면 맨 위. 하위 폴더는 / 로 (예: IH/DB)', 'wide'), 'ssh');
-  const key = input('키 파일', v.identityFile, '비우면 기본 키 (%USERPROFILE%\\.ssh\\id_ed25519 등)', 'wide');
+  const key = input('키 파일', v.identityFile, `비우면 기본 키 (${SSH_DIR}id_ed25519 등)`, 'wide');
   const pw = input('비밀번호', '', v.hasPassword ? '저장되어 있습니다. 바꿀 때만 입력하세요 (주소·계정·포트를 바꾸면 지워집니다)' : canSavePassword ? '저장하지 않으려면 비워 두세요' : '이 PC에서는 저장할 수 없습니다', 'wide', 'password');
   pw.autocomplete = 'new-password';
   pw.disabled = !canSavePassword;
@@ -1498,7 +1773,7 @@ function sshTabButton(x, split) {
   b.addEventListener('contextmenu', (e) => { e.preventDefault(); sshTabMenu(e, x); });
   const s = sessions.find((y) => y.id === x.sid);
   b.title = (s ? sesTarget(s) : x.name) + (x.ended ? ' · 연결 끝남 (Enter로 다시 접속)' : '');
-  b.append(icon('key'), el('span', 'label', x.name));
+  b.append(icon('key'), keepText(el('span', 'label', x.name)));
   const close = el('span', 'x', '×');
   close.title = x.ended ? '탭 닫기' : '접속을 끊고 탭 닫기';
   close.addEventListener('click', (e) => { e.stopPropagation(); askCloseSsh(x); });
@@ -1672,7 +1947,7 @@ async function runCmd(tid, st, cmd) {
   const state = el('span', 'cmd-state running', '실행 중');
   const copy = el('button', 'cmd-copy', '복사');
   const pre = el('pre', 'cmd-text term-out');
-  head.append(el('span', 'cmd-line', '$ ' + cmd), state, copy);
+  head.append(keepText(el('span', 'cmd-line', '$ ' + cmd)), state, copy);
   block.append(head, pre);
   copy.addEventListener('click', () => { wa.writeClipboard(pre.textContent); flash('출력을 복사했습니다', 'info'); });
   const run = { id, block, pre, state, running: true };
@@ -1693,7 +1968,7 @@ async function runCmd(tid, st, cmd) {
       state.textContent = `종료 코드 ${r.code == null ? '?' : r.code} · ${secs}초`;
     }
     if (notes.length) state.textContent += ' · ' + notes.join(', ');
-    if (!r.error && !pre.textContent) pre.append(el('span', 'cmd-none', '(출력 없음)'));
+    if (!r.error && !pre.textContent) pre.append(el('span', 'cmd-none', waTr('(출력 없음)')));
   } catch (err) {
     state.className = 'cmd-state error';
     state.textContent = errText(err);
@@ -1873,6 +2148,65 @@ async function showHistory() {
   try { historyBox(await wa.paneHistory(id)); } catch (err) { flash('요청 기록을 읽지 못했습니다: ' + errText(err)); } finally { historyBusy = false; }
 }
 
+// 남은 일 요약 (main.js paneSummary, lib/summary.js): a Claude pane's transcript summarised on the server by a separate
+// claude -p, nothing typed into that Claude. summaryPane: the window's Claude to summarise (its active pane when that runs
+// Claude, else its first Claude), null without one (a Codex has no transcript to read).
+function summaryPane(w) {
+  const cl = ((w && w.agents) || []).filter((a) => a.kind === 'claude');
+  if (!cl.length) return null;
+  return (cl.find((a) => a.pane === w.activePane) || cl[0]).pane;
+}
+// The focused cell's window and its Claude, for the button bar; null when it shows no Claude.
+function summaryTarget() {
+  const t = activeCell && activeCell.tab;
+  if (!t || t.kind !== 'window') return null;
+  const p = projectOf(t.session);
+  const w = p && p.windows.find((x) => x.index === t.window);
+  const pane = summaryPane(w);
+  return pane ? { session: t.session, window: t.window, pane, label: w.name } : null;
+}
+const summaryOpen = new Set(); // panes whose dialog is open: a second click does not open another
+function showSummary(session, window, pane, label) {
+  if (summaryOpen.has(pane)) return;
+  summaryOpen.add(pane);
+  const { box, close } = modalBox('남은 일 요약');
+  box.classList.add('summary');
+  box.tabIndex = -1;
+  const body = el('div', 'sum-body');
+  const buttons = el('div', 'buttons');
+  const again = el('button', null, '새로 요약');
+  again.title = '지금까지의 대화로 다시 요약합니다';
+  const bClose = el('button', 'primary', '닫기');
+  buttons.append(again, bClose);
+  box.append(el('p', 'muted', label || ''), body, buttons);
+  bClose.addEventListener('click', close);
+  let gone = false; // closed (닫기, Escape): a late answer is dropped
+  new MutationObserver((_m, obs) => { if (!box.isConnected) { gone = true; summaryOpen.delete(pane); obs.disconnect(); } }).observe(document.body, { childList: true });
+  const load = async (fresh) => {
+    again.disabled = true;
+    body.replaceChildren(el('p', 'muted', '요약하는 중입니다… 보통 10~40초 걸립니다.'));
+    try {
+      const r = await wa.paneSummary(session, window, pane, fresh);
+      if (gone) return;
+      if (r.none) { body.replaceChildren(el('p', 'muted', '이 칸에서 Claude의 대화 기록을 찾지 못했습니다.')); return; }
+      const parts = [];
+      if (r.status) parts.push(el('p', 'sum-status', r.status));
+      for (const [key, title] of [['done', '한 일'], ['todo', '남은 일'], ['mine', '내가 할 일']]) {
+        parts.push(el('h3', 'sum-head' + (key === 'mine' && r.mine.length ? ' mine' : ''), title));
+        if (!r[key].length) parts.push(el('p', 'muted', '없음'));
+        else { const ul = el('ul', 'sum-list'); for (const t of r[key]) ul.append(el('li', null, t)); parts.push(ul); }
+      }
+      parts.push(el('p', 'muted', `${historyWhen(r.at)}에 요약${r.cached ? ' (그 뒤로 대화가 없어 그대로 보여 줍니다)' : ''}`));
+      body.replaceChildren(...parts);
+    } catch (err) {
+      if (!gone) body.replaceChildren(el('p', 'ses-error', '요약하지 못했습니다: ' + errText(err)));
+    } finally { again.disabled = false; }
+  };
+  again.addEventListener('click', () => load(true));
+  bClose.focus();
+  load(false);
+}
+
 const AGENT_NAMES = { claude: 'Claude', codex: 'Codex' };
 function historyWhen(ms) {
   if (!ms) return '';
@@ -1909,7 +2243,7 @@ function historyBox(r) {
         const item = el('div', 'hist-item');
         const b = el('button', 'hist-copy', '복사');
         b.addEventListener('click', () => { wa.writeClipboard(p.text); flash('요청을 복사했습니다', 'info'); });
-        item.append(el('div', 'hist-head', historyWhen(p.ts)), b, el('div', 'hist-text', p.text));
+        item.append(el('div', 'hist-head', historyWhen(p.ts)), b, keepText(el('div', 'hist-text', p.text)));
         d.append(item);
       }
     };
@@ -1939,7 +2273,7 @@ function tempBadgeEl() {
   const lines = [`${x.name} (${x.host}) CPU 온도`];
   if (t) {
     lines.push(...t.sensors.map((y) => `${y.name}: ${y.c}°C`));
-    lines.push(`10초마다 갱신, 마지막 ${new Date(t.at).toLocaleTimeString('ko-KR', { hour12: false })}`);
+    lines.push(`10초마다 갱신, 마지막 ${new Date(t.at).toLocaleTimeString(WA_LOCALE, { hour12: false })}`);
   }
   if (x.note) lines.push('', x.note);
   lines.push('', '오른쪽 클릭: 다시 읽기, 끄기');
@@ -1974,7 +2308,7 @@ function renderToolBar() {
   bc.addEventListener('click', () => setBroadcast(!broadcast.on));
   const list = loadButtons();
   const btns = list.map((b, i) => {
-    const x = el('button', 'tb-btn', b.label);
+    const x = keepText(el('button', 'tb-btn', b.label));
     x.title = b.text + (b.enter ? '\n(끝에 Enter)' : '') + '\n오른쪽 클릭: 편집, 옮기기, 삭제';
     x.addEventListener('click', () => sendButton(b));
     x.addEventListener('contextmenu', (e) => {
@@ -2002,6 +2336,7 @@ function renderToolBar() {
     ['splitV', '상하 분할: 선택된 화면을 위·아래로 나눕니다 (단축키 Ctrl+b 다음 -)', () => splitPane('v')],
     ['paneClose', '분할 닫기: 선택된 화면을 닫습니다. 나눈 화면 사이는 마우스 클릭으로 옮기고 경계선을 끌어 크기를 바꿉니다', () => closePane()],
     ['history', '요청 기록: 선택된 화면의 Claude·Codex에게 한 요청을 봅니다. 같은 폴더의 이전 대화도 함께 보입니다', () => showHistory()],
+    ...(summaryTarget() ? [['summary', '남은 일 요약: 선택된 화면의 Claude가 한 일, 남은 일, 내가 할 일을 짧게 정리해 봅니다. Claude에게 입력하지 않습니다', () => { const x = summaryTarget(); if (x) showSummary(x.session, x.window, x.pane, x.label); }]] : []),
   ].map(([name, title, run]) => {
     const b = el('button', 'tb-pane');
     b.append(icon(name));
@@ -2640,7 +2975,7 @@ function rdpRow(s) {
   const tabs = rdpTabs.filter((t) => t.sid === s.id);
   const active = current && current.kind === 'rdp' && tabs.some((t) => t.tid === current.id);
   const hint = [tabs.length ? String(tabs.length) : '', rdpOpenIds.has(s.id) ? '외부 창' : ''].filter(Boolean).join(' · ');
-  const r = row('ses rdp' + (active ? ' active' : ''), [icon('screen'), el('span', 'name', s.name), hint ? el('span', 'hint', hint) : null],
+  const r = row('ses rdp' + (active ? ' active' : ''), [icon('screen'), keepText(el('span', 'name', s.name)), hint ? el('span', 'hint', hint) : null],
     () => openRdpTab(s.id), `RDP ${s.user ? s.user + '@' : ''}${s.host}:${s.port}${s.via ? ` · ${via ? via.name : '(없는 세션)'} 경유` : ''}${s.hasPassword ? ' · 비밀번호 저장됨' : ''}\n누르면 앱 안의 탭으로 엽니다 (열려 있으면 그 탭으로 갑니다). 오른쪽 클릭은 메뉴 (외부 창으로 열기 등)`);
   r.addEventListener('contextmenu', (e) => { e.preventDefault(); sessionMenu(e, s); });
   return r;
@@ -2650,7 +2985,7 @@ function rdpMenu(e, s) {
   showMenu(e, [
     { label: '앱 안에서 열기', run: () => openRdpTab(s.id), title: '열려 있는 탭이 있으면 그 탭으로 갑니다' },
     { label: '새 탭으로 하나 더 열기', run: () => openRdpTab(s.id, { fresh: true }) },
-    { label: '외부 창(mstsc)으로 열기', run: () => openRdp(s.id), title: 'Windows 원격 데스크톱 연결 창으로 엽니다 (드라이브·여러 모니터는 이쪽에서)' },
+    ...(IS_WINDOWS ? [{ label: '외부 창(mstsc)으로 열기', run: () => openRdp(s.id), title: 'Windows 원격 데스크톱 연결 창으로 엽니다 (드라이브·여러 모니터는 이쪽에서)' }] : []),
     ...(rdpOpenIds.has(s.id) ? [{ label: s.via ? '외부 창의 터널 닫기' : '외부 창 열림 표시 지우기', run: () => wa.rdpClose(s.id),
       title: s.via ? 'SSH 터널을 닫습니다. 열려 있는 원격 데스크톱 창은 연결이 끊깁니다' : '원격 데스크톱 창을 닫았는데 열림으로 보일 때' }] : []),
     { label: '편집', run: () => editRdp(s) },
@@ -2748,18 +3083,28 @@ function rdpPane(x) {
   // app's own keys (Ctrl+Shift+Up/Down between tabs, Ctrl+Shift+M for the side panel) stay the app's: taken here,
   // before it. The Ctrl and Shift already sent as down are let go on the remote side first (a key-up IronRDP
   // sends on while the screen still has the focus), or they would stay down there.
+  // A Mac's Cmd never reaches the remote side: IronRDP would send it as the Windows key (Cmd+C as Win+C, and a
+  // Cmd pressed alone opens the Start menu there). Cmd+… is the app's or nothing.
   const MODS = { ControlLeft: 'Control', ControlRight: 'Control', ShiftLeft: 'Shift', ShiftRight: 'Shift' };
+  const CMD = IS_MAC ? new Set(['MetaLeft', 'MetaRight']) : new Set();
   const down = new Set();
-  x.pane.addEventListener('keyup', (e) => down.delete(e.code), true);
+  x.pane.addEventListener('keyup', (e) => {
+    down.delete(e.code);
+    if (CMD.has(e.code) && x.el && e.target === x.el) e.stopPropagation();
+  }, true);
   // The same keys work while the tab is not connected (the focus on its message or a button).
   x.pane.addEventListener('keydown', (e) => {
     if (e.isComposing) return;
     const onScreen = !!x.el && e.target === x.el;
+    if (onScreen && CMD.has(e.code)) { e.stopPropagation(); return; }
     if (onScreen && MODS[e.code]) { down.add(e.code); return; }
-    const ctrl = e.ctrlKey && !e.altKey && !e.metaKey;
+    const ctrl = appMod(e);
     const tabKey = ctrl && e.shiftKey && (e.code === 'ArrowUp' || e.code === 'ArrowDown');
     const notesKey = ctrl && e.shiftKey && e.code === 'KeyM';
-    if (!tabKey && !notesKey) return;
+    if (!tabKey && !notesKey) {
+      if (onScreen && IS_MAC && e.metaKey) { e.preventDefault(); e.stopPropagation(); } // Cmd+… is not the remote's
+      return;
+    }
     e.preventDefault();
     e.stopPropagation();
     if (onScreen) for (const code of down) window.dispatchEvent(new KeyboardEvent('keyup', { code, key: MODS[code] }));
@@ -2844,7 +3189,7 @@ function loadIronRdp() {
         await rdp.init('OFF'); // the wasm, inlined in the module as a data: URL
         return rdp;
       } catch (err) {
-        throw new Error(`앱 안의 원격 데스크톱을 불러오지 못했습니다. 오른쪽 클릭 > 외부 창(mstsc)으로 열기를 쓰세요 (${errText(err)})`);
+        throw new Error(`앱 안의 원격 데스크톱을 불러오지 못했습니다.${IS_WINDOWS ? ' 오른쪽 클릭 > 외부 창(mstsc)으로 열기를 쓰세요' : ''} (${errText(err)})`);
       }
     })();
     ironRdp.catch(() => { ironRdp = null; });
@@ -3061,7 +3406,7 @@ function rdpTabButton(x, split) {
   const b = el('button', 'rdp' + (on ? ' on' : cellOf(tab) ? ' in-cell' : '') + (x.state === 'ended' ? ' ended' : ''));
   const s = sessions.find((y) => y.id === x.sid);
   b.title = `RDP ${s ? `${s.user ? s.user + '@' : ''}${s.host}:${s.port}` : x.name}` + (x.state === 'ended' ? ' · 연결 끊김' : x.state === 'connecting' ? ' · 연결하는 중' : '');
-  b.append(icon('screen'), el('span', 'label', x.name));
+  b.append(icon('screen'), keepText(el('span', 'label', x.name)));
   const close = el('span', 'x', '×');
   close.title = x.state === 'ended' ? '탭 닫기' : '연결을 끊고 탭 닫기';
   close.addEventListener('click', (e) => { e.stopPropagation(); askCloseRdp(x); });
@@ -3074,7 +3419,7 @@ function rdpTabButton(x, split) {
       ...(x.state === 'ended' ? [] : [{ label: '연결 끊기', run: () => disconnectRdp(x) }]),
       { label: '다시 연결', run: () => connectRdp(x) },
       { label: '새 탭으로 하나 더 열기', run: () => openRdpTab(x.sid, { fresh: true }) },
-      { label: '외부 창(mstsc)으로 열기', run: () => openRdp(x.sid) },
+      ...(IS_WINDOWS ? [{ label: '외부 창(mstsc)으로 열기', run: () => openRdp(x.sid) }] : []),
       { label: '탭 닫기', run: () => askCloseRdp(x) },
     ]);
   });
@@ -3189,6 +3534,8 @@ function editRdp(s) {
     'PC에서 이 서버의 RDP 포트에 바로 닿지 않을 때, 고른 SSH 세션의 서버를 거쳐 접속합니다(ssh -L). 그 서버에서 이 주소로 RDP 포트가 열려 있어야 합니다.');
   const size = field('외부 창 화면 (mstsc)', select(v.size || 'full', [['full', '전체 화면'], ['1920x1080', '창 1920×1080'], ['1600x900', '창 1600×900'], ['1366x768', '창 1366×768'], ['1280x720', '창 1280×720']]), 'wide');
   const multimon = check('모니터 여러 대 모두 쓰기 (외부 창을 전체 화면으로 열 때)', v.multimon);
+  // The external window (mstsc) is Windows only: its fields stay (the saved values kept) but hidden.
+  if (!IS_WINDOWS) for (const c of [size, multimon]) c.closest('label').hidden = true;
   const error = el('p', 'ses-error');
   const buttons = el('div', 'buttons');
   const bConnect = el('button', 'primary', '저장 후 접속');
@@ -3197,7 +3544,7 @@ function editRdp(s) {
   for (const b of [bConnect, bSave, bNo]) b.type = 'button';
   buttons.append(bConnect, bSave, bNo);
   box.append(el('h2', null, v.id ? 'RDP 세션 편집' : '새 RDP 세션'), form,
-    el('p', 'muted', '누르면 앱 안의 탭으로 엽니다. 복사·붙여넣기를 함께 씁니다.\n드라이브 공유나 여러 모니터는 오른쪽 클릭 > 외부 창(mstsc)으로 여세요.\n비밀번호는 이 PC에만 암호화해 저장하고, 비우면 접속할 때 묻습니다.'),
+    el('p', 'muted', `누르면 앱 안의 탭으로 엽니다. 복사·붙여넣기를 함께 씁니다.\n${IS_WINDOWS ? '드라이브 공유나 여러 모니터는 오른쪽 클릭 > 외부 창(mstsc)으로 여세요.\n' : ''}비밀번호는 이 PC에만 암호화해 저장하고, 비우면 접속할 때 묻습니다.`),
     error, buttons);
   back.appendChild(box);
   document.body.appendChild(back);
@@ -3450,7 +3797,7 @@ async function runMulti(st, cmd, targets) {
     const big = el('button', 'cmd-copy', '⤢');
     big.title = '크게 보기';
     const icopy = el('button', 'cmd-copy', '복사');
-    ihead.append(caret, el('span', 'dot'), el('span', 'multi-name', s.name), el('span', 'multi-target', sesTarget(s)), state, big, icopy);
+    ihead.append(caret, el('span', 'dot'), keepText(el('span', 'multi-name', s.name)), keepText(el('span', 'multi-target', sesTarget(s))), state, big, icopy);
     const pre = el('pre', 'cmd-text term-out multi-text');
     const item = el('div', 'multi-item st-wait');
     item.append(ihead, pre);
@@ -3471,7 +3818,8 @@ async function runMulti(st, cmd, targets) {
     renderBatchSum(b);
   });
   fold.addEventListener('click', () => {
-    const shut = fold.textContent === '모두 접기';
+    const shut = fold.dataset.shut !== '1'; // not read back from the text: an English screen shows other words
+    fold.dataset.shut = shut ? '1' : '';
     for (const it of b.items) { it.pre.hidden = shut; it.el.querySelector('.caret').textContent = shut ? '▸' : '▾'; it.el.classList.toggle('shut', shut); }
     fold.textContent = shut ? '모두 펼치기' : '모두 접기';
   });
@@ -3508,16 +3856,16 @@ async function runMulti(st, cmd, targets) {
       const r = await wa.sessionExec(it.s.id, it.id, cmd);
       const secs = ((Date.now() - t0) / 1000).toFixed(1);
       const notes = [r.truncated ? `출력이 ${fmtSize(r.bytes)}를 넘어 잘랐습니다` : '', r.gap ? '출력 일부가 빠졌을 수 있습니다' : ''].filter(Boolean);
-      if (r.error) { it.status = 'fail'; setItemState(it, 'error', '실패'); it.pre.append(el('span', 'cmd-err', r.error + '\n')); } else {
+      if (r.error) { it.status = 'fail'; setItemState(it, 'error', '실패'); it.pre.append(el('span', 'cmd-err', waTr(r.error) + '\n')); } else {
         it.status = r.code === 0 ? 'ok' : 'fail';
         setItemState(it, r.code === 0 ? 'ok' : 'error', `종료 코드 ${r.code == null ? '?' : r.code} · ${secs}초`);
       }
       if (notes.length) it.state.textContent += ' · ' + notes.join(', ');
-      if (!r.error && !it.pre.textContent) it.pre.append(el('span', 'cmd-none', '(출력 없음)'));
+      if (!r.error && !it.pre.textContent) it.pre.append(el('span', 'cmd-none', waTr('(출력 없음)')));
     } catch (err) {
       it.status = 'fail';
       setItemState(it, 'error', '실패');
-      it.pre.append(el('span', 'cmd-err', errText(err) + '\n'));
+      it.pre.append(el('span', 'cmd-err', waTr(errText(err)) + '\n'));
     } finally {
       clearInterval(tick);
       it.running = false;
@@ -3557,11 +3905,7 @@ function row(cls, parts, onClick, title) {
 
 const dot = (kind) => el('span', 'dot ' + (kind || ''));
 const badge = (text, kind) => (text ? el('span', 'badge' + (kind ? ' ' + kind : ''), text) : null);
-// A window's agent asks (a question or permission prompt, or an older hook that does not say) and nobody answered:
-// 응답 대기, the pulsing accent. Its last turn just ended (Stop) instead: 작업 종료, a quiet dot and badge.
-const askingOf = (w) => !!(w && w.awaiting && w.awaiting.event !== 'stop');
-const finishedOf = (w) => !!(w && (w.done || (w.awaiting && w.awaiting.event === 'stop')));
-const winDot = (w) => dot(w && w.waiting ? 'wait' : askingOf(w) ? 'attn' : finishedOf(w) ? 'done' : w && w.claude ? 'claude' : '');
+const winDot = (w) => dot(winState(w)); // winState: renderer/common.js
 const winBadge = (w) => (w.waiting ? badge('대기') : w.done ? badge('종료', 'done') : null);
 
 // Line icons (inline SVG in currentColor) so project, window and worktree rows read apart at a glance.
@@ -3578,6 +3922,7 @@ const ICONS = {
   splitV: 'M1.5 2.5h13v11h-13zM1.5 8h13', // top/bottom
   paneClose: 'M1.5 2.5h13v11h-13zM5.5 5.5l5 5M10.5 5.5l-5 5',
   history: 'M2.3 5.2A6 6 0 1 1 2 8M2 2.5v3h3M8 5v3.2l2.2 1.3', // 요청 기록: a clock turning back
+  summary: 'M2.5 2.5h11v11h-11zM5 5.5h6M5 8h6M5 10.5h3.5', // 남은 일 요약: a page of lines
   download: 'M8 2v8M4.5 6.5 8 10l3.5-3.5M2.5 13.5h11', // 파일 주고받기: get the chosen files
   refresh: 'M13.5 8a5.5 5.5 0 1 1-1.6-3.9M12 1.5v2.8H9.2',
   trash: 'M2.5 4h11M6 4V2.5h4V4M4 4l.7 9.5h6.6L12 4M6.8 6.5v4.5M9.2 6.5v4.5',
@@ -3767,8 +4112,11 @@ function dragWindowRow(r, p, w) {
   });
 }
 function windowMenu(e, p, w) {
+  const sp = summaryPane(w);
   const items = [
+    ...(sp ? [{ label: '남은 일 요약', run: () => showSummary(p.session, w.index, sp, w.name), title: '이 창의 Claude가 한 일, 남은 일, 내가 할 일을 짧게 정리해 봅니다. Claude에게 입력하지 않습니다' }] : []),
     { label: '이름 변경…', run: () => renameWindowDialog(p, w), title: '서버의 창 이름을 바꿉니다' },
+    ...((w.agents || []).length === 1 ? [{ label: '이 AI 이름 바꾸기…', run: () => renamePaneDialog(p, w, w.agents[0].pane, w.agents[0].kind === 'codex' ? 'Codex' : 'Claude'), title: '이 창의 AI에 이름을 붙입니다. 폰에도 같은 이름으로 보입니다' }] : []),
     { label: '색상 변경…', run: () => colorPicker(e, listColor(winColors, winKey(w)), (id) => { winColors = setListColor(winColors, winKey(w), id); save('wa.winColors', winColors); render(); }) },
     { label: '창 닫기…', sep: true, run: () => killWindowDialog(p, w), title: '이 창과 그 안에서 돌던 작업을 끝냅니다' },
   ];
@@ -3780,6 +4128,15 @@ async function renameWindowDialog(p, w) {
     fields: [{ label: '이름', ph: w.name, value: w.name }], enable: ([v]) => !!v.trim(),
     submit: ([v]) => wa.renameWindow(p.session, w.id, v) });
   if (r) flash('창 이름을 바꿨습니다', 'info');
+}
+// 이 AI 이름 바꾸기: the name of one agent pane (lib/remote.js paneName), kept on the server, so the phone shows it
+// too; empty goes back to `num` ("Claude 2").
+async function renamePaneDialog(p, w, pane, num) {
+  const a = (w.agents || []).find((x) => x.pane === pane);
+  const r = await formDialog({ title: '이 AI 이름 바꾸기', okText: '바꾸기', note: `${projLabel(p)}의 창 #${w.index} · ${num}. 비우면 원래 이름으로 돌아갑니다`,
+    fields: [{ label: '이름 (30자까지)', ph: num, value: (a && a.name) || '' }], enable: ([v]) => Array.from(v.trim()).length <= 30,
+    submit: ([v]) => wa.paneName(p.session, w.index, pane, v) });
+  if (r) flash('이름을 바꿨습니다', 'info');
 }
 async function killWindowDialog(p, w) {
   const busy = [w.claude && 'Claude', w.codex && 'Codex'].filter(Boolean);
@@ -3896,7 +4253,7 @@ function renderProject(p) {
   const head = row('head' + (waiting ? ' wait' : ''), [
     el('span', 'caret', open ? '▾' : '▸'),
     icon(open ? 'folderOpen' : 'folder'),
-    el('span', 'name', projLabel(p)),
+    keepText(el('span', 'name', projLabel(p))),
     claude ? el('span', 'count', String(claude)) : null,
     waiting ? badge('대기') : finished && p.windows.some((w) => w.done) ? badge('종료', 'done') : null,
     !open && (attn || finished) ? dot(attn ? 'attn' : 'done') : null,
@@ -3926,8 +4283,9 @@ function renderProject(p) {
     const wr = row((active ? 'win active' : cellOf(tab) ? 'win in-cell' : 'win') + (askingOf(w) ? ' attn' : ''), [
       winDot(w),
       icon('term'),
-      el('span', 'name', w.name),
+      keepText(el('span', 'name', w.name)),
       winBadge(w),
+      (w.agents || []).length === 1 && w.agents[0].name ? el('span', 'hint', w.agents[0].name) : null, // its one AI's name
       login ? el('span', 'hint login', login) : null,
       el('span', 'hint idx', `#${w.index}`),
     ], () => selectWindow(p.session, w.index), windowTitle(w) || (w.claude ? 'claude 실행 중' : `#${w.index}`));
@@ -3936,6 +4294,19 @@ function renderProject(p) {
     wr.addEventListener('contextmenu', (e) => { e.preventDefault(); e.stopPropagation(); windowMenu(e, p, w); });
     dragWindowRow(wr, p, w);
     ul.appendChild(wr);
+    // Several agents in the window (split panes): a row each, as on the phone; a click goes to that pane.
+    for (const x of agentPaneRows(w)) {
+      ul.appendChild(row('agent-pane' + (x.state === 'attn' ? ' attn' : ''), [dot(x.state), keepText(el('span', 'name', x.label))],
+        () => selectAgentPane(p.session, w.index, x.pane), x.title));
+      const claude = (w.agents || []).some((a) => a.pane === x.pane && a.kind === 'claude');
+      ul.lastChild.addEventListener('contextmenu', (e) => {
+        e.preventDefault(); e.stopPropagation();
+        showMenu(e, [
+          ...(claude ? [{ label: '남은 일 요약', run: () => showSummary(p.session, w.index, x.pane, `${w.name} · ${x.label}`), title: '이 칸의 Claude가 한 일, 남은 일, 내가 할 일을 짧게 정리해 봅니다' }] : []),
+          { label: '이 AI 이름 바꾸기…', run: () => renamePaneDialog(p, w, x.pane, x.num), title: '이 칸의 AI에 이름을 붙입니다. 폰에도 같은 이름으로 보입니다' },
+        ]);
+      });
+    }
   }
   if (p.worktrees.length) {
     const wtOpen = expandedWt.has(p.key);
@@ -3944,7 +4315,7 @@ function renderProject(p) {
     if (wtOpen) {
       for (const wt of p.worktrees) {
         ul.appendChild(row('wt', [
-          el('span', 'name', wt.label),
+          keepText(el('span', 'name', wt.label)),
           wt.window != null ? el('span', 'hint', `#${wt.window}`) : null,
         ], () => openWorktree(wt.dir), wt.window != null ? `${wt.dir} (창 #${wt.window})` : `${wt.dir}: 누르면 셸 창을 엽니다`));
         ul.lastChild.addEventListener('contextmenu', (e) => { e.preventDefault(); agentMenu(e, p, wt); });
@@ -3972,7 +4343,7 @@ function renderWaiting() {
   $('waiting-count').textContent = String(list.length);
   $('waiting').replaceChildren(...list.map(({ p, w, text, whole }) => {
     const name = el('span', 'name');
-    name.append(el('span', 'wp', p.name), whole ? '' : ` · ${w.name}`);
+    keepText(name).append(el('span', 'wp', p.name), whole ? '' : ` · ${w.name}`);
     const active = !whole && same(current, { kind: 'window', session: p.session, window: w.index });
     return row('wait-item' + (active ? ' active' : '') + (w ? '' : ' none'), [
       dot('wait'),
@@ -4106,13 +4477,13 @@ function render() {
       ...(deployShown || mrSt.connected ? [['mr', row(on('mr'), [el('span', 'name', '내 MR'), mrSt.unseen ? el('span', 'count', String(mrSt.unseen)) : null], () => openMr(),
         '내가 올린 MR과 병합 뒤 파이프라인 (읽기 전용). 끝나면 알림')]] : []),
       ...(server ? [['alerts', row(on('alerts'), [el('span', 'name', '알림 기록'), alertsUnread ? el('span', 'count', String(alertsUnread)) : null], () => openAlerts(),
-        '최근 알림: AI 응답 대기와 확인 요청, 파이프라인 결과 (Ctrl+Shift+U: 다음 대기 창)')]] : []),
+        `최근 알림: AI 응답 대기와 확인 요청, 파이프라인 결과 (${keyLabel('Shift+U')}: 다음 대기 창)`)]] : []),
       ['multi', row(on('multi'), [el('span', 'name', '일괄 명령')], () => openMulti(), '체크한 여러 SSH 세션에 같은 명령을 보내고 서버마다 결과를 봅니다')],
       ...(load('wa.toolBar', true) ? [] : [['toolbar', row('', [el('span', 'name', '버튼 바 보이기')], () => setToolBar(true), '자주 쓰는 명령 버튼과 동시 입력')]]),
       ...(server ? [['docs', row(on('docs'), [el('span', 'name', 'MD 편집/조회')], () => openDocs(), '서버의 마크다운 파일 편집과 미리보기')]] : []),
-      ...webLinks.map((l) => ['web:' + l.url, row('', [el('span', 'name', l.label)], () => wa.openWeb(l.url).catch((err) => flash(errText(err))),
+      ...webLinks.map((l) => ['web:' + l.url, row('', [keepText(el('span', 'name', l.label))], () => wa.openWeb(l.url).catch((err) => flash(errText(err))),
         `${l.url}\n새 창에서 엽니다. 처음 한 번 로그인하면 다음에도 유지됩니다 (F5 새로고침, Alt+← 뒤로)`)]),
-      ['notes', row(on('notes'), [el('span', 'name', '메모')], () => openNotes(), '메모 (Ctrl+Shift+M)')],
+      ['notes', row(on('notes'), [el('span', 'name', '메모')], () => openNotes(), `메모 (${keyLabel('Shift+M')})`)],
       ['todo', row(on('todo'), [el('span', 'name', '할 일')], () => openTodo(), '할 일 목록: 공통과 프로젝트별')],
       ...(mode === 'tmux' ? [['chat', row(on('chat'), [el('span', 'name', '채팅'), chatUnread ? el('span', 'count', String(chatUnread)) : null], () => openChat(), '이 서버의 work-all 사용자끼리')]] : []),
       ...(server ? [['passwd', row('', [el('span', 'name', '비밀번호 변경')], () => changePasswordDialog(), '작업 서버 계정의 비밀번호를 바꿉니다')],
@@ -4456,6 +4827,11 @@ async function main() {
   wa.onSetupKeyDone((r) => { if (keyDone) keyDone(r); });
   const info = await wa.init();
   appEdition = info.edition === 'internal' ? 'internal' : 'external';
+  // index.html's fixed key hints: Cmd on a Mac.
+  if (IS_MAC) for (const n of [$('notes-close'), ...document.querySelector('footer').childNodes]) {
+    if (n.nodeType === Node.TEXT_NODE) n.textContent = n.textContent.replace(/Ctrl\+/g, '⌘');
+    else if (n.title) n.title = n.title.replace(/Ctrl\+/g, '⌘');
+  }
   if (info.setup) { if (appEdition === 'internal') internalSetupScreen(info); else setupScreen(info.defaults); wa.shown(); return; }
   if (info.error) {
     wa.shown();
@@ -4555,7 +4931,7 @@ async function main() {
   if (mode === 'ssh') { // no tmux tree, status or notifications in this mode
     sessionsLoaded.finally(() => wa.shown());
     loaded = true;
-    placeholder('왼쪽 SSH 세션에서 접속할 서버를 고르세요.\n+로 세션을 추가하거나 MobaXterm 세션을 가져올 수 있습니다.', false);
+    placeholder(`왼쪽 SSH 세션에서 접속할 서버를 고르세요.\n+로 세션을 추가${IS_WINDOWS ? '하거나 MobaXterm 세션을 가져올 수 있습니다' : '하세요'}.`, false);
     render();
     return;
   }
@@ -4592,7 +4968,7 @@ const SETUP_ERRORS = {
   noauth: '서버가 이 계정의 비밀번호 로그인을 허용하지 않습니다. 관리자에게 키 등록을 요청하세요.',
   keyrefused: 'SSH 키를 등록했지만 서버가 여전히 키를 거부합니다. 키 파일(암호가 걸린 키인지)과 서버의 ~/.ssh 권한을 확인하세요.',
   remote: '서버에 로그인했지만 키를 등록하지 못했습니다. 서버의 ~/.ssh/authorized_keys 권한을 확인하세요.',
-  hostkey: '서버의 호스트 키가 바뀌었거나 확인할 수 없습니다. %USERPROFILE%\\.ssh\\known_hosts에서 그 서버 줄을 지우세요.',
+  hostkey: `서버의 호스트 키가 바뀌었거나 확인할 수 없습니다. ${SSH_DIR}known_hosts에서 그 서버 줄을 지우세요.`,
   unreachable: '서버에 접속할 수 없습니다. 주소, 포트, 네트워크(VPN)를 확인하세요.',
   nossh: 'OpenSSH 클라이언트가 없습니다. 설정 > 앱 > 선택적 기능에서 OpenSSH 클라이언트를 추가하세요.',
   expired: '서버 계정의 비밀번호를 먼저 바꿔야 합니다. 새 비밀번호를 정하는 창에서 바꾼 뒤 다시 [연결 테스트]를 누르세요.',
@@ -4610,6 +4986,38 @@ function field(label, name, value, placeholderText, type = 'text') {
   input.spellcheck = false;
   wrap.appendChild(input);
   return wrap;
+}
+
+// 언어 (lib/lang.js): saved on change, used from the next start. The language names stay in their own
+// language, so a person who landed in the wrong one still finds theirs.
+async function languageCard() {
+  const cur = await wa.language().catch(() => ({ pref: 'auto', lang: WA_LANG }));
+  const form = el('form', 'grid');
+  const f = el('label', 'field');
+  const sel = el('select');
+  for (const [v, t] of [['auto', '자동 (시스템 언어를 따름)'], ['ko', '한국어'], ['en', 'English']]) {
+    const o = el('option', null, t);
+    o.value = v;
+    if (v !== 'auto') o.setAttribute('translate', 'no');
+    sel.appendChild(o);
+  }
+  sel.value = cur.pref || 'auto';
+  f.append(el('span', null, '화면 언어'), sel);
+  form.append(f);
+  const note = el('p', 'muted', '');
+  const row = el('div', 'buttons');
+  const restart = el('button', 'primary', '지금 다시 시작');
+  restart.hidden = true;
+  restart.addEventListener('click', (e) => { e.preventDefault(); wa.relaunch(); });
+  row.append(restart);
+  sel.addEventListener('change', async () => {
+    try {
+      const r = await wa.setLanguage(sel.value);
+      note.textContent = r.changed ? '다시 시작하면 바뀝니다.' : '저장했습니다.';
+      restart.hidden = !r.changed;
+    } catch (err) { note.textContent = '저장하지 못했습니다: ' + errText(err); }
+  });
+  return card('언어 · Language', form, note, row);
 }
 
 function check(label, name, checked) {
@@ -5025,7 +5433,7 @@ function requestFormScreen(info) {
 function requestWaitScreen(info, req) {
   clearInterval(requestPoll);
   if (req.state === 'rejected') { requestRejectedScreen(info, req, req.reason); return; }
-  const at = req.at ? new Date(req.at).toLocaleString('ko-KR', { dateStyle: 'medium', timeStyle: 'short' }) : '';
+  const at = req.at ? new Date(req.at).toLocaleString(WA_LOCALE, { dateStyle: 'medium', timeStyle: 'short' }) : '';
   const page = onboardPage('승인 대기 중', '관리자가 요청을 확인하고 있습니다. 승인되면 자동으로 시작합니다. 이 창을 닫았다가 다시 열어도 이어서 기다립니다.');
   const who = el('p', null);
   who.append(el('strong', null, `${req.name} (${req.user})`), el('span', 'muted', at ? ` · ${at}에 요청` : ''));
@@ -5067,7 +5475,7 @@ function requestWaitScreen(info, req) {
         return; // finishSetup reloads the window
       }
       status.className = 'result busy';
-      status.textContent = `아직 승인을 기다리고 있습니다 · ${new Date().toLocaleTimeString('ko-KR', { timeStyle: 'short' })}에 확인`;
+      status.textContent = `아직 승인을 기다리고 있습니다 · ${new Date().toLocaleTimeString(WA_LOCALE, { timeStyle: 'short' })}에 확인`;
     } catch (err) {
       status.className = 'result error';
       status.textContent = '확인하지 못했습니다: ' + errText(err) + '\n30초 뒤 다시 확인합니다.';
@@ -5412,7 +5820,7 @@ function adminCard(serverHost) {
       const badges = ROLE_GROUPS.filter(([g]) => a.groups.includes(g));
       if (badges.length) for (const [, label] of badges) roles.appendChild(el('span', 'acc-badge', label));
       else roles.appendChild(el('span', 'muted', '일반'));
-      tr.append(el('td', 'acc-name', a.name), roles,
+      tr.append(keepText(el('td', 'acc-name', a.name)), roles,
         el('td', a.status === 'locked' ? 'warn' : a.protected || !a.status ? 'muted' : null, statusText(a)));
       const td = el('td', 'acc-actions');
       if (!a.protected) {
@@ -5447,7 +5855,7 @@ function adminCard(serverHost) {
   }
   // 요청: pending requests with 승인 / 반려, then the ones decided in the last 30 days. An approved account gets the
   // password its person chose (wa-account approve); a reason given on 반려 shows on that person's screen.
-  const when = (sec) => (sec ? new Date(sec * 1000).toLocaleString('ko-KR', { dateStyle: 'short', timeStyle: 'short' }) : '');
+  const when = (sec) => (sec ? new Date(sec * 1000).toLocaleString(WA_LOCALE, { dateStyle: 'short', timeStyle: 'short' }) : '');
   const reloadRequests = async () => { const r = await wa.accountRequests(); if (r.admin) showRequests(r.requests); };
   function showRequests(list) {
     const pending = list.filter((x) => x.state === 'pending');
@@ -5590,7 +5998,7 @@ async function openSettings(focus) {
     check('서버 모니터링', 'tabBtop', tabs.btop !== false),
     check('시작할 때 서버 모니터링 창 열기', 'btopAtStart', p.btopAtStart !== false),
     check('내 PC 터미널', 'tabLocal', tabs.local !== false),
-    check('Windows 알림', 'notify', !p.notify || p.notify.enabled !== false),
+    check('알림', 'notify', !p.notify || p.notify.enabled !== false),
     check('내 MR 파이프라인이 끝나면 알림', 'mrAlerts', !s.ui || s.ui.mrAlerts !== false),
   );
   page.appendChild(serverCard(card('도구와 알림', opts)));
@@ -5613,7 +6021,10 @@ async function openSettings(focus) {
       + '답변 중이거나 질문·권한 확인 중에는 하지 않습니다. 같은 대화는 15분에 한 번만, 지금 보고 있는 창은 건너뜁니다.'))));
   const memCard = memGuardSettingsCard(s.ui && s.ui.memGuard); // renderer/memguard.js
   page.appendChild(serverCard(memCard.el));
-  if (mode === 'tmux' && PHONE_READY) page.appendChild(serverCard(phoneSettingsCard())); // renderer/phone.js: 폰 연결
+  if (mode === 'tmux' && PHONE_READY) { // renderer/phone.js: 폰 연결, and under it Tailscale 준비
+    page.appendChild(serverCard(phoneSettingsCard()));
+    page.appendChild(serverCard(tailscaleGuideCard()));
+  }
 
   const term = el('form', 'grid');
   const themeField = el('label', 'field');
@@ -5637,6 +6048,7 @@ async function openSettings(focus) {
   drawPreview();
   page.appendChild(card('터미널', term, preview));
   page.appendChild(awakeSettingsCard()); // renderer/awake.js, saved on change
+  page.appendChild(await languageCard());
   page.appendChild(serverCard(agentChatSettingsCard())); // 화면 방식: 터미널 / 대화형 (renderer/agentchat.js)
 
   // 정식 (GitHub) for everyone; 개발 (the work server's release folders) only in the tmux mode.
@@ -5654,7 +6066,10 @@ async function openSettings(focus) {
   const upd = el('form', 'grid');
   upd.append(field('릴리스 경로 (서버)', 'updatePath', (p.update || {}).path, s.defaultRelease));
   const updChecks = el('form', 'checks');
-  updChecks.append(check('시작할 때 자동 업데이트', 'autoUpdate', s.autoUpdate));
+  updChecks.append(check('시작할 때 자동 업데이트', 'autoUpdate', s.autoUpdate),
+    check('사용 중 자동 업데이트', 'updateWhileRunning', !!(s.ui && s.ui.updateWhileRunning)));
+  const updWhileNote = more('사용 중 자동 업데이트: 새 버전을 미리 받아 두고, 3분 동안 PC를 쓰지 않을 때 30초 알림 뒤 다시 시작합니다.\n'
+    + '내 PC 터미널, SSH 탭, 원격 데스크톱, 파일 전송, 배포, 저장하지 않은 MD 편집이 있으면 기다립니다. 서버의 tmux 창은 그대로 남습니다.');
   const lastLine = el('p', 'muted', lastCheckText(s.lastCheck));
   const bUpdate = el('button', null, '지금 확인');
   const bChanges = el('button', null, '업데이트 내역');
@@ -5664,7 +6079,7 @@ async function openSettings(focus) {
   updRow.append(bUpdate, bChanges);
   const updAdvanced = el('details', 'advanced');
   updAdvanced.append(el('summary', null, '릴리스 경로'), upd);
-  page.appendChild(card('업데이트', chanForm, chanNote, updChecks, updAdvanced, lastLine, updRow, updResult));
+  page.appendChild(card('업데이트', chanForm, chanNote, updChecks, updWhileNote, updAdvanced, lastLine, updRow, updResult));
 
   const registry = await registryCards();
   page.appendChild(serverCard(registry));
@@ -5746,7 +6161,7 @@ async function openSettings(focus) {
       memCard.fill(r.ui.memGuard); // the stored (normalized) thresholds
       tools = r.tools;
       render();
-      sayState(`저장됨 ${new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit', hour12: false })}`, 'ok');
+      sayState(`저장됨 ${new Date().toLocaleTimeString(WA_LOCALE, { hour: '2-digit', minute: '2-digit', hour12: false })}`, 'ok');
     } catch (err) {
       sayState('저장하지 못했습니다: ' + errText(err), 'error');
     } finally {
@@ -5926,7 +6341,7 @@ async function openFiles() {
   head.append(el('h1', null, '파일 주고받기'));
   page.appendChild(head);
 
-  const zone = el('div', 'dropzone', `여기에 파일이나 폴더를 끌어다 놓으세요\n이미지는 ~/${folderNames.images}, 그 밖의 파일과 폴더는 ~/${folderNames.inbox}로 갑니다.\n터미널에 놓거나 터미널에서 Ctrl+V로 이미지를 붙이면 서버 경로를 입력줄에 넣습니다.`);
+  const zone = el('div', 'dropzone', `여기에 파일이나 폴더를 끌어다 놓으세요\n이미지는 ~/${folderNames.images}, 그 밖의 파일과 폴더는 ~/${folderNames.inbox}로 갑니다.\n터미널에 놓거나 터미널에서 ${keyLabel('V')}로 이미지를 붙이면 서버 경로를 입력줄에 넣습니다.`);
   const pickRow = el('div', 'buttons');
   const bFiles = el('button', null, '파일 선택');
   const bDirs = el('button', null, '폴더 선택');
@@ -5953,7 +6368,7 @@ async function openFiles() {
   const findRow = el('div', 'buttons find-row');
   const search = el('input', 'search');
   search.type = 'search';
-  search.placeholder = '파일명 검색 (Ctrl+F)';
+  search.placeholder = `파일명 검색 (${keyLabel('F')})`;
   search.spellcheck = false;
   const findCount = el('span', 'muted');
   findRow.append(search, findCount);
@@ -6070,7 +6485,7 @@ async function openFiles() {
         box.disabled = f.dir;
         const td0 = el('td');
         td0.appendChild(box);
-        tr.append(td0, el('td', 'name', f.dir ? f.name + '/' : f.name), ...(myArea === 'shared' ? [el('td', null, f.owner)] : []),
+        tr.append(td0, keepText(el('td', 'name', f.dir ? f.name + '/' : f.name)), ...(myArea === 'shared' ? [el('td', null, f.owner)] : []),
           el('td', 'num', f.dir ? '폴더' : fmtSize(f.size)), el('td', 'num', fmtTime(f.mtime)));
         if (!f.dir) tr.addEventListener('click', (e) => { if (e.target !== box) box.checked = !box.checked; });
         table.appendChild(tr);
@@ -6375,7 +6790,7 @@ async function openDeploy() {
     list.replaceChildren(...sorted.map((r) => {
       const [cls, text] = badgeFor(r);
       const li = el('li', r.name === selected ? 'active' : '');
-      li.append(el('span', 'name', r.name), el('span', 'pill ' + cls, text));
+      li.append(keepText(el('span', 'name', r.name)), el('span', 'pill ' + cls, text));
       li.title = r.problems.join('\n');
       li.addEventListener('click', () => {
         selected = r.name;
@@ -6514,7 +6929,7 @@ async function openDeploy() {
     const list = el('ul', 'run-jobs');
     for (const j of run.jobs || []) {
       const li = el('li', 'st-' + j.status);
-      li.append(el('span', 'name', j.name), el('span', 'pill', STATUS_LABEL[j.status] || j.status));
+      li.append(keepText(el('span', 'name', j.name)), el('span', 'pill', STATUS_LABEL[j.status] || j.status));
       if (j.web_url) { li.title = '두 번 클릭하면 GitLab에서 엽니다'; li.addEventListener('dblclick', () => wa.openUrl(j.web_url)); }
       list.appendChild(li);
     }
@@ -6747,7 +7162,7 @@ function showChanges(title, items, lead, tail) {
     const [kindText, kindClass] = CHANGE_KINDS[c.kind] || [c.kind, 'perf'];
     const li = el('li');
     const head = el('div', 'change-head');
-    head.append(el('span', 'change-kind kind-' + kindClass, kindText), el('span', 'change-title', c.title));
+    head.append(el('span', 'change-kind kind-' + kindClass, kindText), keepText(el('span', 'change-title', c.title)));
     li.appendChild(head);
     if (c.more) li.appendChild(el('div', 'change-more', c.more));
     list.appendChild(li);
@@ -6787,6 +7202,8 @@ function setupUpdateButton() {
   v.addEventListener('contextmenu', (e) => { e.preventDefault(); showMenu(e, [{ label: '업데이트 내역', run: openChanges }, { label: '새 버전 확인', run: check }]); });
   wa.onUpdateAvailable(showFor);
   wa.updateStatus().then((s) => showFor(s.available));
+  wa.onAutoUpdatePrompt(autoUpdatePrompt);
+  wa.onAutoUpdateClose(closeAutoBox);
   wa.onUpdateProgress((p) => {
     if (busy) working(p.step === 'download' ? `받는 중 ${Math.round((p.n / (p.total || 1)) * 100)}%` : p.step === 'install' ? '설치 중' : '확인 중');
   });
@@ -6971,7 +7388,7 @@ function setupNotes() {
   $('notes-close').addEventListener('click', () => showSubPanel(false));
   // Ctrl+W closes the tool tab in front (the local terminal closes its own in keyHandler).
   panel.addEventListener('keydown', (e) => {
-    if (!e.ctrlKey || e.shiftKey || e.altKey || e.metaKey || e.code !== 'KeyW' || e.isComposing || e.defaultPrevented) return;
+    if (!appMod(e) || e.shiftKey || e.code !== 'KeyW' || e.isComposing || e.defaultPrevented) return;
     if (!sub.active || SELF_SIZED.has(sub.active)) return;
     e.preventDefault();
     askCloseSub(sub.active);
@@ -6986,7 +7403,7 @@ function setupNotes() {
   // any tool of the side panel, or with the focus on no field, it closes the open panel whichever tab is in
   // front, and opens the notes when the panel is closed.
   document.addEventListener('keydown', (e) => {
-    if (!e.ctrlKey || !e.shiftKey || e.altKey || e.metaKey || e.code !== 'KeyM' || e.isComposing || e.defaultPrevented) return;
+    if (!appMod(e) || !e.shiftKey || e.code !== 'KeyM' || e.isComposing || e.defaultPrevented) return;
     e.preventDefault();
     toggleNotes($('notes').hidden ? undefined : false);
   });
@@ -7334,7 +7751,7 @@ async function openWifiMenu(e, alias) {
       const b = el('button', `wifi-item${p.current ? ' current' : ''}${!p.current && !p.inRange && !data.location ? ' far' : ''}`);
       const meta = p.current ? '연결됨' : wifiBusy && wifiBusy.name === p.name && wifiBusy.iface === p.iface ? '연결 중…'
         : data.location || !p.inRange ? '' : p.signal == null ? '' : `${p.signal}%`;
-      b.append(el('span', 'wifi-mark', p.current ? '✓' : ''), el('span', 'wifi-name', p.name), el('span', 'wifi-meta', [meta, multi && p.iface].filter(Boolean).join(' · ')));
+      b.append(el('span', 'wifi-mark', p.current ? '✓' : ''), keepText(el('span', 'wifi-name', p.name)), el('span', 'wifi-meta', [meta, multi && p.iface].filter(Boolean).join(' · ')));
       b.title = p.current ? `지금 연결된 네트워크입니다${p.iface ? ` (${p.iface})` : ''}` : `${p.name}에 연결합니다${p.iface ? ` (${p.iface})` : ''}`;
       b.disabled = p.current || !!wifiBusy;
       b.addEventListener('click', () => choose(p));
@@ -7819,7 +8236,7 @@ function loginDialog(kind, agentId, opts, done) {
   step1.hidden = true;
   const step2 = el('form', 'login-step');
   const codeInput = el('input');
-  codeInput.placeholder = '여기에 코드를 붙여 넣기 (Ctrl+V)';
+  codeInput.placeholder = `여기에 코드를 붙여 넣기 (${keyLabel('V')})`;
   codeInput.spellcheck = false;
   codeInput.autocomplete = 'off';
   const send = el('button', 'primary', '확인');
@@ -8108,6 +8525,7 @@ async function openDocs(initialFile) {
   const close = pageCloser(view.page);
   sub.open.get('docs').onClose = () => { if (view.dirty()) flash(`${view.file()}에 저장하지 않은 내용을 버렸습니다`); };
   sub.open.get('docs').canClose = view.confirmLeave;
+  sub.open.get('docs').unsaved = view.dirty; // 사용 중 자동 업데이트 waits while it has unsaved text
   view.bClose.addEventListener('click', async () => { if (await view.confirmLeave()) close(); });
   view.start(initialFile);
 }
@@ -8127,7 +8545,7 @@ function todoDayLabel(t, now = Date.now()) {
   if (todoDay(t) === todoDay(now)) return '오늘';
   if (todoDay(t) === todoDay(yesterday)) return '어제';
   const d = new Date(t);
-  const md = `${d.getMonth() + 1}월 ${d.getDate()}일 (${'일월화수목금토'[d.getDay()]})`;
+  const md = `${d.getMonth() + 1}월 ${d.getDate()}일 (${weekday(d)})`;
   return d.getFullYear() === new Date(now).getFullYear() ? md : `${d.getFullYear()}년 ${md}`;
 }
 
@@ -8185,7 +8603,8 @@ function todoMarked(s, words) {
 
 // 도구 > tmux 단축키: a side tab of help that follows the server's /etc/tmux.conf (prefix Ctrl+b, base-index 1,
 // mouse on, vi copy keys, | - c in the current folder, h j k l, T, r) and tmux 3.4's defaults, then what
-// work-all itself does with the mouse and keys (renderer.js keyHandler, isAppMouse, copy on select).
+// work-all itself does with the mouse and keys (renderer.js keyHandler, isAppMouse,
+// setupDragSelect, copy on select).
 const TMUX_HELP = [
   ['기본', '접두키(prefix)는 Ctrl+b입니다. Ctrl+b를 눌렀다 떼고 다음 키를 누릅니다.', [
     ['prefix ?', '모든 단축키 목록', '여기 없는 키를 찾을 때(q로 닫음)'],
@@ -8216,7 +8635,8 @@ const TMUX_HELP = [
     ['/ ?', '(복사 모드) 아래로 / 위로 찾기', 'n으로 다음 찾기'],
     ['q', '복사 모드 나가기', ''],
     ['prefix ]', 'tmux 버퍼 붙여넣기', 'tmux 안에서 복사한 것을 넣을 때'],
-    ['마우스로 끌기', 'tmux가 선택하고 놓으면 PC 클립보드로 복사', 'tmux가 클립보드로 보내 줍니다(set-clipboard)'],
+    ['마우스로 끌기', '셸 화면: tmux가 선택하고 놓으면 PC 클립보드로 복사', 'tmux가 클립보드로 보내 줍니다(set-clipboard)'],
+    ['마우스로 끌기(Claude 전체 화면)', '앱이 그 화면 안에서만 선택하고 놓으면 PC 클립보드로 복사', 'Claude가 화면을 다시 그려도 끊기지 않습니다. 옆 화면 글자는 들어가지 않습니다'],
   ]],
   ['세션', '사이드바의 프로젝트와 작업 공간마다 tmux 세션이 하나씩 있습니다.', [
     ['prefix s', '세션 목록에서 고르기', ''],
@@ -8226,13 +8646,13 @@ const TMUX_HELP = [
   ]],
   ['work-all 전용', '앱이 먼저 받는 키와 마우스 동작입니다.', [
     ['오른쪽 클릭', '붙여넣기, 선택한 글이 있으면 복사', '서버로는 보내지 않습니다(그래서 tmux의 화면 메뉴는 이 앱에서 열리지 않습니다)'],
-    ['Ctrl+V', '붙여넣기', '클립보드에 스크린샷만 있으면 서버로 올리고 그 경로를 넣습니다'],
+    [keyLabel('V'), '붙여넣기', '클립보드에 스크린샷만 있으면 서버로 올리고 그 경로를 넣습니다'],
     ['Shift+끌기', '앱에서 글자 선택(놓으면 PC 클립보드로 복사)', '서버의 프로그램이 마우스를 쓸 때도 됩니다'],
-    ['Ctrl+C', '선택한 글이 있으면 복사', '선택이 없으면 그대로 Ctrl+C(중단)'],
+    [keyLabel('C'), '선택한 글이 있으면 복사', IS_MAC ? 'Ctrl+C는 늘 서버로 갑니다(중단)' : '선택이 없으면 그대로 Ctrl+C(중단)'],
     ['Shift+Enter', 'Claude·Codex 입력창에서 줄바꿈', '셸에서는 Enter처럼 실행됩니다'],
-    ['Ctrl+W', '탭 닫기', '서버에서 하던 작업은 계속됩니다'],
-    ['Ctrl+휠', '터미널 글꼴 크기', '모든 터미널에 같이 적용되고 기억됩니다'],
-    ['Ctrl+Shift+↑ / ↓', '펼친 프로젝트의 이전 / 다음 창, 도구', ''],
+    [keyLabel('W'), '탭 닫기', '서버에서 하던 작업은 계속됩니다'],
+    [keyLabel('휠'), '터미널 글꼴 크기', '모든 터미널에 같이 적용되고 기억됩니다'],
+    [keyLabel('Shift+↑ / ↓'), '펼친 프로젝트의 이전 / 다음 창, 도구', ''],
     ['탭 끌기', '터미널 영역 가장자리에 놓으면 나눠 보기, 가운데는 그 칸에 보기', ''],
   ]],
 ];
@@ -8251,7 +8671,7 @@ function openTmuxHelp() {
       if (i) td.append(' / ');
       for (const [j, k] of part.split(' ').entries()) {
         if (j) td.append(' ');
-        td.append(/^(prefix|[A-Za-z0-9|,&?:[\]()/+↑↓-]+|Space|…)$/.test(k) && !/[가-힣]/.test(k) ? el('kbd', null, k === 'prefix' ? 'Ctrl+b' : k) : k);
+        td.append(/^(prefix|[A-Za-z0-9|,&?:[\]()/+↑↓⇧⌘-]+|Space|…)$/.test(k) && !/[가-힣]/.test(k) ? el('kbd', null, k === 'prefix' ? 'Ctrl+b' : k) : k);
       }
     }
     return td;
@@ -8879,7 +9299,7 @@ function openTodo() {
   seg.append(...fButtons.values());
   const search = el('input', 'search');
   search.type = 'search';
-  search.placeholder = '검색 (Ctrl+F)';
+  search.placeholder = `검색 (${keyLabel('F')})`;
   search.spellcheck = false;
   search.addEventListener('input', () => draw());
   search.addEventListener('keydown', (e) => { if (e.key === 'Escape' && search.value) { e.stopPropagation(); search.value = ''; draw(); } });
@@ -9033,7 +9453,9 @@ function openTodo() {
     const words = todoWords(search.value);
     // The title: a press shows or hides the detail; the pencil edits it.
     const text = el('span', 'text');
-    text.append(...todoMarked(x.text, words));
+    const textIn = keepText(el('span')); // the to-do as written; the span's title is ours
+    textIn.append(...todoMarked(x.text, words));
+    text.append(textIn);
     text.title = opened.has(x.id) ? '눌러서 내용 닫기' : '눌러서 내용 보기';
     text.tabIndex = 0;
     text.addEventListener('click', () => toggleDetail(x));
@@ -9050,7 +9472,7 @@ function openTodo() {
         if (closed) return;
         closed = true;
         if (ok && ed.value.trim()) { x.text = ed.value.trim().slice(0, 500); persist(); }
-        text.textContent = x.text;
+        textIn.textContent = x.text;
         ed.replaceWith(text);
       };
       ed.addEventListener('keydown', (e) => { if (e.isComposing) return; if (e.key === 'Enter') done(true); if (e.key === 'Escape') { e.stopPropagation(); done(false); } });
@@ -9171,7 +9593,7 @@ function chatRow(m) {
   if (nick && nick !== m.user) head.append(el('span', 'chat-id', m.user)); // the stamped account, always shown
   head.append(el('span', 'chat-time', chatTime(m.ts)));
   const body = el('div', 'chat-body');
-  body.append(head, el('div', 'chat-text', m.text));
+  body.append(head, keepText(el('div', 'chat-text', m.text)));
   li.append(chatAvatar(m.user), body);
   return li;
 }
@@ -9302,7 +9724,7 @@ async function openChat() {
   const notify = el('label', 'chat-notify');
   const notifyBox = el('input');
   notifyBox.type = 'checkbox';
-  notify.title = '창을 보고 있지 않을 때 새 메시지를 Windows 알림으로 띄웁니다. 꺼도 안 읽은 수는 표시됩니다.';
+  notify.title = '창을 보고 있지 않을 때 새 메시지를 알림으로 띄웁니다. 꺼도 안 읽은 수는 표시됩니다.';
   notify.append(notifyBox, el('span', null, '새 메시지 알림'));
   const meBtn = el('button', 'chat-me');
   meBtn.type = 'button';
@@ -9351,7 +9773,7 @@ const awaitingOf = (tab) => {
   if (!tab || tab.kind !== 'window') return null;
   const p = projectOf(tab.session);
   const w = p && p.windows.find((x) => x.index === tab.window);
-  return (w && w.awaiting) || null;
+  return askOf(w); // renderer/common.js: a pane showing a menu asks too, as in the sidebar
 };
 
 // Rings on the cells whose window waits.
@@ -9364,7 +9786,7 @@ function renderAttention() {
 }
 
 function gotoNextWaiting() {
-  const n = WaAttention.next(WaAttention.waiting(tree), current && current.kind === 'window' ? current : null);
+  const n = WaAttention.next(WaAttention.waiting(tree, askOf), current && current.kind === 'window' ? current : null);
   if (!n) { flash('응답을 기다리는 창이 없습니다', 'info'); return; }
   selectWindow(n.session, n.window);
 }
@@ -9404,7 +9826,7 @@ function alertRow(a) {
   const top = el('div', 'alert-top');
   top.append(el('span', 'alert-dot'), el('span', 'alert-head', head), el('span', 'alert-time', alertTime(a.at)));
   li.append(top);
-  if (a.body) li.append(el('div', 'alert-body', a.body));
+  if (a.body) li.append(keepText(el('div', 'alert-body', a.body)));
   if (go) { li.classList.add('go'); li.title = a.kind === 'pipeline' ? '누르면 파이프라인 페이지를 엽니다' : '누르면 그 창으로 갑니다'; li.addEventListener('click', go); }
   return li;
 }
@@ -9419,7 +9841,7 @@ function openAlerts() {
   right.append(bClear, bClose);
   head.append(el('h1', null, '알림 기록'), right);
   const list = el('ul', 'alert-list');
-  page.append(head, el('p', 'muted', 'AI가 답변을 마쳤거나 확인을 묻는 알림, 내 MR 파이프라인 결과입니다. 앱을 끄면 지워집니다. Ctrl+Shift+U는 응답을 기다리는 다음 창으로 갑니다.'), list);
+  page.append(head, el('p', 'muted', 'AI가 답변을 마쳤거나 확인을 묻는 알림, 내 MR 파이프라인 결과입니다. 앱을 끄면 지워집니다. ' + keyLabel('Shift+U') + '는 응답을 기다리는 다음 창으로 갑니다.'), list);
   alertsDraw = () => {
     list.replaceChildren(...(alertList.length ? [...alertList].reverse().map(alertRow) : [el('li', 'muted alert-empty', '알림이 없습니다')]));
   };
@@ -9451,7 +9873,7 @@ function mrRow(r) {
   const st = r.pipeline ? r.pipeline.status : 'none';
   const li = el('li', 'mr-item pl-' + st);
   const top = el('div', 'alert-top');
-  top.append(el('span', 'alert-dot'), el('span', 'alert-head', `${String(r.project).split('/').pop()} !${r.iid} ${r.title}`),
+  top.append(el('span', 'alert-dot'), keepText(el('span', 'alert-head', `${String(r.project).split('/').pop()} !${r.iid} ${r.title}`)),
     el('span', 'mr-state', r.pipeline ? PL_WORDS[st] || st : '파이프라인 없음'));
   li.append(top, el('div', 'alert-body', r.kind === 'merged' ? `병합됨 · ${r.branch} push 파이프라인` : `${r.branch} · ${r.project}`));
   const url = (r.pipeline && r.pipeline.url) || r.url;
@@ -9481,7 +9903,7 @@ function openMr() {
     const when = s.updatedAt ? ` · 마지막 확인 ${alertTime(s.updatedAt)}` : '';
     status.textContent = !s.on ? '설정 > 도구와 알림에서 GitLab MR 파이프라인 완료 알림을 켜면 봅니다.'
       : !s.connected ? '배포 현황에서 GitLab에 연결하면 내가 올린 MR의 파이프라인을 지켜봅니다.'
-        : `내가 올린 열린 MR과 내가 병합한 뒤의 push 파이프라인입니다. 끝나면 Windows 알림을 띄웁니다. 실행 중이면 1분마다, 아니면 더 드물게 확인합니다${when}.`
+        : `내가 올린 열린 MR과 내가 병합한 뒤의 push 파이프라인입니다. 끝나면 알림을 띄웁니다. 실행 중이면 1분마다, 아니면 더 드물게 확인합니다${when}.`
           + (s.error ? `\n확인하지 못했습니다: ${s.error}` : '');
     list.replaceChildren(...(s.rows.length ? s.rows.map(mrRow) : s.on && s.connected ? [el('li', 'muted alert-empty', s.updatedAt ? '열린 MR이 없습니다' : '읽는 중입니다')] : []));
   };
@@ -9511,7 +9933,7 @@ function setupAttention() {
   wa.alerts().then((l) => { if (Array.isArray(l)) alertList = l; }).catch(() => {});
   // Outside the terminals (a page, the sidebar); inside one, keyHandler takes it and marks it handled.
   document.addEventListener('keydown', (e) => {
-    if (e.defaultPrevented || !e.ctrlKey || !e.shiftKey || e.altKey || e.metaKey || e.code !== 'KeyU' || e.isComposing) return;
+    if (e.defaultPrevented || !appMod(e) || !e.shiftKey || e.code !== 'KeyU' || e.isComposing) return;
     e.preventDefault();
     if (!e.repeat && mode === 'tmux') gotoNextWaiting();
   });

@@ -131,7 +131,7 @@ function docsView({ places, onDetach, onChange }) {
     }
   });
   page.addEventListener('keydown', (e) => {
-    if (e.ctrlKey && !e.shiftKey && e.code === 'KeyS') { e.preventDefault(); saveDoc(); }
+    if (appMod(e) && !e.shiftKey && e.code === 'KeyS') { e.preventDefault(); saveDoc(); }
   });
   preview.addEventListener('click', (e) => {
     const a = e.target.closest('a');

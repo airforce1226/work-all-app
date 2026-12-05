@@ -3,7 +3,7 @@
 // or the app's own one written by the first-run setup screen. Started through boot.js, which picks the
 // newest installed build; this file checks the update channel for a newer one at start (lib/update.js).
 'use strict';
-const { app, BrowserWindow, ipcMain, Notification, clipboard, Menu, session, dialog, shell, safeStorage, nativeTheme, screen, net, powerSaveBlocker } = require('electron');
+const { app, BrowserWindow, ipcMain, Notification, clipboard, Menu, session, dialog, shell, safeStorage, nativeTheme, screen, net, powerSaveBlocker, powerMonitor } = require('electron');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -70,7 +70,9 @@ if (firstRunTest) {
   }
 }
 
-app.setAppUserModelId('work-all.app');
+const platform = require('./lib/platform').current; // OS values: tool paths, shell, menu, features
+// Windows ties toasts and taskbar pins to this id; the API exists on Windows only.
+if (platform.isWindows) app.setAppUserModelId('work-all.app');
 // Dark native title bars (Windows 10/11 draw the caption and its buttons in the dark theme).
 nativeTheme.themeSource = 'dark';
 // A second start only raises the first window. app.exit, not quit: quit would still run whenReady.
@@ -89,14 +91,63 @@ function sendBtop(channel, ...args) {
 
 const ownConfigPath = () => path.join(app.getPath('userData'), 'config.json');
 
+// Screen language (lib/lang.js, renderer/i18n.js): read once, after app ready (the system language is
+// known only then). The page gets it through wa.i18n; T() translates the few native surfaces here.
+let screenLang = null;
+const langFile = () => path.join(app.getPath('userData'), 'language.json');
+function systemLanguages() {
+  let list = [];
+  try { list = app.getPreferredSystemLanguages(); } catch { /* older Electron */ }
+  return list && list.length ? list : [app.getLocale()];
+}
+function language() {
+  if (screenLang) return screenLang;
+  let stored = null;
+  try { stored = JSON.parse(fs.readFileSync(langFile(), 'utf8')); } catch { /* none yet */ }
+  const systemLangs = systemLanguages();
+  // Any sign of an earlier run: a config.json of the app or the launcher, a --config file, the page's ui.json
+  // (not the log: this run has written it already).
+  const cfgArg = process.argv.indexOf('--config');
+  const earlier = [ownConfigPath(), require('./lib/config').launcherPath(), cfgArg >= 0 ? process.argv[cfgArg + 1] : null,
+    path.join(app.getPath('userData'), 'ui.json')];
+  const hadConfig = earlier.some((f) => { try { return !!f && fs.existsSync(f); } catch { return false; } });
+  const d = require('./lib/lang').decide(stored, { hadConfig, internal: edition().edition === 'internal', systemLangs });
+  if (!app.isReady()) return { pref: d.pref, lang: d.lang, dict: null, tr: (x) => x }; // not kept: asked again once ready
+  if (d.write) { try { fs.writeFileSync(langFile(), JSON.stringify(d.write)); } catch (err) { log(`language.json not written: ${err.message}`); } }
+  let dict = null;
+  if (d.lang === 'en') {
+    try { // only the entries with English: the null ones (text never on screen, some of it whole scripts) stay here
+      const all = JSON.parse(fs.readFileSync(path.join(__dirname, 'i18n', 'en.json'), 'utf8'));
+      dict = Object.fromEntries(Object.entries(all).filter(([, v]) => typeof v === 'string'));
+    } catch (err) { log(`i18n/en.json unreadable: ${err.message}`); }
+  }
+  const tr = dict ? require('./renderer/i18n').makeTranslator(dict) : (x) => x;
+  screenLang = { pref: d.pref, lang: dict ? 'en' : 'ko', dict, tr };
+  log(`screen language: ${screenLang.lang} (setting ${d.pref}, system ${systemLangs.join(',')})`);
+  return screenLang;
+}
+const T = (text) => (typeof text === 'string' ? language().tr(text) : text);
+// raw: a title and body that are what an agent or a person wrote (never translated).
+const toast = (o, raw = false) => new Notification(raw ? o : { ...o, title: T(o.title), body: T(o.body) });
+const openDialog = (w, o) => dialog.showOpenDialog(w, { ...o, title: T(o.title), filters: o.filters && o.filters.map((f) => ({ ...f, name: T(f.name) })) });
+const boxText = (o) => ({ ...o, title: T(o.title), message: T(o.message), detail: T(o.detail), buttons: (o.buttons || []).map(T) });
+ipcMain.on('wa:i18n', (e) => { const l = language(); e.returnValue = { lang: l.lang, dict: l.dict }; });
+let i18nMisses = 0; // Korean text the dictionary missed, logged so a release can add it (first 300 per run)
+ipcMain.on('wa:i18n-missing', (_e, text) => { if (++i18nMisses <= 300) log(`i18n miss: ${JSON.stringify(String(text).slice(0, 300))}`); });
+ipcMain.handle('wa:language', () => ({ pref: language().pref, lang: language().lang }));
+// Written now, used from the next start: the open windows keep the language they were built in.
+ipcMain.handle('wa:set-language', (_e, pref) => {
+  const v = require('./lib/lang').normPref(pref);
+  if (!v) throw new Error('알 수 없는 언어입니다');
+  fs.writeFileSync(langFile(), JSON.stringify({ lang: v }));
+  const lang = require('./lib/lang').resolve(v, systemLanguages());
+  return { pref: v, lang, changed: lang !== language().lang };
+});
+
 // WA_SSH points at another ssh binary (tests use a local shim). On Windows prefer the built-in
 // OpenSSH client so a Git-for-Windows ssh earlier in PATH does not take over.
 function openSsh(name) {
-  if (process.platform === 'win32') {
-    const builtin = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'OpenSSH', name + '.exe');
-    return fs.existsSync(builtin) ? builtin : name + '.exe';
-  }
-  return name;
+  return platform.toolPath(name);
 }
 const sshPath = () => process.env.WA_SSH || openSsh('ssh');
 
@@ -159,7 +210,7 @@ function startHub() {
     addAlert({ kind: 'agent', app: e.app, session: e.session, window: e.window, event: e.event, body: String(e.body || '').slice(0, 200) });
     if (e.watching || (hub.profile.notify && hub.profile.notify.enabled === false) || !Notification.isSupported()) return;
     const where = e.window == null ? e.session : `${e.session} #${e.window}`;
-    const n = new Notification({ title: `${e.app} · ${where}`, body: e.body });
+    const n = toast({ title: `${e.app} · ${where}`, body: e.body }, true);
     toasts.add(n);
     n.on('close', () => toasts.delete(n));
     n.on('click', () => {
@@ -181,7 +232,7 @@ function startHub() {
     const text = `자동 compact: ${c.project} #${c.window} (${c.percent}%)`;
     send('wa:compact', text);
     if ((win && win.isFocused()) || (hub.profile.notify && hub.profile.notify.enabled === false) || !Notification.isSupported()) return;
-    const n = new Notification({ title: text, body: `context ${Math.round(c.used / 1000)}k / ${Math.round(c.size / 1000)}k 토큰이라 /compact를 입력했습니다` });
+    const n = toast({ title: text, body: `context ${Math.round(c.used / 1000)}k / ${Math.round(c.size / 1000)}k 토큰이라 /compact를 입력했습니다` });
     toasts.add(n);
     n.on('close', () => toasts.delete(n));
     n.on('click', () => {
@@ -210,12 +261,16 @@ function showSplash() {
     title: 'work-all', webPreferences: webPreferences(undefined),
   });
   splash.loadFile(path.join(__dirname, 'renderer', 'splash.html'));
+  splashSaid = false;
+  if (language().lang === 'en') splash.webContents.once('dom-ready', () => { if (!splashSaid) splashSay('시작하는 중입니다'); });
   splash.on('closed', () => { splash = null; });
 }
 
+let splashSaid = false; // a message came before the page was ready: the first line must not cover it
 function splashSay(text) {
   if (!splash || splash.isDestroyed()) return;
-  splash.webContents.executeJavaScript(`document.getElementById('msg').textContent = ${JSON.stringify(text)}`).catch(() => {});
+  splashSaid = true;
+  splash.webContents.executeJavaScript(`document.getElementById('msg').textContent = ${JSON.stringify(T(text))}`).catch(() => {});
 }
 
 // Where updates for `profile` in `mode` come from (lib/update.js channelOf): GitHub through Electron's net.fetch
@@ -225,8 +280,7 @@ function updateSource(profile, mode) {
 }
 
 function runUpdate(profile, mode, onStep, extra = {}) {
-  const tarExe = process.platform === 'win32'
-    ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe') : 'tar';
+  const tarExe = platform.tarPath;
   return require('./lib/update').checkAndInstall({
     ...updateSource(profile, mode), currentBuild: build.build, electronVersion: process.versions.electron, tarExe,
     tmpDir: path.join(app.getPath('temp'), 'work-all-app-update'), log, onStep, ...extra,
@@ -296,8 +350,8 @@ function createWindow() {
   // Opens where it was closed: normal bounds plus the maximized state.
   // The btop windows too: they close after this one, while the app quits, and are not written then.
   win.on('close', () => { try { saveUi({ mainBounds: { ...require('./lib/winplace').windowPlace(win), maximized: win.isMaximized() } }); saveBtopWindows(); } catch { /* closing */ } });
-  Menu.setApplicationMenu(null);
-  if (firstRunTest) win.on('page-title-updated', (e, t) => { e.preventDefault(); win.setTitle(`${t} (처음 화면 시험)`); });
+  Menu.setApplicationMenu(platform.menuTemplate ? Menu.buildFromTemplate(platform.menuTemplate) : null);
+  if (firstRunTest) win.on('page-title-updated', (e, t) => { e.preventDefault(); win.setTitle(T(`${t} (처음 화면 시험)`)); });
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
   // The splash stays until the page says its first screen is there (wa:shown): the tmux windows or the
   // connection error, the saved sessions, the setup page. At most 20 s after the page is up, so a server
@@ -449,9 +503,17 @@ ipcMain.handle('wa:select', (_e, ses, window, term) => { tmuxOnly(); return hub.
 ipcMain.handle('wa:worktree', (_e, dir, term) => { tmuxOnly(); return hub.openWorktree(String(dir), tmuxTerm(term)); });
 // Pane splits for users who do not know tmux's keys (the button bar): the pane the cell's client shows.
 ipcMain.handle('wa:pane-info', (_e, term) => { tmuxOnly(); return hub.paneInfo(tmuxTerm(term)); });
+ipcMain.handle('wa:pane-layout', (_e, term) => { tmuxOnly(); return hub.paneLayout(tmuxTerm(term)); }); // renderer.js setupDragSelect
 ipcMain.handle('wa:split-pane', (_e, term, dir) => { tmuxOnly(); return hub.splitPane(tmuxTerm(term), String(dir)); });
 ipcMain.handle('wa:pane-history', (_e, term) => { tmuxOnly(); return hub.paneHistory(tmuxTerm(term)); });
+ipcMain.handle('wa:select-pane', (_e, ses, window, pane) => { tmuxOnly(); return hub.selectPane(String(ses), Number(window), String(pane)); });
 ipcMain.handle('wa:kill-pane', (_e, term, pane) => { tmuxOnly(); return hub.killPane(tmuxTerm(term), String(pane)); });
+// 이 AI 이름 바꾸기 (the sidebar's agent rows, the phone's 'pane-name'): an agent pane of that window, '' clears it.
+function paneName({ session, window, pane, name }) {
+  tmuxOnly();
+  return hub.setPaneName(String(session || ''), Number(window), String(pane || ''), String(name ?? ''));
+}
+ipcMain.handle('wa:pane-name', (_e, x) => paneName(x && typeof x === 'object' ? x : {}));
 // agentId: start with that registered agent's account (its config folder), one of the main server's.
 ipcMain.handle('wa:start-agent', (_e, key, kind, dir, term, agentId) => {
   tmuxOnly();
@@ -622,7 +684,7 @@ const REGISTER_ERRORS = {
   password: '비밀번호가 맞지 않습니다',
   noauth: '서버가 이 계정의 비밀번호 로그인을 허용하지 않습니다',
   keyrefused: 'SSH 키를 등록했지만 서버가 여전히 키를 거부합니다. 키 파일(암호가 걸린 키인지)과 서버의 ~/.ssh 권한을 확인하세요',
-  hostkey: '서버의 호스트 키가 바뀌었거나 확인할 수 없습니다. %USERPROFILE%\\.ssh\\known_hosts에서 그 서버 줄을 지우세요',
+  hostkey: `서버의 호스트 키가 바뀌었거나 확인할 수 없습니다. ${platform.sshDirHint}${platform.isWindows ? '\\' : '/'}known_hosts에서 그 서버 줄을 지우세요`,
   expired: '서버 계정의 비밀번호를 먼저 바꿔야 합니다(처음 로그인이거나 관리자가 재설정함). [연결 테스트]를 누르면 새 비밀번호를 정하는 창이 열립니다',
 };
 const registerError = (r) => REGISTER_ERRORS[r.error]
@@ -820,7 +882,7 @@ ipcMain.handle('wa:setup-save', async (_e, form) => {
 ipcMain.handle('wa:setup-import', async (_e, mode) => {
   if (!setupMode) throw new Error('not in setup');
   const { importProfiles, saveOwn } = require('./lib/config');
-  const r = await dialog.showOpenDialog(win, {
+  const r = await openDialog(win, {
     title: '가져올 work-all 설정 파일', properties: ['openFile'], filters: [{ name: 'config.json', extensions: ['json'] }],
   });
   if (r.canceled || !r.filePaths.length) return { canceled: true };
@@ -971,7 +1033,7 @@ let ssoListener = null;
 let ssoWin = null;
 const SSO_CLOSED = 'SSO 로그인 창을 닫았습니다. 다시 하려면 SSO로 로그인을 누르세요';
 function ssoLoginWindow(url, onClosed) {
-  const w = new BrowserWindow({ parent: win || undefined, modal: !!win, width: 520, height: 720, title: '회사 SSO 로그인', autoHideMenuBar: true,
+  const w = new BrowserWindow({ parent: win || undefined, modal: !!win, width: 520, height: 720, title: T('회사 SSO 로그인'), autoHideMenuBar: true,
     backgroundColor: '#1e1e1e', webPreferences: { partition: 'wa-sso', contextIsolation: true, sandbox: true, nodeIntegration: false } });
   w.webContents.setWindowOpenHandler(({ url: u }) => { if (/^https:\/\//.test(u)) shell.openExternal(u); return { action: 'deny' }; });
   w.on('page-title-updated', (e) => e.preventDefault());
@@ -1088,6 +1150,7 @@ ipcMain.handle('wa:account-request-cancel', () => {
 let transferChain = Promise.resolve(); // one transfer at a time; later ones wait their turn
 let transferCtrl = null;
 let cancelGen = 0; // a cancel also drops the transfers waiting behind the running one
+let transfersPending = 0; // running and waiting transfers: 사용 중 자동 업데이트 does not restart over them
 
 // Small per-PC choices (the receive folder) live in their own file, so picking a folder never copies
 // the launcher's profiles into the app's config as a side effect.
@@ -1133,12 +1196,16 @@ function queueTransfer(kind, label, fn) {
   };
   const p = transferChain.then(run, run);
   transferChain = p.catch(() => {});
+  transfersPending++;
+  const dec = () => { transfersPending--; };
+  p.then(dec, dec);
   return p;
 }
 
 // Uploads dropped or picked paths. A drive root, more than 10,000 files or more than 2 GB asks first
 // ({ confirm }); the page calls again with force.
-ipcMain.handle('wa:upload', async (_e, paths, force, target) => {
+// outer: a signal of the caller's own (the phone's cancel or its link going away) that also stops the transfer.
+async function uploadPaths(paths, force, target, outer) {
   tmuxOnly();
   const list = (Array.isArray(paths) ? paths : []).map(String).filter((p) => path.isAbsolute(p));
   if (!list.length) throw new Error('보낼 파일이 없습니다');
@@ -1148,28 +1215,28 @@ ipcMain.handle('wa:upload', async (_e, paths, force, target) => {
     return { confirm: { count: planned.count, bytes: planned.bytes, roots: planned.roots } };
   }
   const label = list.length === 1 ? path.basename(list[0]) || list[0] : `${list.length}개 항목`;
-  return queueTransfer('upload', label, async (signal, progress) => {
+  return queueTransfer('upload', label, async (own, progress) => {
+    const signal = outer ? AbortSignal.any([own, outer]) : own;
     const r = await files.upload(sshPath(), hub.profile, list, { signal, onProgress: progress, planned, target: target === 'shared' ? 'shared' : undefined });
     log(`upload: ${r.paths.length} item(s), ${r.total} bytes${r.skipped.length ? `, skipped ${r.skipped.length}` : ''}` +
       (r.failed.length ? `, failed ${r.failed.map((f) => f.dest + ': ' + f.error).join('; ')}` : ''));
     return r;
   });
-});
+}
+ipcMain.handle('wa:upload', (_e, paths, force, target) => uploadPaths(paths, force, target));
 
 // A screenshot on the clipboard goes to the image folder as clip-yyyyMMdd-HHmmss.png (like File Drop).
 ipcMain.handle('wa:upload-clipboard', async () => {
   tmuxOnly();
   const img = clipboard.readImage();
   if (img.isEmpty()) return { none: true };
-  const d = new Date();
-  const two = (n) => String(n).padStart(2, '0');
-  const name = `clip-${d.getFullYear()}${two(d.getMonth() + 1)}${two(d.getDate())}-${two(d.getHours())}${two(d.getMinutes())}${two(d.getSeconds())}.png`;
+  const files = require('./lib/files');
+  const name = files.clipName(new Date());
   // A folder per paste: two pastes in the same second must not share (and delete) one temp file.
   const dir = path.join(app.getPath('temp'), 'work-all-app-clip', `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
   fs.mkdirSync(dir, { recursive: true });
   const file = path.join(dir, name);
   fs.writeFileSync(file, img.toPNG());
-  const files = require('./lib/files');
   try {
     return await queueTransfer('upload', name, (signal, progress) => files.upload(sshPath(), hub.profile, [file], { signal, onProgress: progress }));
   } finally {
@@ -1181,7 +1248,7 @@ ipcMain.handle('wa:transfer-cancel', () => { cancelGen++; if (transferCtrl) tran
 
 ipcMain.handle('wa:pick-upload', async (_e, folders) => {
   tmuxOnly();
-  const r = await dialog.showOpenDialog(win, {
+  const r = await openDialog(win, {
     title: folders ? '보낼 폴더' : '보낼 파일', properties: folders ? ['openDirectory', 'multiSelections'] : ['openFile', 'multiSelections'],
   });
   return r.canceled ? [] : r.filePaths;
@@ -1252,7 +1319,7 @@ ipcMain.handle('wa:outbox-delete', async (_e, names, area) => {
 });
 
 ipcMain.handle('wa:pick-receive-dir', async () => {
-  const r = await dialog.showOpenDialog(win, { title: '받을 폴더', defaultPath: receiveDir(), properties: ['openDirectory', 'createDirectory'] });
+  const r = await openDialog(win, { title: '받을 폴더', defaultPath: receiveDir(), properties: ['openDirectory', 'createDirectory'] });
   if (r.canceled || !r.filePaths.length) return receiveDir();
   saveUi({ receiveDir: r.filePaths[0] });
   return receiveDir();
@@ -1414,13 +1481,13 @@ async function mrStart() {
   mrWatch.kick();
 }
 
-const PIPE_WORDS = { success: '성공', failed: '실패', canceled: '취소' };
+const PIPE_WORDS = { success: '성공', failed: '실패', canceled: '취소됨' };
 function mrNotify(n) {
   const what = n.kind === 'merged' ? `병합 뒤 ${n.branch} 파이프라인` : `MR !${n.iid} 파이프라인`;
   const name = String(n.project || '').split('/').pop();
   addAlert({ kind: 'pipeline', status: n.status, title: `${name} · ${what} ${PIPE_WORDS[n.status]}`, body: n.title, url: n.url });
   if ((hub && hub.profile.notify && hub.profile.notify.enabled === false) || !Notification.isSupported()) return;
-  const t = new Notification({ title: `파이프라인 ${PIPE_WORDS[n.status]} · ${name} ${n.kind === 'merged' ? n.branch : '!' + n.iid}`,
+  const t = toast({ title: `파이프라인 ${PIPE_WORDS[n.status]} · ${name} ${n.kind === 'merged' ? n.branch : '!' + n.iid}`,
     body: `${n.title}${n.kind === 'merged' ? ' (병합 뒤)' : ''}\n누르면 파이프라인 페이지를 엽니다` });
   toasts.add(t);
   t.on('close', () => toasts.delete(t));
@@ -1430,7 +1497,8 @@ function mrNotify(n) {
 
 ipcMain.handle('wa:mr-state', () => mrState());
 ipcMain.handle('wa:mr-seen', () => { if (mrWatch) mrWatch.seen(); });
-ipcMain.handle('wa:mr-refresh', () => { if (mrWatch && deploy.api) mrWatch.kick(); else mrStart(); });
+const mrRefresh = () => { if (mrWatch && deploy.api) mrWatch.kick(); else mrStart().catch((err) => log(`mr watch: ${err.message}`)); };
+ipcMain.handle('wa:mr-refresh', () => mrRefresh());
 ipcMain.handle('wa:alerts', () => alerts);
 ipcMain.handle('wa:alerts-clear', () => { alerts.length = 0; });
 
@@ -1459,7 +1527,9 @@ function probeDocker(h) {
 // A token that cannot be saved still connects for this run; the answer says so (saved: false).
 async function deployConnect(url, token, remember, key = deployKey()) {
   const { GitLab } = require('./lib/gitlab');
-  const api = new GitLab(url, token);
+  // Chromium's network stack (net.fetch), as the updates use: the system proxy, DNS and certificate store, which
+  // Node's fetch ignores — a PC that reaches GitLab only through them failed to connect.
+  const api = new GitLab(url, token, (u, init) => net.fetch(u, init));
   const me = await api.get('/user');
   if (deployKey() !== key) throw new Error('연결하는 동안 작업 서버 계정이 바뀌었습니다. 다시 연결해 주세요.');
   forgetDeployConnection();
@@ -1827,11 +1897,11 @@ function confirmStopDeploys(action) {
   const live = deploying();
   if (!live.length) return true;
   const names = live.map((r) => `${r.name} (${r.env === 'production' ? '운영' : '개발'})`).join(', ');
-  const choice = dialog.showMessageBoxSync(win || undefined, {
+  const choice = dialog.showMessageBoxSync(win || undefined, boxText({
     type: 'warning', buttons: ['취소', `${action}`], defaultId: 0, cancelId: 0, title: '배포 진행 중',
     message: `배포가 진행 중입니다: ${names}`,
     detail: `${action}하면 감시가 멈춥니다. 원격 작업은 계속될 수 있고, 다시 열면 '배포 이어보기'로 확인해야 합니다.`,
-  });
+  }));
   return choice === 1;
 }
 
@@ -1878,7 +1948,7 @@ function startRelease(name, env, kind, fn) {
     send('wa:deploy-progress', publicRun(run));
     if (Notification.isSupported()) {
       const ok = run.state === 'success';
-      const n = new Notification({ title: `배포 ${ok ? '완료' : '중단'} · ${name} (${env === 'production' ? '운영' : '개발'})`, body: ok ? '원격 배포 작업이 성공했습니다.' : run.error });
+      const n = toast({ title: `배포 ${ok ? '완료' : '중단'} · ${name} (${env === 'production' ? '운영' : '개발'})`, body: ok ? '원격 배포 작업이 성공했습니다.' : run.error });
       toasts.add(n);
       n.on('close', () => toasts.delete(n));
       n.show();
@@ -2115,7 +2185,8 @@ ipcMain.handle('wa:settings-quick', (_e, v) => {
     : require('./lib/memguard').normalizeSettings({ memAvailGb: v.memAvailGb, swapPct: v.memSwapPct, rssKillGb: v.memRssKillGb, rssWarnGb: v.memRssWarnGb });
   const termTheme = String(v.termTheme || '').slice(0, 60) || undefined;
   const mrAlerts = v.mrAlerts === undefined ? mrAlertsOn() : !!v.mrAlerts;
-  const ui = { ...prevUi, fontSize: Math.min(24, Math.max(10, Number(v.fontSize) || 14)), termTheme, autoCompact, memGuard, mrAlerts };
+  const updateWhileRunning = v.updateWhileRunning === undefined ? !!prevUi.updateWhileRunning : !!v.updateWhileRunning;
+  const ui = { ...prevUi, fontSize: Math.min(24, Math.max(10, Number(v.fontSize) || 14)), termTheme, autoCompact, memGuard, mrAlerts, updateWhileRunning };
   const autoUpdate = !!v.autoUpdate;
   require('./lib/config').saveOwn(ownConfigPath(), profiles, loadedCfg.defaultProfile || p.name, { autoUpdate, ui });
   const mrChanged = mrAlerts !== mrAlertsOn();
@@ -2166,6 +2237,7 @@ function startUpdateChecks() {
   const background = () => { if (build.build && hub && !updating) checkForUpdate(); };
   setTimeout(background, 5000);
   setInterval(background, 10 * 60 * 1000);
+  setInterval(autoUpdateTick, 30 * 1000);
 }
 
 ipcMain.handle('wa:update-status', () => ({ build: build.build, available: updateAvailable }));
@@ -2180,10 +2252,10 @@ ipcMain.handle('wa:update-news', () => {
   const ui = readJsonFile(uiFile());
   const seen = ui ? ui.seenBuild : build.build;
   if (seen !== build.build) { try { saveUi({ seenBuild: build.build }); } catch (err) { log(`seenBuild not saved: ${err.message}`); } }
-  return require('./lib/changes').news(changesFile(), seen, build.build);
+  return require('./lib/changes').news(changesFile(), seen, build.build, language().lang);
 });
 // 설정 > 업데이트 > 업데이트 내역: this build's recent changes.
-ipcMain.handle('wa:update-changes', () => ({ build: build.build, items: require('./lib/changes').between(changesFile(), 0, build.build || 0).slice(0, 80) }));
+ipcMain.handle('wa:update-changes', () => ({ build: build.build, items: require('./lib/changes').between(changesFile(), 0, build.build || 0, language().lang).slice(0, 80) }));
 
 // The sidebar button's '업데이트 확인' and 설정's: ask the channel now.
 ipcMain.handle('wa:update-check', async () => {
@@ -2199,11 +2271,15 @@ ipcMain.handle('wa:update-now', async (_e, restart) => {
   if (updating) return { state: 'busy' };
   updating = true;
   try {
-    const r = await runUpdate(hub.profile, userMode(), (step, n, total) => send('wa:update-progress', { step, n, total }));
-    noteCheck(require('./lib/update').channelOf(hub.profile, userMode()), r);
+    // Already installed by 사용 중 자동 업데이트: straight to the restart, no second download over the ready build.
+    const ready = autoReady && autoReady === updateAvailable && bootPicks(autoReady);
+    const r = ready ? { state: 'installed', build: autoReady }
+      : await runUpdate(hub.profile, userMode(), (step, n, total) => send('wa:update-progress', { step, n, total }));
+    if (!ready) noteCheck(require('./lib/update').channelOf(hub.profile, userMode()), r);
     if (r.state !== 'installed') return { ...r, lastCheck };
     // Only when boot.js will start the new build; otherwise a restart would change nothing.
-    const selected = versions.readBuild(versions.pick(bundledDir)).build === r.build;
+    const selected = bootPicks(r.build);
+    if (selected) autoReady = r.build; // the automatic one does not install it again
     if (restart && selected && !confirmStopDeploys('업데이트하고 다시 시작')) return { ...r, selected, restart: false, lastCheck };
     if (restart && selected && !confirmDocsDirty('다시 시작')) return { ...r, selected, restart: false, lastCheck };
     if (restart && selected) { log(`update: restarting into ${r.build}`); setTimeout(relaunchApp, 300); }
@@ -2211,6 +2287,96 @@ ipcMain.handle('wa:update-now', async (_e, restart) => {
   } finally {
     updating = false;
   }
+});
+
+// 사용 중 자동 업데이트 (설정 > 업데이트, ui.updateWhileRunning, off by default). While the app runs, a build the
+// background check found is installed without a restart; once the PC has been idle for 3 minutes and nothing a
+// restart would lose is open (lib/update.js autoApply), the page counts down 30 s with a 취소 button, then the app
+// restarts into it. 취소 holds that build until the next start or a newer build. Off, nothing here runs.
+let autoReady = null;     // build installed by this (or by 지금 업데이트), which boot.js will start next
+let autoCancelled = null; // build whose countdown was cancelled
+let autoGivenUp = null;   // build that failed twice or that boot.js would not start: left until a newer one
+let autoTry = null;       // { build, at, fails }: the last install attempt, retried after 10 minutes
+let autoHoldUntil = 0;    // the page's MD editor tab had unsaved text: no countdown before this (ms)
+let autoPrompt = null;    // { id, build, timer } while the countdown runs; main owns its deadline
+const AUTO_COUNTDOWN_S = 30;
+const AUTO_HOLD_MS = 5 * 60 * 1000;
+const updateWhileRunningOn = () => !!(loadedCfg && loadedCfg.ui && loadedCfg.ui.updateWhileRunning);
+const bootPicks = (b) => versions.readBuild(versions.pick(bundledDir)).build === b;
+// What a restart would lose: tmux windows live on the server, but these live in this app.
+function autoUpdateOpen() {
+  return {
+    local: hub && hub.terms.has('local') ? 1 : 0, // 내 PC 터미널's shell
+    ssh: sshTerms.size,
+    rdp: rdpOpen.size + rdpEmbedding.size + (rdpProxy ? rdpProxy.connections() + rdpProxy.pending() : 0),
+    transfer: transfersPending,
+    deploy: deploying().length,
+    unsaved: dirtyDocsWindows().length, // the MD editor tab's own text is checked by the page ('busy')
+  };
+}
+function autoDecide(confirmed) {
+  return require('./lib/update').autoApply({ enabled: updateWhileRunningOn(), ready: autoReady, cancelled: autoCancelled,
+    idleMs: confirmed ? Infinity : powerMonitor.getSystemIdleTime() * 1000, open: autoUpdateOpen(), now: Date.now(), holdUntil: autoHoldUntil });
+}
+async function autoUpdateTick() {
+  if (!updateWhileRunningOn() || !build.build || !hub || updating || autoPrompt) return;
+  const u = require('./lib/update');
+  const next = updateAvailable;
+  if (u.autoShouldInstall({ available: next, ready: autoReady, cancelled: autoCancelled, givenUp: autoGivenUp, tried: autoTry, now: Date.now() })) {
+    autoTry = { build: next, at: Date.now(), fails: autoTry && autoTry.build === next ? autoTry.fails : 0 };
+    updating = true;
+    try {
+      const r = await runUpdate(hub.profile, userMode());
+      noteCheck(u.channelOf(hub.profile, userMode()), r);
+      if (r.state === 'installed' && bootPicks(r.build)) {
+        autoReady = r.build;
+        log(`update: ${r.build} ready, restarting at an idle moment`);
+      } else if (r.state === 'installed' || ++autoTry.fails >= 2) {
+        autoGivenUp = next;
+        log(`update: auto install of ${next} given up (${r.state === 'installed' ? 'not selected by boot' : r.state}) until a newer build`);
+      }
+    } catch (err) {
+      log(`update: auto install failed: ${err.message}`);
+    } finally {
+      updating = false;
+    }
+    return;
+  }
+  const d = autoDecide(false);
+  if (d.act !== 'apply' || !win || win.isDestroyed()) return;
+  const id = `${d.build}-${Date.now()}`;
+  // Main's timer, not the page's: Chromium slows a hidden or minimized window's timers.
+  autoPrompt = { id, build: d.build, timer: setTimeout(() => autoUpdateFire(id), AUTO_COUNTDOWN_S * 1000) };
+  log(`update: ${d.build} countdown shown`);
+  send('wa:auto-update-prompt', { id, build: d.build, deadline: Date.now() + AUTO_COUNTDOWN_S * 1000 });
+}
+// The countdown ran out, or 지금 다시 시작: restart unless something opened meanwhile (a transfer, an SSH tab).
+function autoUpdateFire(id) {
+  if (!autoPrompt || autoPrompt.id !== id) return;
+  const b = autoPrompt.build;
+  clearTimeout(autoPrompt.timer);
+  autoPrompt = null;
+  const d = autoDecide(true);
+  if (d.act !== 'apply' || d.build !== b || updating || !bootPicks(b)) {
+    log(`update: ${b} restart skipped (${d.reason || d.act}${d.what ? `: ${d.what.join(', ')}` : ''})`);
+    send('wa:auto-update-close', id);
+    return;
+  }
+  log(`update: restarting into ${b} (사용 중 자동 업데이트)`);
+  updating = true; // no manual update or tick in the gap
+  setTimeout(relaunchApp, 300);
+}
+// The page's answer: 'now' (지금 다시 시작), 'cancel' (취소, Esc), or 'busy' (the MD editor tab has unsaved text:
+// no countdown for 5 minutes).
+ipcMain.on('wa:auto-update-answer', (_e, id, answer) => {
+  if (!autoPrompt || autoPrompt.id !== id) return;
+  if (answer === 'now') { autoUpdateFire(id); return; }
+  const b = autoPrompt.build;
+  clearTimeout(autoPrompt.timer);
+  autoPrompt = null;
+  if (answer === 'cancel') { autoCancelled = b; log(`update: ${b} countdown cancelled, held until the next start`); return; }
+  autoHoldUntil = Date.now() + AUTO_HOLD_MS;
+  log(`update: ${b} countdown not shown: unsaved text in the MD editor tab`);
 });
 
 // --- 설정 > 계정 관리 (wa-admin members, server/wa-account) and 설정 > AI agent ---------------------------
@@ -2298,7 +2464,7 @@ async function checkRequests() {
   if (!r.admin || !r.requests) return;
   const fresh = requestsSeen(r.requests);
   if (!fresh.length || !Notification.isSupported()) return;
-  const n = new Notification({ title: `계정 요청 ${requestCount}건`, body: fresh.map((x) => `${x.name} (${x.user})`).join(', ').slice(0, 200) + ' · 누르면 계정 관리를 엽니다' });
+  const n = toast({ title: `계정 요청 ${requestCount}건`, body: fresh.map((x) => `${x.name} (${x.user})`).join(', ').slice(0, 200) + ' · 누르면 계정 관리를 엽니다' });
   toasts.add(n);
   n.on('close', () => toasts.delete(n));
   n.on('click', () => { toasts.delete(n); if (win) { if (win.isMinimized()) win.restore(); win.focus(); send('wa:account-requests-open'); } });
@@ -2332,7 +2498,7 @@ function memNotify(fresh) {
   if (phone) phone.alert({ kind: 'memory', at: Date.now(), level: fresh.some((a) => a.level === 'kill') ? 'kill' : 'warn', title: '서버 메모리', body: fresh.map((a) => a.text).join('\n') });
   if (!hub || (hub.profile.notify && hub.profile.notify.enabled === false) || !Notification.isSupported()) return;
   const kill = fresh.some((a) => a.level === 'kill');
-  const n = new Notification({ title: `서버 메모리 ${kill ? '위험' : '주의'} · ${hub.profile.ssh.host}`,
+  const n = toast({ title: `서버 메모리 ${kill ? '위험' : '주의'} · ${hub.profile.ssh.host}`,
     body: `${fresh.map((a) => a.text).join('\n')}\n누르면 서버 메모리 가드를 엽니다`.slice(0, 300) });
   toasts.add(n);
   n.on('close', () => toasts.delete(n));
@@ -2409,7 +2575,7 @@ function assistNotify(fresh) {
   if (phone) phone.alert({ kind: 'assistant', at: Date.now(), title: `비서: 확인할 작업 ${fresh.length}건`, body: fresh.slice(0, 3).map((f) => f.title).join('\n') });
   if (!hub || (hub.profile.notify && hub.profile.notify.enabled === false) || !Notification.isSupported()) return;
   const name = (f) => String(f.dir || '').replace(/\/+$/, '').split('/').pop();
-  const n = new Notification({ title: `비서: 확인할 작업 ${fresh.length}건`,
+  const n = toast({ title: `비서: 확인할 작업 ${fresh.length}건`,
     body: `${fresh.slice(0, 3).map((f) => `${name(f)} · ${f.title}`).join('\n')}${fresh.length > 3 ? `\n외 ${fresh.length - 3}건` : ''}\n누르면 비서를 엽니다`.slice(0, 300) });
   toasts.add(n);
   n.on('close', () => toasts.delete(n));
@@ -2464,17 +2630,30 @@ async function assistantAct(req, source = 'page') {
   const act = require('./lib/assistact');
   const r = req && typeof req === 'object' ? req : {};
   const clean = { verb: String(r.verb || ''), text: String(r.text || ''), label: String(r.label || '').slice(0, 80), mode: 'manual',
-    ...(r.verb === 'send' ? { pane: String(r.pane || '') }
-      : r.verb === 'choose' ? { pane: String(r.pane || ''), n: Number(r.n), label: String(r.label || ''), // the option's whole label
+    ...(r.verb === 'send' ? { pane: String(r.pane || ''), // text already in the box: cleared or sent as it is, when still the one shown (expect)
+      ...(['clear', 'submit'].includes(r.onTyped) ? { onTyped: r.onTyped, expect: String(r.expect || '').slice(0, 4000) } : {}) }
+      : r.verb === 'choose' ? { pane: String(r.pane || ''), label: String(r.label || ''), // the option's whole label (a multi-select's: those chosen)
+        ...(Array.isArray(r.ns) ? { ns: r.ns.slice(0, 10).map(Number) } : { n: Number(r.n) }),
         title: String(r.title || ''), question: String(r.question || ''), labels: Array.isArray(r.labels) ? r.labels.slice(0, 10).map(String) : [] } // the menu seen
         : { session: String(r.session || ''), dir: String(r.dir || ''), kind: String(r.kind || '') }) };
   const res = act.parse(await runOn(serverOf('main'), act.script(clean), 60000));
   log(`assistant: ${clean.verb} from ${source} ${res.ok ? 'done' : 'refused ' + res.reason}`);
   // A read already under way started before this request: the next one shows it.
   setTimeout(() => Promise.resolve(assist.reading).catch(() => {}).finally(runAssistant), 1000);
-  return { ok: !!res.ok, reason: res.reason || null, message: res.message, window: res.window ?? null };
+  return { ok: !!res.ok, reason: res.reason || null, message: res.message, window: res.window ?? null,
+    ...(typeof res.typed === 'string' ? { typed: res.typed.slice(0, 2000), clearable: res.clearable !== false } : {}), ...(typeof res.submitted === 'string' ? { submitted: true } : {}) };
 }
 ipcMain.handle('wa:assistant-act', (_e, req) => assistantAct(req));
+// A '!' command Claude suggested, clicked in a tmux terminal (renderer/links.js setupBangLinks): typed into the input box
+// of the Claude in the pane at column x, row y of that window, never with Enter; the guards are lib/assistact.js 'type's.
+ipcMain.handle('wa:type-command', async (_e, session, window, x, y, text) => {
+  tmuxOnly();
+  const act = require('./lib/assistact');
+  const req = { verb: 'type', mode: 'manual', session: String(session || ''), window: Number(window), x: Number(x), y: Number(y), text: String(text || '') };
+  const res = act.parse(await runOn(serverOf('main'), act.script(req), 30000));
+  log(`type-command: ${res.ok ? 'done' : 'refused ' + res.reason}`);
+  return { ok: !!res.ok, reason: res.reason || null, message: res.message };
+});
 ipcMain.handle('wa:assistant-get', async (_e, fresh) => {
   if (userMode() !== 'tmux') return assistPublic();
   if (fresh || assist.hub !== hub || !assist.snap) await readAssistant();
@@ -2492,26 +2671,117 @@ function apkCheck() {
   const update = require('./lib/update');
   const A = require('./lib/apkcache');
   const profile = hub.profile;
-  if (!apkCache) apkCache = new A.ApkCache({ dir: path.join(app.getPath('userData'), 'android'), log, onChange: () => { if (phone) phone.changed(); } });
+  if (!apkCache) apkCache = new A.ApkCache({ dir: path.join(app.getPath('userData'), 'android'), log, onChange: () => { if (phone) { phone.changed(); send('wa:phone', phoneStatus()); } } });
   apkCache.check({
     read: () => update.sshCat(sshPath(), profile, A.manifestCommand(), { timeoutMs: 15000 }),
     download: (m, onData, signal) => update.sshCat(sshPath(), profile, A.fileCommand(m.file), { timeoutMs: 10 * 60 * 1000, sink: onData, signal }),
   });
 }
+// 아이폰 설치 (lib/ipacache.js): the iPhone app tools/publish-ipa.sh put on the work server, cached here like the APK, and
+// served over HTTPS on this PC's Tailscale name (lib/phone.js serveIos) with the certificate `tailscale cert` gets.
+let ipaCache = null;
+function ipaCheck() {
+  if (!hub || process.platform !== 'win32') return; // only a Windows PC serves iPhones (the certificate needs tailscale.exe)
+  const update = require('./lib/update');
+  const I = require('./lib/ipacache');
+  const profile = hub.profile;
+  if (!ipaCache) ipaCache = new I.IpaCache({ dir: path.join(app.getPath('userData'), 'ios'), log, onChange: () => { if (phone) send('wa:phone', phoneStatus()); } });
+  ipaCache.check({
+    read: () => update.sshCat(sshPath(), profile, I.manifestCommand(), { timeoutMs: 15000 }),
+    download: (m, onData, signal) => update.sshCat(sshPath(), profile, I.fileCommand(m.file), { timeoutMs: 10 * 60 * 1000, sink: onData, signal }),
+  });
+}
+const phoneIpa = () => {
+  const cur = ipaCache ? ipaCache.current() : null;
+  const f = ipaCache ? ipaCache.file() : null;
+  return cur && f ? { file: f, version: cur.version, bundleId: cur.bundleId } : null;
+};
+// The certificate: Windows only (tailscale.exe as the Tailscale guide finds it). `tailscale cert` writes it into
+// <userData>/ios-https; tailscaled keeps it and renews it, so it runs again only near its end (RENEW_MS) or when the
+// name changed. error: 'windows' | 'notailscale' | 'nohttps' (the tailnet's HTTPS certificates are off) | 'denied' |
+// 'failed' | 'inuse'. A failure is tried again after 30 minutes, or at once from 아이폰 설치 QR.
+const iosTls = { name: null, until: 0, error: null, at: 0, busy: null };
+function iosHttpsCheck(force = false) {
+  if (!phone || !phone.server) return Promise.resolve();
+  const now = Date.now();
+  const I = require('./lib/ipacache');
+  const serving = !!phone.ios && phone.ios.name === iosTls.name;
+  const wait = serving && iosTls.until - now > I.RENEW_MS ? 6 * 3600 * 1000 : 30 * 60 * 1000;
+  if (!force && (serving || iosTls.error) && now - iosTls.at < wait) return Promise.resolve();
+  if (!iosTls.busy) iosTls.busy = iosHttpsRun().catch((err) => { log(`ios https: ${err.message}`); if (!phone || !phone.ios) iosTls.error = 'failed'; }).finally(() => {
+    iosTls.at = Date.now();
+    iosTls.busy = null;
+    if (phone) send('wa:phone', phoneStatus());
+  });
+  return iosTls.busy;
+}
+async function iosHttpsRun() {
+  const T = require('./lib/tailscale');
+  const I = require('./lib/ipacache');
+  // A failed check while serving a certificate still good keeps it (logged): it is tried again in 30 minutes.
+  const fail = async (error) => {
+    if (error !== 'windows' && phone && phone.ios && iosTls.until > Date.now()) { log(`ios https: ${error}; keeps serving the certificate it has`); return; }
+    iosTls.error = error;
+    if (phone) await phone.serveIos(null);
+  };
+  if (process.platform !== 'win32') return fail('windows');
+  const exe = tsExe();
+  if (!exe) return fail('notailscale');
+  const st = await tsRun(exe, ['status', '--json', '--peers=false'], 10000);
+  if (T.parseStatus(st.out).state !== 'Running') return fail('notailscale');
+  const name = T.certDomain(st.out);
+  if (!name) return fail('nohttps');
+  const dir = path.join(app.getPath('userData'), 'ios-https');
+  const crt = path.join(dir, 'tls.crt');
+  const key = path.join(dir, 'tls.key');
+  const read = () => { try { return { cert: fs.readFileSync(crt, 'utf8'), key: fs.readFileSync(key, 'utf8') }; } catch { return null; } };
+  let tls = read();
+  if (!tls || I.certCheck(tls.cert, name).renew) {
+    fs.mkdirSync(dir, { recursive: true });
+    const r = await tsRun(exe, ['cert', '--cert-file', crt, '--key-file', key, name], 3 * 60 * 1000);
+    if (r.err) {
+      log(`ios https: tailscale cert ${name}: ${T.lastLine(`${r.out}\n${r.err.message}`)}`);
+      return fail(T.certFailure(`${r.out}\n${r.err.message}`));
+    }
+    log(`ios https: certificate for ${name}`);
+    tls = read();
+  }
+  const c = tls ? I.certCheck(tls.cert, name) : { ok: false };
+  if (!c.ok) return fail('failed');
+  Object.assign(iosTls, { name, until: c.until });
+  if (!phone) return undefined;
+  const ok = await phone.serveIos({ ...tls, name });
+  iosTls.error = ok ? null : phone.iosError === 'inuse' ? 'inuse' : 'failed';
+  return undefined;
+}
 const phoneOn = () => !!((readJsonFile(uiFile()) || {}).phone || {}).enabled;
+// A window's wait as the phone reads it, one rule with the sidebar (renderer/common.js askOf): the hook's, or else a
+// Claude pane that asks by its screen or session record as a question of that pane (now when not known: the phone
+// needs a time).
+function phoneAwaiting(w) {
+  const a = require('./renderer/common').askOf(w);
+  return a ? { app: a.app, event: a.event, at: a.at || Date.now(), pane: a.pane || null } : null;
+}
+// An agent's status as the phone reads it: 'waiting' for each pane that asks (paneAsks: two asking in one window both
+// count on its badge), never 'waiting' for one whose menu was answered before its record was read again.
+function phoneAgentStatus(x) {
+  const asks = require('./renderer/common').paneAsks(x);
+  return asks ? 'waiting' : x.status === 'waiting' ? 'idle' : x.status || null;
+}
 function phoneState() {
   const W = require('./renderer/assistant'); // its pure part: the same items and suggestions as the page
   const tree = last.tree || [];
   const a = assistPublic();
-  const items = [...W.waiting(tree, Date.now()), ...a.findings].map((it) => ({ ...it, ideas: W.suggestions(tree, it) }));
+  // An idea's text goes to an agent: in the PC's screen language, as the page sends it (assistant.js promptText).
+  const items = [...W.waiting(tree, Date.now()), ...a.findings].map((it) => ({ ...it, ideas: W.suggestions(tree, it).map((x) => (x.text ? { ...x, text: T(x.text) } : x)) }));
   const mr = mrState();
   const mem = memPublic();
   return {
     at: Date.now(), host: hub ? hub.profile.ssh.host : '', connected: !!(last.status && last.status.ok),
     projects: tree.map((p) => ({ key: p.key, name: p.name, session: p.session, windows: p.windows.map((w) => ({
       index: w.index, name: w.name, claude: !!w.claude, codex: !!w.codex,
-      agents: (w.agents || []).map((x) => ({ kind: x.kind, pane: x.pane, status: x.status || null })),
-      awaiting: w.awaiting ? { app: w.awaiting.app, event: w.awaiting.event, at: w.awaiting.at, pane: w.awaiting.pane || null } : null })) })),
+      agents: (w.agents || []).map((x) => ({ kind: x.kind, pane: x.pane, status: phoneAgentStatus(x), folder: x.folder || null, name: x.name || null })),
+      awaiting: phoneAwaiting(w) })) })),
     assistant: { at: a.at, error: a.error, groups: W.groups(tree, items, (p) => p.name), actions: a.actions },
     mr: { connected: mr.connected, rows: (mr.rows || []).slice(0, 20) },
     mem: { level: mem.level, alerts: (mem.alerts || []).map((x) => x.text) },
@@ -2537,26 +2807,157 @@ async function phoneScreen({ session, window, pane }) {
   if (text === 'WA_NOPANE') throw new Error('그 창을 찾지 못했습니다');
   return text.split('\n').slice(-80).join('\n').slice(-12000);
 }
+// 답할 것 on the phone: the Claude panes of the sidebar's windows waiting on the person, with the menu on their screen
+// (lib/phone.js pending), every pane captured in one run over the control channel.
+function phonePending() {
+  tmuxOnly();
+  return require('./lib/phone').pending(last.tree || [], async (script) => (await hub.control.run(script, 15000)).out);
+}
+// A Claude pane's conversation from its transcript (lib/history.js), for the phone's 대화만 view: the newest page, or
+// the page before message `before`. The same pane checks as phoneScreen; a Codex pane has none. The newest page is
+// kept per pane, so a poll while the transcript has not grown costs no reading on the server.
+const historyCache = new Map(); // pane -> { sid, size, page }
+async function phoneHistory({ session, window, pane, before }) {
+  tmuxOnly();
+  const w = Number.isInteger(window) ? window : null;
+  const win = (last.tree || []).filter((p) => p.session === session).flatMap((p) => p.windows).find((x) => x.index === w);
+  if (!win) throw new Error('그 창을 찾지 못했습니다');
+  const agent = /^%\d+$/.test(String(pane)) ? (win.agents || []).find((a) => a.pane === pane) : null;
+  if (!agent) throw new Error('그 AI를 찾지 못했습니다');
+  if (agent.kind !== 'claude') return { none: true };
+  const H = require('./lib/history');
+  const older = Number.isInteger(before);
+  const kept = older ? null : historyCache.get(pane);
+  const r = H.parse((await hub.control.run(H.script({ pane, before: older ? before : null, sid: kept && kept.sid, size: kept && kept.size }), 15000)).out);
+  if (r.same && kept) return kept.page;
+  if (r.none || r.same) { historyCache.delete(pane); return { none: true }; }
+  const page = { sid: r.sid, messages: r.messages || [], more: !!r.more };
+  if (!older) {
+    historyCache.delete(pane);
+    historyCache.set(pane, { sid: r.sid, size: r.size, page });
+    if (historyCache.size > 20) historyCache.delete(historyCache.keys().next().value);
+  }
+  return page;
+}
+// 남은 일 요약 (lib/summary.js) of a Claude pane, for the page and the phone: the same pane checks as phoneHistory; the
+// transcript is read over the control channel (quick), the summary runs over an ssh of its own (seconds to a minute).
+let summarizer = null;
+async function paneSummary({ session, window, pane, fresh }) {
+  tmuxOnly();
+  const w = Number.isInteger(window) ? window : null;
+  const win = (last.tree || []).filter((p) => p.session === session).flatMap((p) => p.windows).find((x) => x.index === w);
+  if (!win) throw new Error('그 창을 찾지 못했습니다');
+  const agent = /^%\d+$/.test(String(pane)) ? (win.agents || []).find((a) => a.pane === pane) : null;
+  if (!agent) throw new Error('그 AI를 찾지 못했습니다');
+  if (agent.kind !== 'claude') return { none: true };
+  const S = require('./lib/summary');
+  if (!summarizer) {
+    summarizer = new S.Summarizer({
+      lang: () => language().lang,
+      read: (p, kept) => S.readTranscript(async (script) => (await hub.control.run(script, 15000)).out, p, kept),
+      run: async (prompt) => S.parseRun(await runOn(serverOf('main'), S.runScript(prompt), (S.RUN_TIMEOUT_S + 30) * 1000)),
+    });
+  }
+  const t0 = Date.now();
+  const r = S.view(await summarizer.summarize(pane, { fresh: fresh === true }));
+  if (!r.none && !r.cached) log(`summary ${session}:${w} ${pane}: ${Date.now() - t0} ms`);
+  return r;
+}
+ipcMain.handle('wa:pane-summary', (_e, x) => paneSummary(x && typeof x === 'object' ? { session: String(x.session || ''), window: Number(x.window), pane: x.pane, fresh: x.fresh } : {}));
+// 사용량 for the phone: the last read while under a minute old (fresh, the phone's 새로 읽기: ten seconds), else a read
+// like the page's own refresh (no logins asked).
+let phoneUsageRead = null;
+async function phoneUsage({ fresh } = {}) {
+  if (usageLast && Date.now() - usageLast.at < (fresh ? 10000 : 60000)) return usageLast;
+  if (!phoneUsageRead) phoneUsageRead = readUsage(false).then(() => usageLast).finally(() => { phoneUsageRead = null; });
+  return phoneUsageRead;
+}
+// Agent 전환 from the phone: the Claude pane it shows (one of the window's agents, as phoneScreen checks) moves to a
+// registered Claude account of the main server, by the same code as the 사용량 card click (switchAccount, lib/switch.js).
+async function phoneSwitch({ session, window, pane, agent, mode }) {
+  tmuxOnly();
+  const w = Number.isInteger(window) ? window : null;
+  const win = (last.tree || []).filter((p) => p.session === session).flatMap((p) => p.windows).find((x) => x.index === w);
+  if (!win) throw new Error('그 창을 찾지 못했습니다');
+  const a = /^%\d+$/.test(String(pane)) ? (win.agents || []).find((x) => x.pane === pane) : null;
+  if (!a) throw new Error('그 AI를 찾지 못했습니다');
+  if (a.kind !== 'claude') throw new Error('Codex는 실행 중에 계정을 바꿀 수 없습니다');
+  return switchAccount(session, w, agent, mode, pane, 'phone');
+}
+// 모니터 on a tablet (lib/btopstream.js): btop on a server the tablet picked (one of btopChoices, as the btop window
+// offers them; lib/phone.js checks the id too) in a pty of the tablet's size, the btop window's way (spawnBtop).
+function phoneBtop({ cols, rows, server }) {
+  tmuxOnly();
+  const id = String(server || 'main');
+  if (!btopChoices().some((x) => x.id === id)) throw new Error('그 서버를 찾지 못했습니다');
+  const { t, typer } = spawnBtop(id, cols, rows);
+  if (typer) t.onData((d) => typer(d));
+  return t;
+}
+// 전체 MR on a tablet (lib/groupmrs.js): the open MRs of the group most of 배포 현황's projects are in, one read shared
+// by every device. Not connected: the saved token is tried, as 내 MR does.
+let groupMrs = null;
+function phoneGroupMrs({ refresh }) {
+  const G = require('./lib/groupmrs');
+  if (!groupMrs) groupMrs = new G.GroupMrs({ api: () => deploy.api, group: () => G.groupOf(deployProjects().projects), log });
+  if (!deploy.api) mrStart().catch((err) => log(`mr watch: ${err.message}`));
+  return groupMrs.get({ refresh });
+}
+// 전체 MR's detail on the tablet: the pipeline and jobs of one MR of that list.
+function phoneMrPipeline({ ref }) {
+  if (!groupMrs) throw new Error('MR 목록을 먼저 읽어 주세요.');
+  return groupMrs.pipeline(ref);
+}
+// 파일 on the phone: the files page's lists (~/outbox, ~/inbox, the shared folder; labels as the PC's tabs show them),
+// a file of one fetched by the same code as 서버에서 받기 (files.downloadOne, through the transfer queue, so the PC shows
+// it too) into dest, and the phone's uploads by the same code as a drop (uploadPaths).
+async function phoneFiles(area) {
+  tmuxOnly();
+  const files = require('./lib/files');
+  const f = files.folders(hub.profile);
+  return { files: await files.listOutbox(sshPath(), hub.profile, areaOf(area)),
+    labels: { outbox: `~/${f.outbox}`, inbox: `~/${f.inbox}`, shared: `공유 폴더 ${f.shared}` } };
+}
+function phoneDownload({ area, file, dest, signal: outer, onBytes }) {
+  tmuxOnly();
+  const files = require('./lib/files');
+  let done = 0;
+  return queueTransfer('download', file.name, (own, progress) =>
+    files.downloadOne(sshPath(), hub.profile, file, dest, { area: areaOf(area), signal: AbortSignal.any([own, outer]),
+      onBytes: (n) => { done += n; progress(done, file.size); onBytes(n); } }));
+}
+// The phone never replaces a file on the server: a name already there gets " (2)", " (3)", ... (files.freePath), and the
+// path the phone puts in its reply box is that final one.
+async function phoneUpload({ path: p, signal }) {
+  tmuxOnly();
+  return uploadPaths([await require('./lib/files').freePath(sshPath(), hub.profile, p)], true, undefined, signal);
+}
 async function startPhone() {
   if (!phoneOn() || !hub || userMode() !== 'tmux') { if (phone) { await phone.stop(); phone = null; send('wa:phone', phoneStatus()); } return phoneStatus(); }
   if (!phone) {
     const { PhoneLink } = require('./lib/phone');
-    phone = new PhoneLink({ dir: app.getPath('userData'), name: require('os').hostname(), log, getState: phoneState, screen: phoneScreen,
-      act: (req) => assistantAct(req, 'phone'), apk: () => (apkCache ? apkCache.file() : null) });
+    phone = new PhoneLink({ dir: app.getPath('userData'), name: require('os').hostname(), log, getState: phoneState, screen: phoneScreen, history: phoneHistory, summary: paneSummary, pending: phonePending, paneName,
+      act: (req) => assistantAct(req, 'phone'), apk: () => (apkCache ? apkCache.file() : null), ipa: phoneIpa,
+      mrs: ({ refresh }) => { if (refresh) mrRefresh(); return mrState(); }, usage: phoneUsage, switchAccount: phoneSwitch, btop: phoneBtop,
+      btopServers: () => (userMode() === 'tmux' ? btopChoices() : []), groupMrs: phoneGroupMrs, mrPipeline: phoneMrPipeline,
+      files: phoneFiles, download: phoneDownload, upload: phoneUpload });
     phone.on('change', () => send('wa:phone', phoneStatus()));
     phone.on('paired', (d) => send('wa:phone-paired', d));
     phone.on('pair-request', (d) => send('wa:phone-pair-request', d));
   }
   const wasOn = !!phone.server;
   const st = await phone.start();
-  if (!wasOn && st.on) apkCheck(); // a link (re)started: a phone may connect soon
+  if (!wasOn && st.on) { apkCheck(); ipaCheck(); } // a link (re)started: a phone may connect soon
+  if (st.on && !phone.ios) iosHttpsCheck(); // 아이폰 설치's HTTPS (again after an address change); a failure waits 30 minutes
   return st;
 }
 function phoneStatus() {
-  return phone ? { enabled: phoneOn(), ...phone.status() } : { enabled: phoneOn(), on: false, error: null, devices: [], connected: [], address: null };
+  const apk = apkCache ? apkCache.current() : null; // 앱 설치 QR needs it
+  const ios = { ipa: ipaCache ? ipaCache.current() : null, name: iosTls.name, error: iosTls.error, busy: !!iosTls.busy };
+  return phone ? { enabled: phoneOn(), ...phone.status(), apk, iosApp: ios } : { enabled: phoneOn(), on: false, error: null, devices: [], connected: [], address: null, apk, iosApp: ios };
 }
 setInterval(() => { if (phone) { phone.heartbeat(); startPhone().catch((err) => log(`phone: ${err.message}`)); } }, 30000); // Tailscale may come up later
-setInterval(() => { if (phone) apkCheck(); }, 30 * 60 * 1000); // a newly published APK reaches the phones within half an hour
+setInterval(() => { if (phone) { apkCheck(); ipaCheck(); iosHttpsCheck(); } }, 5 * 60 * 1000); // a newly published APK or IPA reaches the PCs within five minutes (a small manifest read over ssh)
 ipcMain.handle('wa:phone-status', () => phoneStatus());
 ipcMain.handle('wa:phone-enable', async (_e, on) => {
   saveUi({ phone: { ...((readJsonFile(uiFile()) || {}).phone || {}), enabled: !!on } });
@@ -2565,8 +2966,122 @@ ipcMain.handle('wa:phone-enable', async (_e, on) => {
 });
 ipcMain.handle('wa:phone-pair', () => { if (!phone) throw new Error('폰 연결이 켜져 있지 않습니다'); return JSON.stringify(phone.startPairing()); });
 ipcMain.handle('wa:phone-pair-cancel', () => { if (phone) phone.cancelPairing(); });
+// 앱 설치 QR: a download link for a phone without the app (lib/phone.js startInstall), with the build it serves.
+ipcMain.handle('wa:phone-install-qr', () => {
+  if (!phone || !phone.server) throw new Error('폰 연결이 켜져 있지 않습니다');
+  const cur = apkCache ? apkCache.current() : null;
+  const f = apkCache ? apkCache.file() : null;
+  if (!cur || !f || !fs.existsSync(f)) { apkCheck(); throw new Error('PC에 받아 둔 앱 설치 파일이 아직 없습니다. 잠시 뒤 다시 눌러 주세요.'); }
+  return { ...phone.startInstall(), code: cur.code, sha256: cur.sha256, size: cur.size };
+});
+ipcMain.handle('wa:phone-install-cancel', () => { if (phone) phone.cancelInstall(); });
+// 아이폰 설치 QR: the itms-services link to this PC's manifest, or { error } (renderer/phone.js says what to do). Not
+// ready: the certificate is tried again now (the first `tailscale cert` may take a minute).
+ipcMain.handle('wa:phone-ios-qr', async () => {
+  if (!phone || !phone.server) throw new Error('폰 연결이 켜져 있지 않습니다');
+  const I = require('./lib/ipacache');
+  if (!phone.ios || iosTls.error) await iosHttpsCheck(true);
+  const base = phone.iosBase();
+  if (!base) return { error: iosTls.error || 'failed', adminUrl: require('./lib/tailscale').HTTPS_ADMIN_URL };
+  const ipa = ipaCache ? ipaCache.current() : null;
+  if (!ipa) { ipaCheck(); return { error: 'noipa' }; }
+  return { url: I.installUrl(`${base}/ios/manifest.plist`), version: ipa.version, build: ipa.build, teamName: ipa.teamName };
+});
 ipcMain.handle('wa:phone-pair-answer', (_e, ok) => !!(phone && phone.answerPairing(!!ok)));
 ipcMain.handle('wa:phone-remove', (_e, id) => { if (phone) phone.removeDevice(String(id)); return phoneStatus(); });
+
+// 설정 > 폰 연결 > Tailscale 준비 (renderer/phone.js, lib/tailscale.js), Windows only: is Tailscale installed and
+// logged in on this PC, install it with winget, log it in. Fixed arguments through execFile/spawn, no shell.
+let tsVersion = null; // { exe, text }: `tailscale version`, read once per exe (and again after an install)
+let tsInstalling = false;
+let tsLogin = null; // the running `tailscale up`: it waits until the browser login is done
+let tsLoginUrl = null;
+const tsExe = () => require('./lib/tailscale').exeCandidates().find((f) => { try { return fs.statSync(f).isFile(); } catch { return false; } }) || null;
+// true when the browser opened; when it did not, the guide shows the address instead
+const tsOpen = (u) => shell.openExternal(u).then(() => true, (err) => { log(`tailscale: open ${u}: ${err.message}`); return false; });
+function tsRun(exe, args, ms) {
+  return new Promise((resolve) => {
+    require('child_process').execFile(exe, args, { windowsHide: true, timeout: ms, maxBuffer: 4 << 20 },
+      (err, stdout) => resolve({ err, out: String(stdout || '') }));
+  });
+}
+async function tailscaleStatus() {
+  if (process.platform !== 'win32') return { windows: false };
+  const T = require('./lib/tailscale');
+  const exe = tsExe();
+  if (!exe) return { windows: true, installed: false, installing: tsInstalling };
+  if (!tsVersion || tsVersion.exe !== exe) { const v = await tsRun(exe, ['version'], 10000); tsVersion = { exe, text: v.err ? null : T.versionOf(v.out) }; }
+  const s = await tsRun(exe, ['status', '--json', '--peers=false'], 10000); // exits non-zero when logged out: the JSON is still there
+  return { windows: true, installed: true, version: tsVersion.text, ...T.parseStatus(s.out), loggingIn: !!tsLogin };
+}
+ipcMain.handle('wa:tailscale-status', () => tailscaleStatus());
+// winget asks Windows for admin rights once. No winget, or it failed: the download page opens instead.
+ipcMain.handle('wa:tailscale-install', async () => {
+  if (process.platform !== 'win32') return { ok: false, reason: 'Windows PC에서만 설치할 수 있습니다' };
+  if (tsExe()) return { ok: true, status: await tailscaleStatus() };
+  if (tsInstalling) return { ok: false, reason: '이미 설치하고 있습니다' };
+  const T = require('./lib/tailscale');
+  tsInstalling = true;
+  try {
+    const r = await new Promise((resolve) => {
+      let out = '';
+      let timedOut = false;
+      let p;
+      try { p = require('child_process').spawn('winget.exe', T.WINGET_ARGS, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }); } catch (err) { resolve({ code: null, spawnErr: err.code || 'UNKNOWN', out: err.message }); return; }
+      const timer = setTimeout(() => { timedOut = true; p.kill(); }, 15 * 60 * 1000);
+      const take = (d) => { out = (out + d).slice(-20000); };
+      p.stdout.on('data', take);
+      p.stderr.on('data', take);
+      p.on('error', (err) => { clearTimeout(timer); resolve({ code: null, spawnErr: err.code || 'UNKNOWN', out: err.message }); });
+      p.on('close', (code) => { clearTimeout(timer); resolve({ code, timedOut, out }); });
+    });
+    log(`tailscale install: winget ${r.spawnErr || (r.timedOut ? 'timeout' : T.exitText(r.code))} ${T.lastLine(r.out)}`);
+    tsVersion = null;
+    if (tsExe()) return { ok: true, status: await tailscaleStatus() };
+    const f = T.installFailure(r);
+    if (!f.download) return { ok: false, reason: f.reason };
+    const opened = await tsOpen(T.DOWNLOAD_URL);
+    return { ok: false, reason: f.reason, opened, url: opened ? null : T.DOWNLOAD_URL };
+  } finally { tsInstalling = false; }
+});
+// Plain `tailscale up`, no flags (`login` would start an empty profile and drop this PC's settings): it prints the
+// login link and waits; the link opens in the browser. Flags it refuses: the tray icon's login is the way.
+ipcMain.handle('wa:tailscale-login', async () => {
+  if (process.platform !== 'win32') return { ok: false, reason: 'Windows PC에서만 쓸 수 있습니다' };
+  const T = require('./lib/tailscale');
+  const exe = tsExe();
+  if (!exe) return { ok: false, reason: '이 PC에 Tailscale이 없습니다. 이전 단계에서 설치하세요.' };
+  const st = await tailscaleStatus();
+  if (st.state === 'Running') return { ok: true, status: st };
+  if (!st.state) return { ok: false, reason: T.loginError('failed to connect to local Tailscale service') };
+  if (st.state === 'NeedsMachineAuth') return { ok: false, reason: '관리자가 이 기기를 승인해야 합니다. 승인되면 여기에 연결됨이 보입니다.' };
+  const url = st.authUrl || (tsLogin && tsLoginUrl);
+  if (url) return (await tsOpen(url)) ? { ok: true, opened: true } : { ok: true, url };
+  if (tsLogin) return { ok: true, waiting: true };
+  return new Promise((resolve) => {
+    let out = '';
+    let done = false;
+    const finish = (r) => { if (!done) { done = true; resolve(r); } };
+    const p = require('child_process').spawn(exe, ['up'], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    tsLogin = p;
+    tsLoginUrl = null;
+    const killer = setTimeout(() => p.kill(), 10 * 60 * 1000);
+    const wait = setTimeout(() => finish({ ok: true, waiting: true }), 20000);
+    const take = (d) => {
+      out = (out + d).slice(-8000);
+      const u = T.loginUrl(out, true);
+      if (u && !tsLoginUrl) { tsLoginUrl = u; tsOpen(u).then((ok) => finish(ok ? { ok: true, opened: true } : { ok: true, url: u })); }
+    };
+    p.stdout.on('data', take);
+    p.stderr.on('data', take);
+    const end = (r) => { clearTimeout(killer); clearTimeout(wait); if (tsLogin === p) { tsLogin = null; tsLoginUrl = null; } finish(r); };
+    p.on('error', (err) => { log(`tailscale up: ${err.message}`); end({ ok: false, reason: T.loginError(err.message) }); });
+    p.on('close', (code) => {
+      if (code !== 0) log(`tailscale up: exit ${T.exitText(code)} ${T.lastLine(out)}`);
+      end(code === 0 ? { ok: true } : { ok: false, reason: T.loginError(out) });
+    });
+  });
+});
 
 // 컴퓨터 절전 방지 (renderer/awake.js), per PC in ui.json: 'system' keeps the PC from sleeping, 'display' keeps the
 // screen on and the screen saver off as well. Only while the app runs: Electron lifts the blocker when it quits.
@@ -2618,7 +3133,8 @@ function mainAgent(agentId) {
 }
 // 사용량 card click: the Claude in that tmux window restarts under the agent's account (lib/switch.js). Over
 // an ssh of its own: a switch waits for /exit and the new start, which would hold the control channel.
-ipcMain.handle('wa:switch-account', async (_e, session, window, agentId, mode) => {
+// pane: the phone's Claude among the window's (phoneSwitch checked it is one), else the window's active pane.
+async function switchAccount(session, window, agentId, mode, pane = null, source = 'page') {
   tmuxOnly();
   const ag = mainAgent(agentId);
   if (ag.kind !== 'claude') throw new Error('Claude 계정만 바꿀 수 있습니다');
@@ -2627,12 +3143,13 @@ ipcMain.handle('wa:switch-account', async (_e, session, window, agentId, mode) =
   // fresh: no conversation to carry; force: Claude at work is stopped first and told to go on. The user agreed to either.
   const how = ['switch', 'fresh', 'force'].includes(mode) ? mode : 'check';
   const doIt = how !== 'check';
-  const out = await runOn(serverOf('main'), sw.switchScript(String(session), Number(window), folder, how), how === 'force' ? 150000 : doIt ? 60000 : 20000);
+  const out = await runOn(serverOf('main'), sw.switchScript(String(session), Number(window), folder, how, pane), how === 'force' ? 150000 : doIt ? 60000 : 20000);
   const r = sw.parse(out);
-  if (doIt) log(`account switch${how === 'switch' ? '' : ` (${how})`} ${session}:${window} -> ${folder || '.claude'}: ${r.ok ? (r.started ? 'started' : 'typed') : r.reason}${r.nudge ? ` nudge ${r.nudge}` : ''}`);
+  if (doIt) log(`account switch${how === 'switch' ? '' : ` (${how})`} ${session}:${window}${pane ? ` ${pane}` : ''} -> ${folder || '.claude'}${source === 'page' ? '' : ` from ${source}`}: ${r.ok ? (r.started ? 'started' : 'typed') : r.reason}${r.nudge ? ` nudge ${r.nudge}` : ''}`);
   if (doIt && r.ok && hub) hub.readAgentsSoon(); // the card mark follows the new account at the next probe
   return r;
-});
+}
+ipcMain.handle('wa:switch-account', (_e, session, window, agentId, mode) => switchAccount(session, window, agentId, mode));
 // 재인증: the login window of that agent's config folder.
 ipcMain.handle('wa:agent-login', (_e, agentId, term) => {
   tmuxOnly();
@@ -2782,11 +3299,11 @@ function dirtyDocsWindows() { return [...docsWins.values()].filter((d) => d.dirt
 function confirmDocsDirty(action, only) {
   const list = only ? [only] : dirtyDocsWindows();
   if (!list.length) return true;
-  const choice = dialog.showMessageBoxSync(only ? only.win : (win || undefined), {
+  const choice = dialog.showMessageBoxSync(only ? only.win : (win || undefined), boxText({
     type: 'warning', buttons: ['취소', action], defaultId: 0, cancelId: 0, title: 'MD 편집/조회',
     message: '저장하지 않은 내용이 있습니다.',
     detail: `${action}하면 MD 편집/조회 창의 저장하지 않은 내용을 버립니다.`,
-  });
+  }));
   if (choice !== 1) return false;
   for (const d of list) d.dirty = false; // asked once: the windows closing next do not ask again
   return true;
@@ -2802,7 +3319,7 @@ function openDocsWindow(state) {
     if (b.x + b.width > a.x + a.width || b.y + b.height > a.y + a.height) { b.x = a.x; b.y = a.y; }
   }
   const w = new BrowserWindow({
-    ...b, minWidth: 600, minHeight: 400, backgroundColor: '#1e1e1e', title: 'MD 편집/조회',
+    ...b, minWidth: 600, minHeight: 400, backgroundColor: '#1e1e1e', title: T('MD 편집/조회'),
     autoHideMenuBar: true, webPreferences: webPreferences(path.join(__dirname, 'preload.js')),
   });
   const id = w.webContents.id; // webContents is gone by 'closed'
@@ -2947,7 +3464,7 @@ function startChat() {
     if (!initial && others.length && chatNotifyOn() && !(win && win.isFocused() && chatState.visible) && Notification.isSupported()) {
       const m = others[others.length - 1];
       if (!chatState.profiles[m.user]) loadChatProfiles(false);
-      const n = new Notification({ title: `채팅 · ${chatName(m.user)}`, body: m.text.slice(0, 200) });
+      const n = toast({ title: `${T('채팅')} · ${chatName(m.user)}`, body: m.text.slice(0, 200) }, true);
       toasts.add(n);
       n.on('close', () => toasts.delete(n));
       n.on('click', () => { toasts.delete(n); if (win) { if (win.isMinimized()) win.restore(); win.focus(); send('wa:chat-open'); } });
@@ -3208,7 +3725,10 @@ async function repairFolders(parsed, agents) {
   return fresh;
 }
 
-ipcMain.handle('wa:usage', async (_e, withAuth) => {
+// The 사용량 cards: the page's read (withAuth: logins and the services asked again too) and the phone's (lib/phone.js
+// usageView), which takes the last read while it is under a minute old.
+let usageLast = null; // { at, r }: the last read's result
+async function readUsage(withAuth) {
   tmuxOnly();
   const usage = require('./lib/usage');
   const limits = require('./lib/limits');
@@ -3281,8 +3801,11 @@ ipcMain.handle('wa:usage', async (_e, withAuth) => {
   const shown = results.filter((x) => usage.cardShown(x.agent, x, usageShown.has(x.agent.id), x.seen));
   usageShown = new Set(shown.map((x) => x.agent.id));
   if (main && main.parsed) usageRead = true;
-  return { agents: shown.map((x) => x.agent), servers: reg.servers.map((s) => ({ id: s.id, name: s.name })), results: shown };
-});
+  const out = { agents: shown.map((x) => x.agent), servers: reg.servers.map((s) => ({ id: s.id, name: s.name })), results: shown };
+  usageLast = { at: Date.now(), r: out };
+  return out;
+}
+ipcMain.handle('wa:usage', (_e, withAuth) => readUsage(withAuth));
 
 // Uses one limit-reset coupon of a registered agent (the card's 초기화 쿠폰, after the user agreed) and answers at
 // once; that agent is then read fresh again in the background and wa:usage-changed tells the page to show it.
@@ -3392,26 +3915,34 @@ function btopChoices() {
   return require('./lib/sessions').btopChoices(registry().servers, sessions);
 }
 
-// Starts (or switches) btop window `id` on a server or a saved session.
-function startBtop(id, serverId) {
-  const b = btops.get(id);
-  if (!b) throw new Error('서버 모니터링 창이 없습니다');
+// btop on a server or a saved session (a btopChoices id) in a new pty of that size: the btop windows' and the tablet
+// monitor's one way there. -> { t: pty, srv, typer: fn(data) | null }
+function spawnBtop(serverId, cols, rows) {
   const S = require('./lib/sessions');
   const sid = S.btopSessionId(serverId);
   const session = sid && readSessions().find((x) => x.id === sid && S.isSsh(x));
   if (sid && !session) throw new Error('저장된 세션이 없습니다');
   const srv = session ? { id: serverId, name: session.name } : serverOf(serverId);
   const profile = session ? S.sessionProfile(session) : require('./lib/registry').serverProfile(srv);
-  stopBtop(id);
   const args = [...require('./lib/remote').sshArgs(profile, { tty: true }), btopCommand(srv)];
-  const t = require('@lydell/node-pty').spawn(sshPath(), args, { name: 'xterm-256color', cols: b.size.cols, rows: b.size.rows });
+  const t = require('@lydell/node-pty').spawn(sshPath(), args, { name: 'xterm-256color', cols, rows });
+  // A session's stored password goes into ssh's login prompt, as in its own tab; else the prompt shows there.
+  const typer = session ? S.passwordTyper(sessionPassword(session), (text) => t.write(text), { user: session.user, host: session.host }) : null;
+  return { t, srv, typer };
+}
+
+// Starts (or switches) btop window `id` on a server or a saved session.
+function startBtop(id, serverId) {
+  const b = btops.get(id);
+  if (!b) throw new Error('서버 모니터링 창이 없습니다');
+  const { t, srv, typer } = spawnBtop(serverId, b.size.cols, b.size.rows); // a server or session not there throws here, the running btop kept
+  stopBtop(id);
   b.pty = t;
   b.server = srv.id;
-  // A session's stored password goes into ssh's login prompt, as in its own tab; else the prompt shows here.
-  b.typer = session ? S.passwordTyper(sessionPassword(session), (text) => t.write(text), { user: session.user, host: session.host }) : null;
+  b.typer = typer;
   saveUi({ btopServer: srv.id });
   saveBtopWindows();
-  if (!b.win.isDestroyed()) b.win.setTitle(`서버 모니터링 · ${srv.name}`);
+  if (!b.win.isDestroyed()) b.win.setTitle(T(`서버 모니터링 · ${srv.name}`));
   const to = (channel, ...a) => { if (!b.win.isDestroyed()) b.win.webContents.send(channel, ...a); };
   t.onData((d) => { to('wa:data', 'btop', d); if (b.typer && b.pty === t) b.typer(d); });
   t.onExit(({ exitCode }) => {
@@ -3526,9 +4057,10 @@ ipcMain.handle('wa:session-delete', (_e, id) => {
 // Adds the ssh sessions of a MobaXterm.ini (passwords stay in MobaXterm: they are under its master key).
 // A session with the same name, address, port and account is not added twice.
 ipcMain.handle('wa:sessions-import', async () => {
+  if (!platform.features.mobaxterm) throw new Error('MobaXterm 가져오기는 Windows PC에서만 됩니다');
   const S = require('./lib/sessions');
   const ini = path.join(process.env.APPDATA || os.homedir(), 'MobaXterm', 'MobaXterm.ini');
-  const r = await dialog.showOpenDialog(win, {
+  const r = await openDialog(win, {
     title: 'MobaXterm 설정 파일 (MobaXterm.ini)', defaultPath: fs.existsSync(ini) ? ini : undefined,
     properties: ['openFile'], filters: [{ name: 'MobaXterm.ini', extensions: ['ini'] }],
   });
@@ -3859,7 +4391,7 @@ ipcMain.handle('wa:ssh-log-set', (e, c) => {
 });
 ipcMain.handle('wa:ssh-log-pick-dir', async (e) => {
   fromMain(e);
-  const r = await dialog.showOpenDialog(win, { title: '세션 로그 저장 폴더', defaultPath: sshLogConfig().dir, properties: ['openDirectory', 'createDirectory'] });
+  const r = await openDialog(win, { title: '세션 로그 저장 폴더', defaultPath: sshLogConfig().dir, properties: ['openDirectory', 'createDirectory'] });
   return r.canceled || !r.filePaths.length ? null : r.filePaths[0];
 });
 ipcMain.handle('wa:ssh-log-open-dir', async (e, dir) => {
@@ -3969,7 +4501,7 @@ ipcMain.handle('wa:rdp-wifi', async (e, sid) => {
 
 ipcMain.handle('wa:rdp-open', async (e, sid) => {
   fromMain(e);
-  if (process.platform !== 'win32') throw new Error('원격 데스크톱은 Windows PC에서만 열 수 있습니다');
+  if (!platform.features.mstsc) throw new Error('외부 창 원격 데스크톱은 Windows PC에서만 열 수 있습니다. 앱 안의 원격 데스크톱 탭을 쓰세요');
   const R = require('./lib/rdp');
   const list = readSessions();
   const s = list.find((x) => x.id === String(sid) && x.kind === 'rdp');
@@ -4239,7 +4771,7 @@ function startFailed(err) {
     app.exit(1);
     return;
   }
-  dialog.showErrorBox('work-all을 시작하지 못했습니다', String((err && err.message) || err));
+  dialog.showErrorBox(T('work-all을 시작하지 못했습니다'), String((err && err.message) || err));
   app.exit(1);
 }
 
@@ -4264,6 +4796,10 @@ app.on('window-all-closed', () => app.quit());
 // on the server first (endAllLogins, at most a few seconds). Both waits run together, then the quit goes on.
 let quitWaited = false;
 app.on('before-quit', (e) => {
+  // A Mac quits (Cmd+Q, the Dock) before any window closes: the main window is closed first, so its questions
+  // (a deploy running, unsaved MD text) come before anything stops; its 'closed' quits again. Windows closes
+  // the window first by itself.
+  if (platform.isMac && !quitting && win && !win.isDestroyed()) { e.preventDefault(); win.close(); return; }
   quitting = true;
   if (quitWaited) return;
   const runs = !!(agentRuns && agentRuns.runs.size);

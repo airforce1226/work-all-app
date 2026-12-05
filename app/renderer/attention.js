@@ -4,12 +4,14 @@
 'use strict';
 const WaAttention = (() => {
   // The windows waiting for an answer: the questions ('prompt', null) first, then the finished turns ('stop'), each the
-  // one waiting longest first: [{ session, window, at, event, app }].
-  function waiting(tree) {
+  // one waiting longest first: [{ session, window, at, event, app }]. pick(w): a window's wait (renderer/common.js
+  // askOf: a pane showing a menu asks too), its `awaiting` by default.
+  function waiting(tree, pick = (w) => w.awaiting) {
     const list = [];
     for (const p of tree || []) {
       for (const w of p.windows || []) {
-        if (w.awaiting) list.push({ session: p.session, window: w.index, at: w.awaiting.at || 0, event: w.awaiting.event || null, app: w.awaiting.app || '' });
+        const a = pick(w);
+        if (a) list.push({ session: p.session, window: w.index, at: a.at || 0, event: a.event || null, app: a.app || '' });
       }
     }
     const done = (x) => (x.event === 'stop' ? 1 : 0);

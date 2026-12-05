@@ -368,6 +368,10 @@ function mergeProjectDefaults(stored, defaults) {
 function friendlyError(message) {
   const text = String(message);
   if (text.includes('HTTP 401')) return 'GitLab 인증이 만료됐거나 토큰이 올바르지 않습니다(HTTP 401). GitLab 연결 설정에서 확인해 주세요.';
+  if (text.startsWith('GitLab connection failed')) {
+    const code = (/\(([^)]+)\)/.exec(text) || [])[1];
+    return `이 PC에서 GitLab에 닿지 못했습니다${code ? ` (${code})` : ''}. 브라우저로 GitLab이 열리는지, 사내망·VPN 연결을 확인해 주세요.`;
+  }
   if (text.includes('HTTP 403')) return '이 배포 정보를 조회할 권한이 없습니다(HTTP 403). GitLab 토큰과 프로젝트 접근 권한을 확인해 주세요.';
   return text;
 }

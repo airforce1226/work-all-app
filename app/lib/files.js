@@ -38,10 +38,12 @@ function folders(profile) {
   return f;
 }
 
-// Shell word for a listed area: ~/outbox, ~/inbox (own home) or the shared folder.
+// Shell word for a listed area: ~/outbox, ~/inbox (own home) or the shared folder; 'images' (the image folder, not
+// one the files page or the phone lists) only for freePath.
 function areaDir(profile, area) {
-  if (!AREAS.includes(area)) throw new Error('unknown area');
+  if (!AREAS.includes(area) && area !== 'images') throw new Error('unknown area');
   const f = folders(profile);
+  if (area === 'images') return '~/' + f.images;
   return area === 'shared' ? shellQuote(f.shared) : '~/' + (area === 'inbox' ? f.inbox : f.outbox);
 }
 
@@ -112,6 +114,7 @@ function isLink(full) {
 async function walk(root, top, skipped, signal) {
   const out = [];
   const stack = [{ dir: root, name: top }];
+  const seen = new Set(); // two names that differ only in their Unicode form would land on one server name
   let links = 0;
   while (stack.length) {
     if (aborted(signal)) throw canceled();
@@ -121,7 +124,9 @@ async function walk(root, top, skipped, signal) {
     try { children = await fs.promises.readdir(cur.dir, { withFileTypes: true }); } catch { skipped.push(cur.name); continue; }
     for (const c of children) {
       const full = path.join(cur.dir, c.name);
-      const name = cur.name + '/' + c.name;
+      const name = cur.name + '/' + c.name.normalize('NFC'); // a Mac lists 한글 names decomposed (NFD)
+      if (seen.has(name)) { skipped.push(name); continue; }
+      seen.add(name);
       if (c.isSymbolicLink() && isLink(full)) { links++; continue; }
       let st;
       try { st = c.isSymbolicLink() ? await fs.promises.stat(full) : null; } catch { skipped.push(name); continue; }
@@ -150,7 +155,7 @@ async function plan(paths, profile, signal) {
     const dest = st.isDirectory() ? f.inbox : isImage(p) ? f.images : f.inbox;
     const g = (groups[dest] = groups[dest] || { entries: [], tops: [] });
     // A drive root such as D:\ has no base name; use the letter.
-    const top = (path.basename(p) || p.replace(/[\\/:]/g, '')).trim();
+    const top = (path.basename(p) || p.replace(/[\\/:]/g, '')).trim().normalize('NFC'); // NFD from a Mac's Finder
     if (g.tops.includes(top)) continue; // the same name twice would only overwrite itself
     const before = skipped.length;
     const entries = st.isDirectory() ? await walk(p, top, skipped, signal) : [{ isDir: false, name: top, path: p }];
@@ -349,6 +354,35 @@ async function deleteOutbox(sshPath, profile, names, area = 'outbox') {
   return { deleted: gone.length - failed.length, failed };
 }
 
+// name, or name (2).ext, name (3).ext, ... : the first one not in taken (a Set).
+function freeName(name, taken) {
+  if (!taken.has(name)) return name;
+  const ext = path.extname(name);
+  const base = name.slice(0, name.length - ext.length);
+  for (let n = 2; ; n++) {
+    const c = `${base} (${n})${ext}`;
+    if (!taken.has(c)) return c;
+  }
+}
+
+// A file about to be uploaded that must not replace one on the server (the tar stream overwrites): renamed in its own
+// folder to the first name its server folder (the image folder or ~/inbox, as upload sends it) does not have yet, by
+// the same listing as the files page. -> its path, renamed or not
+async function freePath(sshPath, profile, file) {
+  const taken = new Set((await listOutbox(sshPath, profile, isImage(file) ? 'images' : 'inbox')).map((x) => x.name));
+  const name = freeName(path.basename(file), taken);
+  if (name === path.basename(file)) return file;
+  const to = path.join(path.dirname(file), name);
+  fs.renameSync(file, to);
+  return to;
+}
+
+// A pasted screenshot's name in the image folder, like File Drop: clip-yyyyMMdd-HHmmss.png (ext: another image type).
+function clipName(d = new Date(), ext = '.png') {
+  const two = (n) => String(n).padStart(2, '0');
+  return `clip-${d.getFullYear()}${two(d.getMonth() + 1)}${two(d.getDate())}-${two(d.getHours())}${two(d.getMinutes())}${two(d.getSeconds())}${ext}`;
+}
+
 // A server file name that Windows accepts (reserved characters and device names such as con.md).
 function localName(name) {
   let n = String(name).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/[. ]+$/, '');
@@ -391,4 +425,4 @@ async function downloadOne(sshPath, profile, file, dest, { onBytes, signal, area
   }
 }
 
-module.exports = { IMAGE_EXT, DEFAULTS, SHARED_DEFAULT, AREAS, areaDir, shellQuote, folders, tarHeader, plan, upload, listOutbox, deleteOutbox, localName, downloadOne };
+module.exports = { IMAGE_EXT, DEFAULTS, SHARED_DEFAULT, AREAS, areaDir, shellQuote, folders, tarHeader, plan, upload, listOutbox, deleteOutbox, freeName, freePath, clipName, localName, downloadOne };

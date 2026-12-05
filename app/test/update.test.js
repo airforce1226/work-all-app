@@ -106,7 +106,7 @@ test('checkAndInstall downloads, verifies, installs and keeps two builds', async
   const vdir = path.join(root, 'versions');
   process.env.WA_VERSIONS_DIR = vdir;
   const steps = [];
-  const run = (currentBuild, electronVersion = '38.8.6') => update.checkAndInstall({
+  const run = (currentBuild, electronVersion = '38.8.6') => update.checkAndInstall({ tag: '',
     channel: 'server', sshPath: fakeSsh, profile, currentBuild, electronVersion, tarExe: 'tar', tmpDir: path.join(root, 'tmp'),
     onStep: (s) => steps.push(s),
   });
@@ -138,11 +138,11 @@ test('checkAndInstall downloads, verifies, installs and keeps two builds', async
     versions.markBad(13, vdir);
     assert.deepStrictEqual(await run(10).then((r) => [r.state, r.build]), ['bad', 13]);
     assert.deepStrictEqual(versions.readJson(path.join(vdir, 'current.json')), { build: 10 });
-    assert.deepStrictEqual(await update.checkAndInstall({ channel: 'server', sshPath: fakeSsh, profile, currentBuild: 10, tarExe: path.join(root, 'no', 'tar'),
+    assert.deepStrictEqual(await update.checkAndInstall({ tag: '', channel: 'server', sshPath: fakeSsh, profile, currentBuild: 10, tarExe: path.join(root, 'no', 'tar'),
       tmpDir: path.join(root, 'tmp') }).then((r) => r.state), 'bad');
 
     publish(home, 15);
-    assert.deepStrictEqual((await update.checkAndInstall({ channel: 'server', sshPath: fakeSsh, profile, currentBuild: 10, tarExe: path.join(root, 'no', 'tar'),
+    assert.deepStrictEqual((await update.checkAndInstall({ tag: '', channel: 'server', sshPath: fakeSsh, profile, currentBuild: 10, tarExe: path.join(root, 'no', 'tar'),
       tmpDir: path.join(root, 'tmp') })).state, 'notar', 'no download without tar');
     publish(home, 13);
     fs.writeFileSync(path.join(vdir, 'bad.json'), '[]');
@@ -200,7 +200,7 @@ test('github channel: manifest and tarball through a redirect, then installed', 
   const gh = await fakeGithub();
   const vdir = path.join(root, 'gh-versions');
   process.env.WA_VERSIONS_DIR = vdir;
-  const opts = { channel: 'github', fetch: globalThis.fetch, githubBase: gh.base, allowHttp: true, currentBuild: 10, electronVersion: '38.8.6',
+  const opts = { tag: '', channel: 'github', fetch: globalThis.fetch, githubBase: gh.base, allowHttp: true, currentBuild: 10, electronVersion: '38.8.6',
     tarExe: 'tar', tmpDir: path.join(root, 'gh-tmp') };
   try {
     const { data, manifest } = release(20, { bulk: 4 * 1024 * 1024 });
@@ -229,7 +229,7 @@ test('github channel: every failure names its stage and says what to do', async 
   const vdir = path.join(root, 'gh-fail-versions');
   process.env.WA_VERSIONS_DIR = vdir;
   const logs = [];
-  const opts = { channel: 'github', fetch: globalThis.fetch, githubBase: gh.base, allowHttp: true, currentBuild: 10, electronVersion: '38.8.6',
+  const opts = { tag: '', channel: 'github', fetch: globalThis.fetch, githubBase: gh.base, allowHttp: true, currentBuild: 10, electronVersion: '38.8.6',
     tarExe: 'tar', tmpDir: path.join(root, 'gh-fail-tmp'), log: (l) => logs.push(l) };
   const run = (o = {}) => update.checkAndInstall({ ...opts, ...o });
   const put = (manifest, data) => { gh.files['manifest.json'] = typeof manifest === 'string' ? manifest : JSON.stringify(manifest); gh.files[manifest.file] = data; };
@@ -309,7 +309,7 @@ test('github channel: a download that stops sending is dropped after the idle ti
     srv.listen(0, '127.0.0.1', () => resolve(srv));
   });
   const tmpDir = path.join(root, 'gh-idle-tmp');
-  const opts = { channel: 'github', githubBase: `http://127.0.0.1:${server.address().port}/rel`, allowHttp: true, idleMs: 300,
+  const opts = { tag: '', channel: 'github', githubBase: `http://127.0.0.1:${server.address().port}/rel`, allowHttp: true, idleMs: 300,
     currentBuild: 10, electronVersion: '38.8.6', tarExe: 'tar', tmpDir };
   try {
     const t0 = Date.now();
@@ -327,5 +327,96 @@ test('github channel: a download that stops sending is dropped after the idle ti
     assert.match(r2.error, /받은 데이터가 없습니다/);
   } finally {
     await new Promise((r) => { server.closeAllConnections(); server.close(r); });
+  }
+});
+
+test('autoApply: restarts into the ready build only when on, idle long enough and nothing local would be lost', () => {
+  const idle = update.AUTO_IDLE_MS;
+  const base = { enabled: true, ready: 42, cancelled: null, idleMs: idle, open: { local: 0, ssh: 0, rdp: 0, transfer: 0, deploy: 0, unsaved: 0 } };
+  assert.deepStrictEqual(update.autoApply(base), { act: 'apply', build: 42 });
+  assert.deepStrictEqual(update.autoApply({ ...base, enabled: false }), { act: 'off' });
+  assert.deepStrictEqual(update.autoApply({ ...base, ready: null }), { act: 'wait', reason: 'none' });
+  assert.deepStrictEqual(update.autoApply({ ...base, cancelled: 42 }), { act: 'wait', reason: 'cancelled' });
+  // A cancel holds only that build: a newer one goes ahead.
+  assert.deepStrictEqual(update.autoApply({ ...base, ready: 43, cancelled: 42 }), { act: 'apply', build: 43 });
+  assert.deepStrictEqual(update.autoApply({ ...base, idleMs: idle - 1 }), { act: 'wait', reason: 'active' });
+  assert.deepStrictEqual(update.autoApply({ ...base, idleMs: undefined }), { act: 'wait', reason: 'active' });
+  assert.deepStrictEqual(update.autoApply({ ...base, open: { ...base.open, ssh: 2, transfer: 1 } }), { act: 'wait', reason: 'busy', what: ['ssh', 'transfer'] });
+  // Something open outweighs a confirmed restart; a confirmed one ignores the idle time.
+  assert.deepStrictEqual(update.autoApply({ ...base, idleMs: Infinity, open: { unsaved: 1 } }), { act: 'wait', reason: 'busy', what: ['unsaved'] });
+  assert.deepStrictEqual(update.autoApply({ ...base, idleMs: Infinity }), { act: 'apply', build: 42 });
+  assert.deepStrictEqual(update.autoApply({ ...base, idleMs: 1000, idleNeedMs: 500 }), { act: 'apply', build: 42 });
+  // The page's unsaved MD tab holds it for a while, then it asks again.
+  assert.deepStrictEqual(update.autoApply({ ...base, now: 1000, holdUntil: 2000 }), { act: 'wait', reason: 'held' });
+  assert.deepStrictEqual(update.autoApply({ ...base, now: 2000, holdUntil: 2000 }), { act: 'apply', build: 42 });
+});
+
+test('autoShouldInstall: once per build, retried after a while, never for a ready, cancelled or given-up build', () => {
+  const base = { available: 42, ready: null, cancelled: null, givenUp: null, tried: null, now: 1e9 };
+  assert.strictEqual(update.autoShouldInstall(base), true);
+  assert.strictEqual(update.autoShouldInstall({ ...base, available: null }), false);
+  assert.strictEqual(update.autoShouldInstall({ ...base, ready: 42 }), false);
+  assert.strictEqual(update.autoShouldInstall({ ...base, cancelled: 42 }), false);
+  assert.strictEqual(update.autoShouldInstall({ ...base, givenUp: 42 }), false);
+  assert.strictEqual(update.autoShouldInstall({ ...base, givenUp: 41, ready: 41 }), true, 'a newer build goes ahead');
+  assert.strictEqual(update.autoShouldInstall({ ...base, tried: { build: 42, at: base.now - 1000 } }), false);
+  assert.strictEqual(update.autoShouldInstall({ ...base, tried: { build: 42, at: base.now - update.AUTO_RETRY_MS } }), true);
+  assert.strictEqual(update.autoShouldInstall({ ...base, tried: { build: 41, at: base.now } }), true);
+});
+
+test('another OS reads its own update files; Windows keeps the names every installed PC reads', () => {
+  const mac = 'darwin-arm64';
+  assert.strictEqual(update.manifestName(''), 'manifest.json');
+  assert.strictEqual(update.manifestName(mac), 'manifest-darwin-arm64.json');
+  assert.throws(() => update.manifestName("x';y"), /bad update tag/);
+  assert.strictEqual(update.manifestsCommand({}),
+    "for d in '/srv/work-all/release' '/srv/share/.work-all-app/release'; do [ -r $d/manifest.json ] && { echo WA_DIR=$d; cat $d/manifest.json; echo; }; done; exit 0",
+    'the Windows command, unchanged');
+  assert.deepStrictEqual(update.releaseDirs({}, mac), ["'/srv/work-all/release'/darwin-arm64", "'/srv/share/.work-all-app/release'/darwin-arm64"]);
+  assert.deepStrictEqual(update.releaseDirs({ update: { path: '~/rel' } }, mac), ['$HOME/rel/darwin-arm64']);
+  const m = (file) => JSON.stringify({ build: 5, file, sha256: 'a'.repeat(64), size: 10, electron: '38' });
+  assert.strictEqual(update.parseManifest(m('app-5-darwin-arm64.tar.gz'), mac).file, 'app-5-darwin-arm64.tar.gz');
+  assert.throws(() => update.parseManifest(m('app-5.tar.gz'), mac), /bad file name/, 'a Mac refuses the Windows bundle');
+  assert.throws(() => update.parseManifest(m('app-5-darwin-arm64.tar.gz')), /bad file name/, 'Windows refuses the Mac bundle');
+  assert.throws(() => update.parseManifest(m('app-5-win32-x64.tar.gz'), mac), /bad file name/);
+  const picked = update.pickManifest(`WA_DIR=/srv/work-all/release/darwin-arm64\n${m('app-5-darwin-arm64.tar.gz')}\n`, mac);
+  assert.deepStrictEqual([picked.build, picked.dir], [5, '/srv/work-all/release/darwin-arm64']);
+});
+
+test('a Mac updates from <folder>/darwin-arm64 on the work server and manifest-darwin-arm64.json on GitHub', async () => {
+  const mac = 'darwin-arm64';
+  const home = path.join(root, 'mac-home');
+  fs.mkdirSync(home);
+  process.env.WA_TEST_HOME = home;
+  process.env.WA_VERSIONS_DIR = path.join(root, 'mac-versions');
+  const gh = await fakeGithub();
+  const base = { currentBuild: 10, electronVersion: '38.8.6', tarExe: 'tar', tag: mac };
+  try {
+    const none = await update.checkAndInstall({ ...base, channel: 'server', sshPath: fakeSsh, profile, tmpDir: path.join(root, 'mac-tmp') });
+    assert.deepStrictEqual([none.state, none.stage], ['failed', 'manifest'], 'no Mac build yet');
+    assert.match(none.error, /\.work-all-app\/release\/darwin-arm64/, 'names the Mac folder');
+    publish(home, 20); // a Windows build next to it is not taken
+    assert.strictEqual((await update.checkAndInstall({ ...base, channel: 'server', sshPath: fakeSsh, profile, tmpDir: path.join(root, 'mac-tmp') })).state, 'failed');
+
+    const { data, manifest } = release(21);
+    const file = 'app-21-darwin-arm64.tar.gz';
+    const rel = path.join(home, '.work-all-app', 'release', mac);
+    fs.mkdirSync(rel, { recursive: true });
+    fs.writeFileSync(path.join(rel, file), data);
+    fs.writeFileSync(path.join(rel, 'manifest.json'), JSON.stringify({ ...manifest, file }));
+    assert.deepStrictEqual(await update.checkAndInstall({ ...base, channel: 'server', sshPath: fakeSsh, profile, tmpDir: path.join(root, 'mac-tmp') }), { state: 'installed', build: 21 });
+
+    const r22 = release(22);
+    gh.files['manifest.json'] = JSON.stringify(manifest); // the Windows one
+    gh.files['manifest-darwin-arm64.json'] = JSON.stringify({ ...r22.manifest, file: 'app-22-darwin-arm64.tar.gz' });
+    gh.files['app-22-darwin-arm64.tar.gz'] = r22.data;
+    gh.hits.length = 0;
+    assert.deepStrictEqual(await update.checkAndInstall({ ...base, currentBuild: 21, channel: 'github', fetch: globalThis.fetch, githubBase: gh.base, allowHttp: true,
+      tmpDir: path.join(root, 'mac-gh-tmp') }), { state: 'installed', build: 22 });
+    assert.deepStrictEqual(gh.hits.filter((h) => h.startsWith('front')), ['front /rel/manifest-darwin-arm64.json', 'front /rel/app-22-darwin-arm64.tar.gz']);
+  } finally {
+    delete process.env.WA_TEST_HOME;
+    delete process.env.WA_VERSIONS_DIR;
+    await gh.close();
   }
 });

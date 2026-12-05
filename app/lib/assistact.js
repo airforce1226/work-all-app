@@ -12,6 +12,11 @@
 //     mode; mode 'auto' only while it is idle (its session record), while the person's own text also goes to a Claude
 //     still working, which queues it (user, 2026-12-02); mode 'auto' (step 3) also waits while a client showing that window
 //     had a key within QUIET_S; what was typed is read back from the screen before Enter, or taken out again;
+//     The person's own send finding text already in the box gets it back (typed) and may ask again with onTyped:
+//     'clear' (that text, still the same as expect, is erased first and the send goes on) or 'submit' (that text is
+//     sent as it is, by Enter, instead of theirs);
+//   - a person's own text starting with paths of files on the server (an upload's paths as the phone puts them, which
+//     Claude would read as a slash command) goes with the paths moved to its end (paths_last);
 //   - dispatch: in a folder under the home, at most MAX_ASSIST_WINDOWS assist windows open at a time;
 //   - choose: a single-select menu that is still the one the phone showed (title, question, every option label), an
 //     option that does not open a text box; in mode 'auto' also no option granting more than this call (don't ask
@@ -28,6 +33,7 @@ const { PANE_PY } = require('./switch');
 
 const MAX_TEXT = 1500; // dispatch: the instruction goes in as an argument
 const MAX_SEND = 400; // send: typed, then read back from the screen, which a long text would scroll past
+const MAX_TYPE = 1000; // type: a '!' command clicked in the PC terminal (renderer/links.js BANG_MAX)
 const KINDS = ['claude', 'codex'];
 
 const PY = String.raw`
@@ -38,6 +44,7 @@ OUT = os.path.join(HOME, '.work-all', 'assistant')
 AGENT = json.loads(AGENT_JSON)
 MAX_TEXT = MAX_TEXT_N
 MAX_SEND = MAX_SEND_N
+MAX_TYPE = MAX_TYPE_N
 LOG_MAX = 1 << 20
 MAX_ASSIST_WINDOWS = 3
 QUIET_S = 180
@@ -77,6 +84,26 @@ def text_blocker(text, limit=None, auto=True):
     return None
 
 
+LEAD_PATH = re.compile(r"(/[^\s']+|'/[^']*')(\s+|$)")
+
+
+def paths_last(text):
+    """Leading paths of existing files with an extension (an upload's) moved to the end ("/x/a.png 이거 봐줘" -> "이거 봐줘 /x/a.png"); alone, they follow
+    a short lead-in. Anything else (a real slash command, a path that does not exist) is left as it was."""
+    rest, paths = text, []
+    while True:
+        m = LEAD_PATH.match(rest)
+        p = m.group(1).strip("'") if m else ''
+        if not m or not re.search(r'\.[A-Za-z0-9]{1,8}$', p) or not os.path.isfile(p):  # a file with an extension, as an upload
+            break
+        paths.append(m.group(1))
+        rest = rest[m.end():]
+    if not paths:
+        return text
+    rest = rest.strip()
+    return (rest + ' ' if rest else '첨부한 파일: ') + ' '.join(paths)
+
+
 def log(entry):
     try:
         os.makedirs(OUT, mode=0o700, exist_ok=True)
@@ -98,12 +125,13 @@ def norm(s):
     return re.sub(r'\s+', '', s.replace(' ', ' '))
 
 
-def box_all(text):
-    """Everything in Claude's input box on a captured screen (one line or several), or None without a box."""
+def box_all(text, marks=('❯',)):
+    """Everything in Claude's input box on a captured screen (one line or several), or None without a box. marks: what
+    its first line may start with ('!' in Claude's shell mode)."""
     raw = text.rstrip('\n').split('\n')
     lines = [SGR.sub('', line) for line in raw]
     for i in range(len(lines) - 1, 0, -1):
-        if lines[i].startswith('❯') and RULE.match(lines[i - 1]):
+        if lines[i].startswith(marks) and RULE.match(lines[i - 1]):
             break
     else:
         return None
@@ -111,6 +139,21 @@ def box_all(text):
         if RULE.match(lines[j]):
             return ''.join(SGR.sub('', DIM.sub('', raw[k])) for k in range(i, j))[1:]
     return None
+
+
+def box_all_now(pane, marks=('❯',)):
+    c, screen = tmux('capture-pane', '-p', '-e', '-t', pane)
+    return box_all(screen, marks) if not c else None
+
+
+def restore(pane, typed, left):
+    """The PC text erased for the phone's send put back when that send did not go (left: what the box holds now)."""
+    if left is None or norm(left) == norm(typed):  # unreadable: nothing typed blind; or already back
+        return
+    if norm(left):
+        tmux('send-keys', '-t', pane, 'End')
+        tmux('send-keys', '-t', pane, *(['BSpace'] * (len(left or '') + 8)))
+    tmux('send-keys', '-t', pane, '-l', '--', typed + (';' if typed.endswith(';') else ''))
 
 
 def send(req):
@@ -146,8 +189,42 @@ def send(req):
     box = input_box(screen) if not c else None
     if box is None:
         return 'dialog', {}
+    cleared = None
     if box[0]:
-        return 'typed', {}
+        full = box_all(screen)
+        # Shown to the person only when the whole box is on screen and short enough to show whole; acted on only then.
+        typed = full.replace('\xa0', ' ').strip() if full is not None else ''
+        if not typed or len(typed) > 2000:
+            return 'typed', {}
+        multi = box[0] == '\n'  # over several lines: End reaches only the cursor's line, so no erasing
+        how = req.get('onTyped') if mode == 'manual' else None
+        if how not in ('clear', 'submit') or norm(typed) != norm(str(req.get('expect', ''))) or (how == 'clear' and multi):
+            return 'typed', {'typed': typed, 'clearable': not multi}  # the person sees it and may ask again (onTyped)
+        if how == 'submit':  # their PC text goes as it is, instead of the phone's
+            tmux('send-keys', '-t', pane, 'Enter')
+            # Taken: Claude started, or the box let go of the text (queued); a box still or otherwise full (a
+            # completion popup took Enter) is not.
+            def taken():
+                if st == 'idle' and status() not in ('idle', None):
+                    return True
+                now = box_all_now(pane)
+                return now is not None and norm(now) == ''
+            started = wait(taken, 6)
+            if not started:
+                return 'notsubmitted', {'typed': typed}
+            return None, {'started': True, 'submitted': typed[:MAX_TEXT]}
+        tmux('send-keys', '-t', pane, 'End')
+        tmux('send-keys', '-t', pane, *(['BSpace'] * (len(typed) + 8)))
+        left = None
+        for _ in range(5):
+            time.sleep(0.3)
+            left = box_all_now(pane)
+            if left is not None and not norm(left):
+                break
+        if left is None or norm(left):
+            restore(pane, typed, left)
+            return 'notcleared', {'typed': typed}
+        cleared = typed
     if mode == 'auto':
         c, clients = tmux('list-clients', '-F', '#{client_activity}\t#{window_id}')
         if c:
@@ -178,7 +255,9 @@ def send(req):
             break
     if seen is None or norm(seen) != norm(text):
         erase()
-        return 'unverified', {}
+        if cleared:
+            restore(pane, cleared, shown())
+        return 'unverified', {'cleared': cleared} if cleared else {}
     tmux('send-keys', '-t', pane, 'Enter')
     if st == 'idle':
         started = wait(lambda: status() not in ('idle', None), 6)
@@ -188,8 +267,83 @@ def send(req):
         after = shown()
         if after is not None and norm(after) == norm(text):  # Enter did not submit it (a popup took it)
             erase()
-            return 'notsent', {}
-    return None, {'started': started}
+            if cleared:
+                restore(pane, cleared, shown())
+            return 'notsent', {'cleared': cleared} if cleared else {}
+    return None, {'started': started, **({'cleared': cleared} if cleared else {})}
+
+
+def type_in(req):
+    """(the PC terminal) A '!' command Claude suggested, clicked: typed into the input box of the Claude in the pane at
+    column x, row y of the window, Enter left to the person. Only into an empty box (no menu, no dialog, nothing typed),
+    not in copy mode, and only when the command is on that pane's screen; what was typed is read back, or taken out."""
+    ses, win, x, y = req.get('session', ''), req.get('window'), req.get('x'), req.get('y')
+    if not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', str(ses)) or not all(type(v) is int and 0 <= v < 10000 for v in (win, x, y)):
+        return 'badrequest', {}
+    c, out = tmux('display', '-p', '-t', '=%s:%d' % (ses, win), '#{window_id}\t#{window_zoomed_flag}\t#{status}\t#{status-position}')
+    if c or out.count('\t') != 3:
+        return 'nopane', {}
+    window, zoomed, status, position = out.rstrip('\n').split('\t')
+    if position == 'top' and status != 'off':  # the status line above the panes
+        y -= int(status) if status.isdigit() else 1
+    c, out = tmux('list-panes', '-t', window, '-F', '#{pane_id}\t#{pane_left}\t#{pane_top}\t#{pane_width}\t#{pane_height}\t#{pane_active}')
+    pane = None
+    for p in ([] if c else [line.split('\t') for line in out.split('\n')]):
+        if len(p) == 6 and all(v.isdigit() for v in p[1:]) and (zoomed != '1' or p[5] == '1'):
+            left, top, w, h = (int(v) for v in p[1:5])
+            if left <= x < left + w and top <= y < top + h:
+                pane = p[0]
+    if not pane:
+        return 'nopane', {}
+    req['pane'] = pane
+    code, out = tmux('display', '-p', '-t', pane, '#{pane_pid}\t#{pane_current_command}\t#{pane_in_mode}\t#{synchronize-panes}')
+    if code or out.count('\t') != 3:
+        return 'nopane', {}
+    shell, command, in_mode, sync = out.rstrip('\n').split('\t')
+    if sync == '1':
+        return 'sync', {}
+    if command != 'claude':
+        return 'noclaude', {}
+    pid, why = pick_claude(int(shell))
+    if not pid:
+        return why, {}
+    if in_mode == '1':
+        return 'copymode', {}
+    # Only into an idle Claude: a working one may open a menu meanwhile, and the keys would answer it.
+    record = os.path.join(proc_env(pid, 'CLAUDE_CONFIG_DIR') or os.path.join(HOME, '.claude'), 'sessions', '%d.json' % pid)
+    try:
+        st = json.load(open(record)).get('status')
+    except (OSError, ValueError, AttributeError):
+        st = None
+    if st != 'idle':
+        return ('busy' if st else 'nosession'), {}
+    text = req['text']
+    c, screen = tmux('capture-pane', '-p', '-e', '-t', pane)
+    if c:
+        return 'nopane', {}
+    if norm(text) not in norm(SGR.sub('', screen)):
+        return 'nocmd', {}
+    box = input_box(screen)
+    if box is None:  # a box already in shell mode holds what the person typed ('!' at least)
+        return ('typed' if box_all(screen, ('!',)) is not None else 'dialog'), {}
+    if box[0]:
+        return 'typed', {}
+    tmux('send-keys', '-t', pane, '-l', '!')  # alone, as a key of its own: Claude Code turns to its shell mode
+    time.sleep(0.3)
+    now = box_all_now(pane, ('!',))
+    if now is None or norm(now):  # not an empty shell-mode box (a menu came up?): '!' taken out, nothing more typed
+        tmux('send-keys', '-t', pane, 'BSpace')
+        return 'dialog', {}
+    rest = text[1:].lstrip()
+    tmux('send-keys', '-t', pane, '-l', '--', rest + (';' if rest.endswith(';') else ''))
+    for _ in range(6):
+        time.sleep(0.4)
+        seen = box_all_now(pane, ('❯', '!'))  # '! rest' in shell mode, '❯ !rest' without it
+        if seen is not None and norm(seen) in (norm(rest), norm(text)):
+            return None, {}
+    tmux('send-keys', '-t', pane, 'End')  # the box was empty: backspaces past the text (and out of shell mode) do nothing
+    tmux('send-keys', '-t', pane, *(['BSpace'] * (len(text) + 2)))
+    return 'unverified', {}
 
 
 # A Claude Code choice menu at the end of a captured screen (capture-pane -p -J): the same reading as lib/phone.js
@@ -201,11 +355,15 @@ MENU_FOOT = re.compile(r'Enter to select|^\s*Esc to cancel')
 MENU_OPT = re.compile(r'^\s{0,4}(?:❯\s*)?(\d{1,2})\.\s+(.*)$')
 MENU_TYPING = re.compile(r'^(Type something[.…]?|Chat about this|Other)$')
 MENU_BOX = re.compile(r'^(\[[ x×✔]\]|[☐☒✔◻◼])\s')
+MENU_TICKED = re.compile(r'^(\[[x×✔]\]|[☒✔◼])\s')
+# A multi-select's own Submit line, under its last checkbox: not a numbered option, not a hint (❯ on it: the cursor).
+MENU_SUBMIT = re.compile(r'^\s*(❯\s*)?(Submit|Next)\s*$')
 MENU_RULE = re.compile(r'^\s*[─━]{10,}\s*$')
 # Options that grant more than this one call: the same list as lib/phone.js MENU_PERSIST.
 MENU_PERSIST = re.compile(r"don['’]?t ask|always allow|allow all|auto-accept|bypass|this session|keep allowing|remember|auto mode|"
                           r"no further prompts|and allow|from this project|unattended|default permission", re.I)
 MENU_ABOVE = 40
+MENU_REVIEW = 'Review your answers'
 
 
 def parse_menu(text):
@@ -222,8 +380,11 @@ def parse_menu(text):
             break
         if seen >= 4:
             break
-    if foot < 0:
-        return None
+    review = foot < 0  # a multi-question AskUserQuestion's review screen: no footer (menuOf)
+    if review:
+        if not lines or not MENU_OPT.match(lines[-1]):
+            return None
+        foot = len(lines)
     at, want, gap = [], None, 0
     i = foot - 1
     while i >= 0 and want != 0:
@@ -248,7 +409,7 @@ def parse_menu(text):
     for k, i in enumerate(at):
         label = MENU_OPT.match(lines[i]).group(2).strip()
         end = at[k + 1] if k + 1 < len(at) else foot
-        hint = ' '.join(l.strip() for l in lines[i + 1:end] if re.match(r'\s', l) and l.strip() and not MENU_RULE.match(l))
+        hint = ' '.join(l.strip() for l in lines[i + 1:end] if re.match(r'\s', l) and l.strip() and not MENU_RULE.match(l) and not MENU_SUBMIT.match(l))
         o = {'n': k + 1, 'label': label, 'hint': hint}
         if MENU_TYPING.match(MENU_BOX.sub('', label)):
             o['typing'] = True
@@ -257,12 +418,17 @@ def parse_menu(text):
         options.append(o)
         if lines[i].lstrip().startswith('❯'):
             cursor = k + 1
+    if cursor is None and any(MENU_SUBMIT.match(l) and l.lstrip().startswith('❯') for l in lines[at[0]:foot]):
+        cursor = 'submit'
     head = [l for l in lines[start + 1:at[0]] if l.strip()]
-    title = ''
-    if head:
+    review_at = next((k for k, l in enumerate(head) if l.strip() == MENU_REVIEW), -1)
+    if review and (review_at < 0 or cursor is None):
+        return None
+    title = MENU_REVIEW if review else ''
+    if head and not review:
         title = re.sub(r'^[☐☒✔□■]\s*', '', re.sub(r'[\s→]+$', '', re.sub(r'^[←\s]+', '', head[0].strip())))
     question, bar = '', False
-    for l in head[1:]:
+    for l in head[review_at + 1 if review else 1:]:
         is_bar = bool(re.match(r'\s*│', l))
         s = re.sub(r'^\s*│', '', l).strip()
         question += ((' ' if is_bar and bar else '\n') + s) if question else s
@@ -285,7 +451,12 @@ def choose(req):
     same title, question and option labels in order (req title, question, labels)."""
     pane, n, label = req.get('pane', ''), req.get('n'), req.get('label')
     title, question, labels = req.get('title'), req.get('question'), req.get('labels')
-    if not re.fullmatch(r'%\d+', pane) or type(n) is not int or not 1 <= n <= 9 or not isinstance(label, str) or not label or len(label) > 200 \
+    ns = req.get('ns')  # a multi-select: every option to leave ticked (the rest unticked), then Submit
+    if ns is not None:
+        if not isinstance(ns, list) or not 1 <= len(ns) <= 9 or not all(type(x) is int and 1 <= x <= 9 for x in ns) or len(set(ns)) != len(ns):
+            return 'badrequest', {}
+        n = ns[0]
+    if not re.fullmatch(r'%\d+', pane) or type(n) is not int or not 1 <= n <= 9 or not isinstance(label, str) or not label or len(label) > 400 \
             or not isinstance(title, str) or len(title) > 200 or not isinstance(question, str) or len(question) > 2000 \
             or not isinstance(labels, list) or not 1 <= len(labels) <= 9 or not all(isinstance(x, str) and len(x) <= 200 for x in labels):
         return 'badrequest', {}
@@ -316,6 +487,8 @@ def choose(req):
     m = menu()
     if not m:
         return 'nomenu', {}
+    if ns is not None:
+        return choose_many(req, pane, sorted(ns), m, menu)
     if m['multi']:
         return 'multi', {}
     opt = next((o for o in m['options'] if o['n'] == n), None)
@@ -347,6 +520,77 @@ def choose(req):
     box = input_box(screen) if not c and parse_menu(SGR.sub('', screen)) is None else None
     if box is not None and box[0] == str(n):  # the menu had gone before the key: it went into the input box
         tmux('send-keys', '-t', pane, 'BSpace')
+        return 'notsent', {}
+    return None, {}
+
+
+def bare(label):
+    return MENU_BOX.sub('', label)
+
+
+def menu_shape(x):  # a multi-select as it stays while its boxes are ticked: the labels without their boxes
+    return (x['title'], x['question'], x['multi'], [(o['n'], bare(o['label']), o['hint'], bool(o.get('typing')), bool(o.get('pc'))) for o in x['options']])
+
+
+def ticks(x):
+    return [bool(MENU_TICKED.match(o['label'])) for o in x['options']]
+
+
+def choose_many(req, pane, ns, m, menu):
+    """A multi-select (Claude Code 2.1: a digit ticks or unticks its option and leaves the cursor; ↓ past the last box is
+    the Submit line, where Enter submits): ticks exactly ns, then Submit. Every key is sent only while the screen is
+    still that menu with the boxes and the cursor where the last key left them; anything else stops it before Submit
+    (boxes it ticked stay ticked, nothing is answered). What follows Submit (the review screen, the next question) is
+    a menu of its own."""
+    if req.get('mode') == 'auto':  # only the person's own picks
+        return 'multi', {}
+    if not m['multi'] or m['title'] != req['title'] or m['question'] != req['question'] or \
+            [bare(o['label']) for o in m['options']] != [bare(x) for x in req['labels']]:
+        return 'changed', {}
+    boxes = [o for o in m['options'] if MENU_BOX.match(o['label'])]
+    if not boxes or ns[-1] > len(m['options']):
+        return 'changed', {}
+    if any(not MENU_BOX.match(m['options'][n - 1]['label']) or m['options'][n - 1].get('typing') for n in ns) or \
+            any(o.get('typing') and MENU_TICKED.match(o['label']) for o in boxes):  # a written answer: at the PC
+        return 'typing', {}
+    cursor, last = m['cursor'], boxes[-1]['n']
+    if cursor != 'submit' and (type(cursor) is not int or cursor > last):
+        return 'changed', {}
+    state = {'m': m}
+
+    def key(k, cur=None, tick=None):  # k only while the screen is as the last key left it; then until it shows cur and tick
+        x = menu()
+        if not x or menu_shape(x) != menu_shape(m) or x['cursor'] != state['m']['cursor'] or ticks(x) != ticks(state['m']):
+            return 'changed'
+        tmux('send-keys', '-t', pane, k)
+        if tick is None:
+            return None
+
+        def shown():
+            y = menu()
+            if y and menu_shape(y) == menu_shape(m) and y['cursor'] == cur and ticks(y) == tick:
+                state['m'] = y
+                return True
+            return False
+        return None if wait(shown, 2) else 'notsent'
+    for o in boxes:
+        t = ticks(state['m'])
+        if t[o['n'] - 1] != (o['n'] in ns):
+            t[o['n'] - 1] = not t[o['n'] - 1]
+            why = key(str(o['n']), cursor, t)
+            if why:
+                return why, {}
+    want = ticks(state['m'])
+    for c in ([] if cursor == 'submit' else list(range(cursor + 1, last + 1)) + ['submit']):
+        why = key('Down', c, want)
+        if why:
+            return why, {}
+    if [i + 1 for i, v in enumerate(want) if v] != ns:
+        return 'changed', {}
+    why = key('Enter')  # sent while still as checked; then the menu goes or turns into the next one
+    if why:
+        return why, {}
+    if not wait(lambda: (lambda y: y is not False and (y is None or menu_shape(y) != menu_shape(m)))(menu()), 3):
         return 'notsent', {}
     return None, {}
 
@@ -393,23 +637,29 @@ def main(b64):
     verb, mode = req.get('verb'), req.get('mode') if req.get('mode') in ('manual', 'auto') else 'manual'
     req['mode'] = mode
     req['text'] = clean(req.get('text', ''), lines=verb == 'dispatch')
+    if mode == 'manual' and verb in ('send', 'dispatch'):
+        req['text'] = paths_last(req['text'])
     entry = {'at': int(time.time() * 1000), 'verb': verb, 'mode': mode, 'text': req['text'][:MAX_TEXT],
              'pane': req.get('pane'), 'session': req.get('session'), 'dir': req.get('dir'), 'kind': req.get('kind'),
              'label': str(req.get('label', ''))[:80]}
     if verb == 'choose':  # nothing is typed: the option's label stands for the text
         entry.update({'n': req.get('n'), 'text': str(req.get('label', ''))[:200]})
-    why = (None if verb in ('send', 'dispatch', 'choose') else 'badrequest') or \
-        (None if verb == 'choose' else text_blocker(req['text'], MAX_SEND if verb == 'send' else MAX_TEXT, mode == 'auto'))
+        if req.get('ns') is not None:
+            entry['ns'] = req.get('ns')
+    why = (None if verb in ('send', 'dispatch', 'choose', 'type') else 'badrequest') or \
+        (None if verb == 'choose' else text_blocker(req['text'], MAX_SEND if verb == 'send' else MAX_TEXT, mode == 'auto') if verb != 'type' else
+         'empty' if not req['text'] else 'long' if len(req['text']) > MAX_TYPE else None if req['text'].startswith('!') else 'badrequest')
     extra = {}
     if not why:
         try:
-            why, extra = {'send': send, 'dispatch': dispatch, 'choose': choose}[verb](req)
+            why, extra = {'send': send, 'dispatch': dispatch, 'choose': choose, 'type': type_in}[verb](req)
         except Exception as e:
             why, extra = 'failed', {'error': type(e).__name__ + ': ' + str(e)[:200]}
     entry.update(extra)
     entry['ok'] = not why
     entry['reason'] = why
-    log(entry)
+    if verb != 'type':  # the person's own click in a terminal, like a key they type: not one of 최근 맡긴 일
+        log(entry)
     print('WA_ACT ' + json.dumps(entry, ensure_ascii=True))
 
 
@@ -421,29 +671,41 @@ const SESSION_RE = /^[A-Za-z0-9_-]{1,80}$/; // tmux makes '.' and ':' in a sessi
 
 // The script for one request: { verb: 'send', pane, text, mode?, label? }, { verb: 'dispatch', session, dir, kind,
 // text, mode?, label? } or { verb: 'choose', pane, n, label, title, question, labels } (the option's label and the
-// menu's title, question and every option label, as the phone showed them). Checked here as well, so a malformed one never leaves the PC. Prints one WA_ACT line.
+// menu's title, question and every option label, as the phone showed them); a multi-select's answer has ns (the
+// options to leave ticked, then Submit) instead of n, and label the chosen labels joined. Checked here as well, so a malformed one never leaves the PC. Prints one WA_ACT line.
 function script(req) {
   const r = { ...req, mode: req.mode === 'auto' ? 'auto' : 'manual', text: String(req.text || '') };
   if (r.verb === 'choose') {
     if (!/^%\d+$/.test(String(r.pane))) throw new Error('pane id must look like %12');
-    if (!Number.isInteger(r.n) || r.n < 1 || r.n > 9) throw new Error('option number must be 1 to 9');
-    if (typeof r.label !== 'string' || !r.label || r.label.length > 200) throw new Error('bad option label');
+    if (r.ns !== undefined) {
+      if (!Array.isArray(r.ns) || !r.ns.length || r.ns.length > 9 || !r.ns.every((x) => Number.isInteger(x) && x >= 1 && x <= 9) ||
+        new Set(r.ns).size !== r.ns.length) throw new Error('options must be 1 to 9, each once');
+      delete r.n;
+    } else if (!Number.isInteger(r.n) || r.n < 1 || r.n > 9) throw new Error('option number must be 1 to 9');
+    if (typeof r.label !== 'string' || !r.label || r.label.length > (r.ns ? 400 : 200)) throw new Error('bad option label');
     // The menu the phone showed, compared whole on the server.
     if (typeof r.title !== 'string' || r.title.length > 200 || typeof r.question !== 'string' || r.question.length > 2000) throw new Error('bad menu');
     if (!Array.isArray(r.labels) || !r.labels.length || r.labels.length > 9 || !r.labels.every((x) => typeof x === 'string' && x.length <= 200)) throw new Error('bad menu');
   } else if (r.verb === 'send') {
     if (!/^%\d+$/.test(String(r.pane))) throw new Error('pane id must look like %12');
+    if (r.onTyped !== undefined && !(['clear', 'submit'].includes(r.onTyped) && r.mode === 'manual' && typeof r.expect === 'string' && r.expect.length <= 4000)) {
+      throw new Error('bad onTyped');
+    }
+  } else if (r.verb === 'type') {
+    if (!SESSION_RE.test(String(r.session))) throw new Error('bad session name');
+    for (const k of ['window', 'x', 'y']) if (!Number.isInteger(r[k]) || r[k] < 0 || r[k] >= 10000) throw new Error('bad position');
+    if (!r.text.startsWith('!')) throw new Error('not a ! command');
   } else if (r.verb === 'dispatch') {
     if (!SESSION_RE.test(String(r.session))) throw new Error('bad session name');
     if (!KINDS.includes(r.kind)) throw new Error('unknown agent');
     if (typeof r.dir !== 'string' || !r.dir.startsWith('/') || !remote.isSafeName(r.dir)) throw new Error('bad folder');
   } else throw new Error('unknown action');
   if (r.verb !== 'choose' && !r.text.trim()) throw new Error('지시가 비었습니다');
-  const limit = r.verb === 'send' ? MAX_SEND : MAX_TEXT;
+  const limit = r.verb === 'send' ? MAX_SEND : r.verb === 'type' ? MAX_TYPE : MAX_TEXT;
   if (r.text.length > limit) throw new Error(`지시가 너무 깁니다 (${limit}자까지)`);
   const b64 = Buffer.from(JSON.stringify(r), 'utf8').toString('base64');
   const py = PY.replace('AGENT_JSON', () => JSON.stringify(JSON.stringify(remote.AGENT_COMMANDS)))
-    .replace('MAX_TEXT_N', () => String(MAX_TEXT)).replace('MAX_SEND_N', () => String(MAX_SEND)).replace('main(REQ)', () => `main('${b64}')`);
+    .replace('MAX_TEXT_N', () => String(MAX_TEXT)).replace('MAX_SEND_N', () => String(MAX_SEND)).replace('MAX_TYPE_N', () => String(MAX_TYPE)).replace('main(REQ)', () => `main('${b64}')`);
   return `(command -v python3 >/dev/null 2>&1 || { echo 'WA_ACT {"ok":false,"reason":"nopython"}'; exit 0; }\n` +
     `python3 - <<'WA_PY'\n${py}\nWA_PY\nexit 0)\n`;
 }
@@ -455,6 +717,8 @@ const REASONS = {
   leading: '/, !, #, ?, & 로 시작하는 지시는 Claude가 명령으로 읽어서 보내지 않습니다',
   sync: '그 창은 동시 입력이 켜져 있어 다른 칸에도 들어가므로 보내지 않습니다',
   notsent: 'Enter가 먹히지 않아 넣은 글을 지웠습니다. 창을 열어 확인해 주세요',
+  notsubmitted: 'Enter가 먹히지 않아 PC 입력창의 글이 그대로 있습니다. 창을 열어 확인해 주세요',
+  notcleared: 'PC 입력창의 글을 다 지우지 못해 원래대로 돌려 두었습니다. PC에서 확인해 주세요',
   notmux: '프로젝트의 작업 세션을 만들지 못했습니다',
   blocked: '배포, 운영, main 머지, sudo, docker 같은 일은 비서가 맡기지 않습니다',
   nopane: '그 창을 찾지 못했습니다',
@@ -464,7 +728,7 @@ const REASONS = {
   busy: 'Claude가 아직 일하는 중입니다',
   copymode: '그 창이 스크롤(복사) 모드입니다',
   dialog: 'Claude 화면에 메뉴나 확인 창이 떠 있습니다',
-  typed: '입력창에 쓰다 만 글이 있습니다',
+  typed: 'PC 입력창에 쓰다 만 글이 있습니다',
   recent: '방금 그 창에서 입력한 흔적이 있어 기다립니다',
   unverified: '입력한 글이 화면에서 확인되지 않아 보내지 않았습니다',
   nodir: '작업 폴더를 찾지 못했습니다',
@@ -478,16 +742,21 @@ const REASONS = {
   multi: '여러 개를 고르는 창은 PC에서 답해 주세요',
   persist: '다시 묻지 않게 하는 항목은 PC에서 골라 주세요',
   toolong: '확인할 내용이 길어 PC에서 답해 주세요',
+  nocmd: '그 명령이 그 칸 화면에서 보이지 않아 넣지 않았습니다',
 };
 
 // What a logged entry means, for the page.
 function describe(r) {
   if (r.ok) {
+    if (r.verb === 'type') return '입력창에 넣었습니다. 확인하고 Enter를 누르세요';
     if (r.verb === 'choose') return `폰에서 선택: ${r.label || r.text || ''}`;
+    if (r.verb === 'send' && r.submitted) return r.started ? 'PC 입력창의 글을 보냈습니다' : 'PC 입력창의 글을 보냈습니다 (Claude가 받았는지 아직 확인하지 못했습니다)';
     return r.verb === 'send' ? (r.started ? '보냈습니다' : '보냈습니다 (Claude가 받았는지 아직 확인하지 못했습니다)')
       : `새 창 #${r.window}에 맡겼습니다${r.started ? '' : ' (시작을 아직 확인하지 못했습니다)'}`;
   }
-  return (REASONS[r.reason] || r.reason || '실패했습니다') + (r.error ? `: ${r.error}` : '');
+  // A clicked '!' command on the PC: the box it was to go into is the PC's own, and nothing is ever sent.
+  const own = r.verb === 'type' && { typed: '입력창에 쓰던 글이 있어 넣지 않았습니다', unverified: '넣은 글이 화면에서 확인되지 않아 지웠습니다' }[r.reason];
+  return (own || REASONS[r.reason] || r.reason || '실패했습니다') + (r.error ? `: ${r.error}` : '');
 }
 
 // -> the logged entry: { ok, reason, verb, mode, text, ..., started?, session?, window? }, with `message` for the page.
@@ -499,4 +768,4 @@ function parse(out) {
   return r;
 }
 
-module.exports = { PY, MAX_TEXT, MAX_SEND, KINDS, script, parse, describe, REASONS };
+module.exports = { PY, MAX_TEXT, MAX_SEND, MAX_TYPE, KINDS, script, parse, describe, REASONS };

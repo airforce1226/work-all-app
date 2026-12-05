@@ -300,6 +300,80 @@ test('awaiting: per pane; a key typed in a cell clears its active pane only; mou
   } finally { setTimeout(() => hub.close(), 0); }
 });
 
+test('selectPane: only a pane the window\'s agents list, then select-pane on it', async () => {
+  const hub = new Hub({ ssh: { host: 'localhost', user: 'tester', port: 22 }, paths: {} }, { sshPath: path.join(__dirname, 'fake-ssh') });
+  try {
+    hub.agents = new Map([['s\t2', [{ pane: '%3', kind: 'claude' }, { pane: '%4', kind: 'claude' }]]]);
+    const ran = [];
+    hub.control.run = async (cmd) => { ran.push(cmd); return { code: 0, out: '' }; };
+    await hub.selectPane('s', 2, '%4');
+    assert.deepStrictEqual(ran, ["tmux select-pane -t '%4'"]);
+    await assert.rejects(hub.selectPane('s', 2, '%9'), /no agent in pane/);
+    await assert.rejects(hub.selectPane('s', 3, '%3'), /no agent in pane/, 'another window\'s pane');
+    await assert.rejects(hub.selectPane('s', 2, "%3'; rm -rf ~"), /pane id/);
+    assert.strictEqual(ran.length, 1);
+    hub.control.run = async () => ({ code: 1, out: "can't find pane: %4" });
+    await assert.rejects(hub.selectPane('s', 2, '%4'), /select-pane failed/);
+  } finally { setTimeout(() => hub.close(), 0); }
+});
+
+test('setPaneName: only an agent pane of that window, a valid name, set-option on the pane, shown at once', async () => {
+  const hub = new Hub({ ssh: { host: 'localhost', user: 'tester', port: 22 }, paths: {} }, { sshPath: path.join(__dirname, 'fake-ssh') });
+  try {
+    hub.agents = new Map([['s\t2', [{ pane: '%3', kind: 'claude', name: null }, { pane: '%4', kind: 'codex', name: null }]]]);
+    const ran = [];
+    let trees = 0;
+    hub.on('tree', () => trees++);
+    hub.control.run = async (cmd) => { ran.push(cmd); return { code: 0, out: '' }; };
+    assert.strictEqual(await hub.setPaneName('s', 2, '%4', '  리뷰  '), true);
+    assert.deepStrictEqual(ran, [`tmux set-option -p -t '%4' @wa_name '${Buffer.from('리뷰').toString('base64')}'`]);
+    assert.strictEqual(hub.agents.get('s\t2')[1].name, '리뷰');
+    assert.ok(trees >= 1, 'the tree goes out with the name');
+    await hub.setPaneName('s', 2, '%4', '');
+    assert.strictEqual(ran[1], "tmux set-option -p -u -t '%4' @wa_name");
+    assert.strictEqual(hub.agents.get('s\t2')[1].name, null);
+    await assert.rejects(hub.setPaneName('s', 2, '%9', 'x'), /^Error: 이 AI 칸을 찾지 못했습니다$/);
+    await assert.rejects(hub.setPaneName('s', 3, '%3', 'x'), /이 AI 칸을 찾지 못했습니다/, 'another window\'s pane');
+    await assert.rejects(hub.setPaneName('s', 2, "%3'; echo x", 'x'), /이 AI 칸을 찾지 못했습니다/);
+    await assert.rejects(hub.setPaneName('s', 2, '%3', 'a'.repeat(31)), /30자/);
+    await assert.rejects(hub.setPaneName('s', 2, '%3', 'a\nb'), /쓸 수 없는 글자/);
+    assert.strictEqual(ran.length, 2);
+    const logs = [];
+    hub.on('log', (l) => logs.push(l));
+    hub.control.run = async () => ({ code: 1, out: 'invalid option: @wa_name' });
+    await assert.rejects(hub.setPaneName('s', 2, '%3', 'x'), /^Error: 서버에서 이름을 저장하지 못했습니다$/, 'plain Korean, not tmux\'s words');
+    assert.ok(logs.some((l) => l.includes('invalid option: @wa_name')), 'tmux\'s words go to the log');
+    assert.strictEqual(hub.agents.get('s\t2')[0].name, null, 'a failed set changes nothing');
+  } finally { setTimeout(() => hub.close(), 0); }
+});
+
+test('setPaneName: an agents read that started before the rename does not bring the old name back', async () => {
+  const hub = new Hub({ ssh: { host: 'localhost', user: 'tester', port: 22 }, paths: {} }, { sshPath: path.join(__dirname, 'fake-ssh') });
+  try {
+    const agents = require('../lib/agents');
+    const b = (s) => Buffer.from(s, 'utf8').toString('base64');
+    const out = (name) => `WA_AGENT\ts\t2\t%3\tclaude\t.claude\tuser@example.com\tidle\t5\t${name ? b(name) : ''}\nWA_AGENTS_END\n`;
+    hub.panes = [{ session: 's', windows: [{ index: 2, id: '@1', name: 'w', claude: true, codex: false, claudePanes: 1, codexPanes: 0, activePane: '%3', dir: null, paths: [] }] }];
+    hub.agents = new Map([['s\t2', [{ pane: '%3', kind: 'claude', name: '옛 이름' }]]]);
+    let answer = null;
+    hub.control.run = (cmd) => (cmd === agents.SCRIPT ? new Promise((r) => { answer = r; }) : Promise.resolve({ code: 0, out: '' }));
+    const read = hub.readAgents(); // started before the rename
+    await new Promise((r) => setTimeout(r, 5));
+    await hub.setPaneName('s', 2, '%3', '새 이름');
+    answer({ code: 0, out: out('옛 이름') }); // it saw the pane before the rename
+    await read;
+    assert.strictEqual(hub.agents.get('s\t2')[0].name, '새 이름');
+    // A read that started after the rename is the server's word again.
+    await new Promise((r) => setTimeout(r, 5));
+    hub.agentsAt = 0;
+    const next = hub.readAgents();
+    answer({ code: 0, out: out('다른 PC가 바꾼 이름') });
+    await next;
+    assert.strictEqual(hub.agents.get('s\t2')[0].name, '다른 PC가 바꾼 이름');
+    assert.strictEqual(hub.paneNames.size, 0, 'the kept name is dropped once a later read has it');
+  } finally { setTimeout(() => hub.close(), 0); }
+});
+
 test('awaiting: a Claude Stop hides while its session record says it still works, and goes with a new turn', () => {
   const hub = new Hub({ ssh: { host: 'localhost', user: 'tester', port: 22 }, paths: {} }, { sshPath: path.join(__dirname, 'fake-ssh') });
   try {

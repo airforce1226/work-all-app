@@ -379,6 +379,32 @@ test('every shell script builder ends with a newline, so scripts can be joined',
   assert.match(accounts.agentStatusScript(), /^\(.*exit 0\)\n$/, 'its exit 0 stays in a subshell');
 });
 
+test('the pane layout of a client\'s window: command and parse', () => {
+  const r = require('../lib/remote');
+  const cmd = r.paneLayoutCommand('/dev/pts/7');
+  assert.strictEqual(cmd, "(w=$(tmux display-message -p -c '/dev/pts/7' '#{window_id} #{window_zoomed_flag} #{window_bigger} #{status} #{status-position}') || exit 1; " +
+    "echo \"WA_WIN=$w\"; tmux list-panes -t \"${w%% *}\" -F 'WA_LP=#{pane_id} #{pane_left} #{pane_top} #{pane_width} #{pane_height} #{mouse_any_flag} #{pane_in_mode} #{pane_active}')");
+  // It runs in the hub's long-lived shell (lib/control.js): its exit and variable stay in a subshell.
+  assert.ok(cmd.startsWith('(') && cmd.endsWith(')'), 'a subshell');
+  const out = require('child_process').execFileSync('sh', ['-c', `${cmd.replace(/^\(w=\$\(tmux[^)]*\)/, '(w=$(false)')}; echo "after $?"`], { encoding: 'utf8' });
+  assert.strictEqual(out.trim(), 'after 1', 'a failing read ends the subshell only');
+  assert.throws(() => r.paneLayoutCommand("/dev/pts/7'; rm -rf ~"));
+  const two = 'WA_WIN=@5 0 0 on bottom\nWA_LP=%1 0 1 110 60 1 0 1\nWA_LP=%2 111 1 109 60 0 0 0\n';
+  assert.deepStrictEqual(r.parsePaneLayout(two), { window: '@5', panes: [
+    { id: '%1', left: 0, top: 1, width: 110, height: 60, mouse: true },
+    { id: '%2', left: 111, top: 1, width: 109, height: 60, mouse: false },
+  ] });
+  // In copy mode tmux takes the drag itself, even over a program that asked for the mouse.
+  assert.strictEqual(r.parsePaneLayout('WA_WIN=@5 0 0 on bottom\nWA_LP=%1 0 0 80 23 1 1 1').panes[0].mouse, false);
+  assert.strictEqual(r.parsePaneLayout('WA_WIN=@5 0 0 on top\nWA_LP=%1 0 0 80 23 1 0 1').panes[0].top, 1, 'a status line on top');
+  assert.strictEqual(r.parsePaneLayout('WA_WIN=@5 0 0 2 top\nWA_LP=%1 0 0 80 22 1 0 1').panes[0].top, 2);
+  assert.strictEqual(r.parsePaneLayout('WA_WIN=@5 0 0 off top\nWA_LP=%1 0 0 80 24 1 0 1').panes[0].top, 0);
+  assert.deepStrictEqual(r.parsePaneLayout('WA_WIN=@5 1 0 on bottom\nWA_LP=%1 0 0 220 64 1 0 1\nWA_LP=%2 111 1 109 60 0 0 0').panes.map((p) => p.id), ['%1'], 'zoomed: the active pane');
+  assert.strictEqual(r.parsePaneLayout('WA_WIN=@5 0 1 on bottom\nWA_LP=%1 0 0 300 80 1 0 1'), null, 'a window bigger than this client');
+  assert.strictEqual(r.parsePaneLayout('no server running on /tmp/tmux-1/default'), null);
+  assert.strictEqual(r.parsePaneLayout('WA_WIN=@5 0 0 on bottom\n'), null);
+});
+
 test('pane split, info and close commands for the button bar', () => {
   const r = require('../lib/remote');
   assert.strictEqual(r.splitPaneScript('/dev/pts/7', 'h'), "p=$(tmux display-message -p -c '/dev/pts/7' '#{pane_id}') && tmux split-window -h -t \"$p\" -c '#{pane_current_path}'");
@@ -389,6 +415,63 @@ test('pane split, info and close commands for the button bar', () => {
   assert.strictEqual(r.killPaneCommand('%12'), "n=$(tmux display-message -p -t '%12' '#{window_panes}') || exit 1; [ \"$n\" -ge 2 ] || { echo WA_LAST; exit 1; }; tmux kill-pane -t '%12'");
   assert.throws(() => r.killPaneCommand("%1'"));
   assert.throws(() => r.killPaneCommand('1'));
+  assert.strictEqual(r.selectPaneCommand('%12'), "tmux select-pane -t '%12'");
+  assert.throws(() => r.selectPaneCommand("%1'; rm -rf ~"));
+  assert.throws(() => r.selectPaneCommand('s:1'));
+});
+
+test('paneName: 1–30 characters after trim, no control or bidi characters; empty clears', () => {
+  assert.strictEqual(r.paneName('  리뷰 담당  '), '리뷰 담당');
+  assert.strictEqual(r.paneName(''), '');
+  assert.strictEqual(r.paneName('   '), '', 'only spaces: back to "Claude N"');
+  assert.strictEqual(r.paneName(null), '');
+  assert.strictEqual(r.paneName('#1'), '#1', 'punctuation and digits show');
+  assert.strictEqual(r.paneName('\ud83d\ude00'), '\ud83d\ude00', 'a surrogate pair is one emoji, not a lone half');
+  assert.strictEqual(r.paneName('가'.repeat(30)), '가'.repeat(30));
+  assert.strictEqual(r.paneName('😀'.repeat(30)), '😀'.repeat(30), 'counted in characters, not UTF-16 units');
+  assert.throws(() => r.paneName('a'.repeat(31)), /30자/);
+  for (const bad of ['a\nb', 'a\rb', 'a\tb', 'a\u0000b', 'a\u001bb', 'a\u007fb', 'a\u0085b', 'a\u202eb', 'a\u2066b', 'a\u200fb', 'a\u061cb', 'a\u2028b',
+    'a\u200bb', 'a\u200cb', 'a\u200db', 'a\u2060b', 'a\ufeffb', '\u3164', 'a\u115fb', 'a\u1160b', // zero-width, fillers
+    'a\ud800b', '\udc00', // a lone surrogate: not a well-formed string
+    '\u00a0\u0301', '\u00ad']) { // nothing that shows
+
+    assert.throws(() => r.paneName(bad), /쓸 수 없는 글자/, JSON.stringify(bad));
+  }
+});
+
+test('paneNameCommand: the name reaches tmux as base64 only, so no quote, $, backtick or ; is shell or tmux syntax', () => {
+  const b = (s) => Buffer.from(s, 'utf8').toString('base64');
+  assert.strictEqual(r.paneNameCommand('%12', ' 리뷰 '), `tmux set-option -p -t '%12' @wa_name '${b('리뷰')}'`);
+  assert.strictEqual(r.paneNameCommand('%12', ''), "tmux set-option -p -u -t '%12' @wa_name");
+  assert.strictEqual(r.paneNameCommand('%12', '  '), "tmux set-option -p -u -t '%12' @wa_name");
+  assert.throws(() => r.paneNameCommand("%1'; rm -rf ~", 'x'), /pane id/);
+  assert.throws(() => r.paneNameCommand('s:1', 'x'), /pane id/);
+  assert.throws(() => r.paneNameCommand('%1', 'a\nb'));
+  // Run by a real sh against a tmux that only prints its arguments: every tricky name comes back whole.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-panename-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'tmux'), '#!/bin/sh\nfor a in "$@"; do printf \'%s\\n\' "$a"; done\n', { mode: 0o755 });
+    for (const name of [`it's "q"`, '$HOME $(id) `id`', 'a;', '; echo hacked', 'two  spaces', '한글 이름 \\ #{pane_id} #[fg=red]', '-x', '*']) {
+      const out = execFileSync('sh', ['-c', r.paneNameCommand('%7', name)], { env: { ...process.env, PATH: `${dir}:${process.env.PATH}` }, encoding: 'utf8' });
+      const argv = out.split('\n').slice(0, -1);
+      assert.deepStrictEqual(argv.slice(0, 5), ['set-option', '-p', '-t', '%7', '@wa_name'], name);
+      assert.strictEqual(argv.length, 6, name);
+      assert.match(argv[5], /^[A-Za-z0-9+/]+=*$/);
+      assert.strictEqual(r.decodePaneName(argv[5]), name.trim(), name);
+    }
+  } finally { rmTree(dir); }
+});
+
+test('decodePaneName: only a canonical base64 of a valid name, else null', () => {
+  const b = (s) => Buffer.from(s, 'utf8').toString('base64');
+  assert.strictEqual(r.decodePaneName(b('리뷰 담당')), '리뷰 담당');
+  assert.strictEqual(r.decodePaneName(''), null);
+  assert.strictEqual(r.decodePaneName(undefined), null);
+  assert.strictEqual(r.decodePaneName('plain name'), null, 'set by hand, not base64');
+  assert.strictEqual(r.decodePaneName(b('a\nb')), null);
+  assert.strictEqual(r.decodePaneName(b('a'.repeat(31))), null);
+  assert.strictEqual(r.decodePaneName(b('   ')), null);
+  assert.strictEqual(r.decodePaneName(Buffer.from([0xff, 0xfe, 0x41]).toString('base64')), null, 'not UTF-8');
 });
 
 test('killSessionScript and renameSessionScript take only tmux session names and run against a real tmux', (t) => {

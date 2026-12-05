@@ -37,11 +37,19 @@ function parseManifest(text) {
   return { code: m.code, file: m.file, sha256: m.sha256, size: m.size };
 }
 
-// opts: { dir (<userData>/android), log(line), onChange() (a new APK landed) }.
+// What differs between the cached apps (lib/ipacache.js passes its own for the iPhone app): the log tag, the local
+// manifest's name, the manifest check, the build number's field, the files prune removes and what current() tells.
+const ANDROID = {
+  tag: 'apk', local: LOCAL, parse: (t) => parseManifest(t), key: 'code', junk: /^work-all-\d+\.apk(\.tmp)?$/,
+  view: (m) => ({ code: m.code, sha256: m.sha256, size: m.size }),
+};
+
+// opts: { dir (<userData>/android), log(line), onChange() (a new APK landed), spec (default ANDROID) }.
 class ApkCache {
   constructor(opts) {
     this.o = opts;
     this.dir = opts.dir;
+    this.spec = opts.spec || ANDROID;
     this.cur = this.load();
     this.running = null;
   }
@@ -49,13 +57,13 @@ class ApkCache {
   // The build cached before, if its file is still there whole.
   load() {
     try {
-      const m = parseManifest(fs.readFileSync(path.join(this.dir, LOCAL), 'utf8'));
+      const m = this.spec.parse(fs.readFileSync(path.join(this.dir, this.spec.local), 'utf8'));
       return m && fs.statSync(path.join(this.dir, m.file)).size === m.size ? m : null;
     } catch { return null; }
   }
 
-  // What the phone is told: { code, sha256, size } or null.
-  current() { return this.cur ? { code: this.cur.code, sha256: this.cur.sha256, size: this.cur.size } : null; }
+  // What the phone is told: { code, sha256, size } (spec.view) or null.
+  current() { return this.cur ? this.spec.view(this.cur) : null; }
 
   // The file /app.apk serves, or null.
   file() { return this.cur ? path.join(this.dir, this.cur.file) : null; }
@@ -68,12 +76,13 @@ class ApkCache {
   }
 
   async run(src) {
+    const { tag, key } = this.spec;
     let m;
-    try { m = parseManifest(await src.read()); } catch (err) {
-      this.o.log(`apk: manifest: ${err.message}`);
+    try { m = this.spec.parse(await src.read()); } catch (err) {
+      this.o.log(`${tag}: manifest: ${err.message}`);
       return this.current();
     }
-    if (!m || (this.cur && m.code <= this.cur.code)) return this.current();
+    if (!m || (this.cur && m[key] <= this.cur[key])) return this.current();
     const dest = path.join(this.dir, m.file);
     const tmp = dest + '.tmp';
     try {
@@ -82,27 +91,27 @@ class ApkCache {
       const sha = await sha256File(tmp);
       if (sha !== m.sha256) throw new Error(`sha256 ${sha.slice(0, 12)} is not the manifest's ${m.sha256.slice(0, 12)}`);
       fs.renameSync(tmp, dest);
-      const local = path.join(this.dir, LOCAL);
+      const local = path.join(this.dir, this.spec.local);
       fs.writeFileSync(local + '.tmp', JSON.stringify(m));
       fs.renameSync(local + '.tmp', local);
     } catch (err) {
       fs.rmSync(tmp, { force: true });
-      this.o.log(`apk: ${m.file}: ${err.message}`);
+      this.o.log(`${tag}: ${m.file}: ${err.message}`);
       return this.current();
     }
     this.cur = m;
     this.prune();
-    this.o.log(`apk: cached ${m.file}`);
+    this.o.log(`${tag}: cached ${m.file}`);
     if (this.o.onChange) this.o.onChange();
     return this.current();
   }
 
-  // Removes every other APK and leftover .tmp; one a phone is still reading is removed next time.
+  // Removes every other build and leftover .tmp; one a phone is still reading is removed next time.
   prune() {
     let names = [];
     try { names = fs.readdirSync(this.dir); } catch { return; }
     for (const n of names) {
-      if (n === this.cur.file || !/^work-all-\d+\.apk(\.tmp)?$/.test(n)) continue;
+      if (n === this.cur.file || !this.spec.junk.test(n)) continue;
       try { fs.rmSync(path.join(this.dir, n), { force: true }); } catch { /* next time */ }
     }
   }

@@ -20,20 +20,74 @@
 // pane, else the window's active one, plain text; with since: the answer is { h, text } without the agent's input box and what is under it
 // (trimScreen; view 'talk': the conversation only, talkScreen) and menu (a choice menu open at its end, menuOf, cut
 // from text; null without one), or { h, same: true } when its hash h is still since, so a phone can ask every second); 'act' { req } (the 비서 executor, lib/assistact.js, with its guards: nothing reaches a pane but
-// through it). One act and two screens at a time per phone, ten requests a second.
+// through it); 'history' { session, window, pane, before?, since? } (a Claude pane's conversation from its transcript,
+// lib/history.js: { h, messages: [{ i, role, text, at }], more, sid } — the newest 40, or the 40 before message i
+// `before` — or { h, same: true } as for screen, or { none: true } for a Codex pane or no transcript); 'summary'
+// { session, window, pane, fresh? } (남은 일 요약 of that Claude pane, lib/summary.js through main.js paneSummary, seconds
+// to a minute: -> { status, done, todo, mine, at, cached } or { none: true }; fresh: a new run even when the transcript
+// has not changed); 'pending' { since? } (답할 것: the Claude panes waiting on the person, pending() through main.js, one
+// capture for all of them: -> { h, items: [{ session, window, pane, project, name, label, at, menu }] } (menu as for
+// screen, or null when a question waits without one), or { h, same: true } as for screen, so a phone can ask every
+// two seconds); 'pane-name' { session, window, pane, name } (이 AI 이름 바꾸기 of one of that window's agents, main.js
+// paneName: 1–30 characters, '' back to "Claude N"; -> true).
+// 'mrs' { refresh? } (내 MR as the PC's page shows it, mrView; refresh: read GitLab again now, like 새로 읽기); 'usage'
+// { fresh? } (the 사용량 cards' limits per account, usageView; fresh: a read more than a few seconds old is not reused); 'group-mrs' { refresh?, since? }
+// (전체 MR: every open MR of the GitLab group as items, and as merged the merged ones whose pipeline still runs,
+// lib/groupmrs.js, groupMrsView; refresh: read again unless read in the last
+// ten seconds; { h, same: true } while unchanged); 'switch' { session, window, pane, agent, mode } (Agent 전환 of that Claude
+// pane to a registered Claude account, lib/switch.js through main.js: mode 'check' only says whether it could, then
+// 'switch', 'fresh' or 'force' as the PC's dialog offers; -> switchView); 'btop-servers' (the servers a btop can run on, as
+// the PC's btop window offers them: { servers: [{ id, label }] }); 'btop' { cols, rows, slot?, server? } (모니터: btop on
+// that server (default main) streamed to this device at that size in slot 0 or 1, lib/btopstream.js; again with a new
+// size resizes it, another server replaces it; -> { cols, rows, slot, server }, then { t: 'btop', slot, ... } frames
+// (binary messages: zlib-deflated JSON) until 'btop-stop' { slot?, server? } (without slot: both; with server: only while
+// the slot is on it; a slot other than 0 or 1 stops nothing), the socket closes or the link
+// stops; two per device, four in all).
+// 파일: 'files' { area } (the files page's list of ~/outbox, ~/inbox or the shared folder, lib/files.js listOutbox through
+// main.js: -> { area, files: [{ name, size, mtime, owner, dir }], labels }); 'upload' { name, kind: 'image'|'file', size,
+// sha256 } (-> { chunk, name }; the phone then sends the file as binary messages of at most chunk bytes, the PC answers
+// { t: 'xfer', way: 'up', state: 'recv', got, total } every MB, checks size and sha256 and hands the file to the same
+// upload as a drop (main.js uploadPaths: images to the image folder, the rest to ~/inbox; a name already there gets
+// " (2)", " (3)", ..., never replacing a file, main.js phoneUpload): state 'server', then 'done'
+// { paths, text: the paths as the PC pastes them } or 'error' { error }. kind 'image' is renamed clip-yyyyMMdd-HHmmss
+// like a pasted screenshot); 'download' { area, name } (a file the list has, fetched by main.js like 서버에서 받기 into a
+// temp file: -> { name, size, mtime }, then { t: 'xfer', way: 'down', state: 'server', got, total }, binary messages
+// starting with the byte 1 (btop frames start with zlib's 0x78) carrying the file, and state 'done' { size, sha256 } or
+// 'error'); 'xfer-cancel'. One transfer per device; temp files in this PC's userData (phone-xfer), removed when it ends,
+// is canceled or the socket closes.
+// One act, one switch, one usage, one group-mrs, one mr-pipeline, one files, one summary, one pending, two screens and one history at a time per phone, ten requests a second.
+// 'mr-pipeline' { ref } (전체 MR's detail on a tap: the pipeline of that listed MR with its jobs, lib/groupmrs.js
+// pipeline, mrPipelineView; one at a time per phone).
 // GET /ping answers { app, v }; GET /app.apk serves the APK the PC has (for the app's own updates), when there is one.
+// 앱 설치 QR (startInstall): GET /install/<token>/work-all-<code>.apk serves that APK to a phone that has no app yet,
+// so no pairing: token is 128 random bits, compared in constant time, good for INSTALL_MS and INSTALL_USES downloads,
+// one at a time (a new one or cancelInstall() voids it). Anything else under /install/ is the same 404 as a wrong path.
+// 아이폰 설치 (serveIos): iOS installs the in-house app only from https with a publicly trusted certificate, so a second
+// server, HTTPS on IOS_PORT at the same Tailscale address, uses the certificate of this PC's Tailscale name (main.js gets
+// it with `tailscale cert`): GET /ios/manifest.plist is the itms-services manifest naming https://<name>:<port>/ios/
+// work-all.ipa, which serves the IPA ipa() has. Like /app.apk, open to whoever reaches this Tailscale address.
 'use strict';
 
 const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
+const https = require('https');
+const { pipeline } = require('stream');
 const os = require('os');
 const path = require('path');
+const zlib = require('zlib');
 const { EventEmitter } = require('events');
 const { WebSocketServer } = require('ws');
+const { BtopStreams } = require('./btopstream');
+const files = require('./files');
+const { view: summaryView } = require('./summary');
+const { manifestPlist } = require('./ipacache');
 
 const PORT = 47861;
+const IOS_PORT = 47862;
 const PAIR_MS = 5 * 60 * 1000;
+const INSTALL_MS = 10 * 60 * 1000;
+const INSTALL_USES = 3;
 const AUTH_MS = 5 * 1000;
 const ASK_MS = 2 * 60 * 1000; // a pairing waits this long for the answer at the PC
 const AUTH_PREFIX = 'work-all-phone-auth:';
@@ -47,6 +101,16 @@ const MAX_DEVICES = 10;
 const MAX_BODY = 8 * 1024;
 const MAX_MSG = 16 * 1024;
 const PROTOCOL = 1;
+const XFER_CHUNK = 64 * 1024; // an upload's binary messages, at most
+const MAX_IN = XFER_CHUNK + 1024; // what the socket reads at most; JSON messages stay under MAX_MSG
+const MAX_IMAGE = 25 * 1024 * 1024;
+const MAX_FILE = 200 * 1024 * 1024;
+const MAX_DOWN = 200 * 1024 * 1024;
+const ACK_EVERY = 1024 * 1024;
+const SEND_WINDOW = 1024 * 1024; // a download waits while this much is still queued to the phone
+const DOWN_TAG = Buffer.from([1]);
+const BUSY_XFER = '다른 파일을 주고받는 중입니다';
+const MB = 1024 * 1024;
 
 // This PC's Tailscale IPv4 address (the CGNAT range Tailscale uses), or null.
 // The end of a window's screen as the phone shows it: the conversation, without the agent's input box and the lines
@@ -71,7 +135,8 @@ function trimScreen(text) {
 // The conversation only (the phone's default view): what the agent says, what was asked, and what it is doing now,
 // without its tool calls, their output and diffs. A screen is cut into blocks at lines starting in column 0:
 // Claude Code's ● (a tool call when ● Name( or ● plugin:agent( follows, else its own text), ❯ (a message sent to it),
-// its spinner (kept only while running: … in it); Codex's • likewise. Indented lines belong to the block above,
+// its spinner (kept while running: … in it, or while something it started still runs: '1 shell still running',
+// 'Waiting for 1 background agent'); Codex's • likewise. Indented lines belong to the block above,
 // except Claude's grouped tool lines (Ran 2 shell commands, Read 1 file, Updated x.js …) and ⎿/└ results, which
 // are dropped up to the next blank line, and so are numbered diff lines. Indented lines before the first column-0
 // line belong to a block that began above the captured part: dropped. Anything else in column 0 (a shell) is kept.
@@ -81,13 +146,14 @@ const GROUPED = /^\s{1,6}(Ran|Read|Reading|Searched|Searching|Listed|Wrote|Writi
 const RESULT = /^\s*[⎿└]/;
 const DIFF = /^\s{4,}(\d+ |\.\.\.\s*$|[+-])/;
 const SPIN = /^[✻✶✳✢✽*·] /;
+const STILL = /still running|background|Waiting for/i;
 function talkScreen(text) {
   const out = [];
   let mode = 'block'; // 'keep' | 'block' (dropped to the next column-0 line) | 'para' (dropped to the next blank line)
   for (const line of String(text || '').split('\n')) {
     if (/^\S/.test(line)) {
       if (TOOL_HEAD.test(line) || CODEX_TOOL.test(line)) { mode = 'block'; continue; }
-      if (SPIN.test(line)) { mode = 'block'; if (line.includes('…')) out.push(line); continue; }
+      if (SPIN.test(line)) { mode = 'block'; if (line.includes('…') || STILL.test(line)) out.push(line.trimEnd()); continue; }
       mode = 'keep';
       out.push(line);
       continue;
@@ -107,7 +173,8 @@ const screenHash = (t) => crypto.createHash('sha256').update(t).digest('hex').sl
 // with buttons: { title, question, options: [{ n, label, hint, typing? }], multi, start } or null. Found by its footer
 // (Enter to select / Esc to cancel) in the last few lines, its numbered options above it (❯ marks the cursor; 1..k
 // in order, an indented description line under one is its hint), and the rule its block starts at, at most
-// MENU_ABOVE lines above option 1. title: the first line of the block (a header like "☐ 응답 코드", or "Bash command"),
+// MENU_ABOVE lines above option 1; with no footer, only the review screen of a multi-question AskUserQuestion (its
+// options the last lines, a "Review your answers" line in the block: title that, question the answers). title: the first line of the block (a header like "☐ 응답 코드", or "Bash command"),
 // question: the rest above the options ("│ " paragraphs joined). typing: an option that opens a text box (Claude Code
 // draws these in English whatever the language); pc: one that grants more than this call (MENU_PERSIST). Both are
 // answered at the PC. multi: checkboxes. start: the line the block begins at.
@@ -116,11 +183,14 @@ const MENU_FOOT = /Enter to select|^\s*Esc to cancel/;
 const MENU_OPT = /^\s{0,4}(?:❯\s*)?(\d{1,2})\.\s+(.*)$/;
 const MENU_TYPING = /^(Type something[.…]?|Chat about this|Other)$/;
 const MENU_BOX = /^(\[[ x×✔]\]|[☐☒✔◻◼])\s/;
+// A multi-select's own Submit line, under its last checkbox: not an option, not a hint.
+const MENU_SUBMIT = /^\s*(❯\s*)?(Submit|Next)\s*$/;
 // Options that grant more than this one call (a rule kept for later, the rest of the session, another permission
 // mode): Claude Code 2.1.334's labels such as "Yes, and don't ask again for …", "Yes, and always allow access to …",
 // "Yes, for this session", "Yes, auto-accept edits", "Yes, and use auto mode". Answered at the PC only.
 const MENU_PERSIST = /don['’]?t ask|always allow|allow all|auto-accept|bypass|this session|keep allowing|remember|auto mode|no further prompts|and allow|from this project|unattended|default permission/i;
 const MENU_ABOVE = 40;
+const MENU_REVIEW = 'Review your answers';
 function menuOf(text) {
   const lines = String(text || '').split('\n').map((l) => l.replace(/\s+$/, ''));
   while (lines.length && !lines[lines.length - 1]) lines.pop();
@@ -130,7 +200,13 @@ function menuOf(text) {
     seen++;
     if (MENU_FOOT.test(lines[i])) { foot = i; break; }
   }
-  if (foot < 0) return null;
+  // A multi-question AskUserQuestion ends on a review screen without a footer: its options (Submit answers, Cancel)
+  // are the last lines, below a "Review your answers" line (checked further down, with the ❯ cursor).
+  const review = foot < 0;
+  if (review) {
+    if (!lines.length || !MENU_OPT.test(lines[lines.length - 1])) return null;
+    foot = lines.length;
+  }
   const at = []; // option line indexes, bottom up
   let want = null;
   let gap = 0;
@@ -149,15 +225,18 @@ function menuOf(text) {
   if (start < 0) return null;
   const options = at.map((i, k) => {
     const label = MENU_OPT.exec(lines[i])[2].trim();
-    const hint = lines.slice(i + 1, k + 1 < at.length ? at[k + 1] : foot).filter((l) => /^\s/.test(l) && l.trim() && !RULE.test(l)).map((l) => l.trim()).join(' ');
+    const hint = lines.slice(i + 1, k + 1 < at.length ? at[k + 1] : foot).filter((l) => /^\s/.test(l) && l.trim() && !RULE.test(l) && !MENU_SUBMIT.test(l))
+      .map((l) => l.trim()).join(' ');
     const typing = MENU_TYPING.test(label.replace(MENU_BOX, ''));
     return { n: k + 1, label, hint, ...(typing ? { typing: true } : MENU_PERSIST.test(`${label} ${hint}`) ? { pc: true } : {}) };
   });
   const head = lines.slice(start + 1, at[0]).filter((l) => l.trim());
-  const title = head.length ? head[0].trim().replace(/^[←\s]+/, '').replace(/[\s→]+$/, '').replace(/^[☐☒✔□■]\s*/, '') : '';
+  const reviewAt = head.findIndex((l) => l.trim() === MENU_REVIEW);
+  if (review && (reviewAt < 0 || !at.some((i) => /^\s*❯/.test(lines[i])))) return null;
+  const title = review ? MENU_REVIEW : head.length ? head[0].trim().replace(/^[←\s]+/, '').replace(/[\s→]+$/, '').replace(/^[☐☒✔□■]\s*/, '') : '';
   let question = '';
   let bar = false;
-  for (const l of head.slice(1)) {
+  for (const l of head.slice(review ? reviewAt + 1 : 1)) {
     const isBar = /^\s*│/.test(l);
     const s = l.replace(/^\s*│/, '').trim();
     question += question ? (isBar && bar ? ' ' : '\n') + s : s;
@@ -166,6 +245,91 @@ function menuOf(text) {
   const multi = options.some((o) => MENU_BOX.test(o.label) || o.label.replace(MENU_BOX, '') === 'Type something') ||
     lines.slice(start, foot + 1).some((l) => /Select all that apply|to toggle/.test(l));
   return { title, question, options, multi, start };
+}
+
+// 답할 것 (the phone's AI 창 > 답할 것): the Claude panes that wait on the person right now, with the menu on their screen.
+// Candidates from the sidebar tree: the Claude pane a window's awaiting names while it asks (event not 'stop'; one that
+// names no pane stands for every Claude of the window), every Claude whose session record says 'waiting', and every
+// Claude the sidebar saw a menu on (menu, lib/hub.js readMenus; at: since when).
+// -> [{ session, window, pane, project, name, label: the name the person gave the pane, else 'Claude N' (its place
+// among the window's Claudes), at (ms or
+// null), asks (a question hook named it, so it is shown even without a menu) }]
+function pendingPanes(tree) {
+  const out = [];
+  for (const p of tree || []) {
+    for (const w of p.windows || []) {
+      const claudes = (w.agents || []).filter((a) => a.kind === 'claude' && /^%\d+$/.test(String(a.pane)));
+      const a = w.awaiting && w.awaiting.event !== 'stop' ? w.awaiting : null;
+      claudes.forEach((x, i) => {
+        const named = !!a && (a.pane ? a.pane === x.pane : a.app === 'Claude');
+        if (!named && x.status !== 'waiting' && x.menu !== true) return;
+        // A question that went on to work (busy since) is not shown without its menu.
+        const moved = named && x.status === 'busy' && x.statusAt != null && x.statusAt > a.at;
+        out.push({ session: p.session, window: w.index, pane: x.pane, project: p.name, name: w.name, label: x.name || `Claude ${i + 1}`,
+          at: (named && a.at) || (x.menu === true && x.menuAt) || x.statusAt || null, asks: named && a.pane === x.pane && a.event === 'prompt' && !moved });
+      });
+    }
+  }
+  return out;
+}
+// One shell for every pane's capture (the end of its screen, as phoneScreen reads one: `back` lines of history above
+// it), each under a marker line with a nonce, so no screen can fake one. tail: only that many last lines leave the
+// server (the sidebar's reads, lib/hub.js readMenus), not the whole screen; blank lines at its end are dropped first.
+// Blank lines at the end of a screen (a tall pane not yet full) do not count toward tail.
+const DROP_BLANK_END = `awk 'NF{for(;b>0;b--)print "";print;next}{b++}'`;
+function pendingScript(panes, nonce, back = 80, { tail = 0 } = {}) {
+  const list = panes.filter((p) => /^%\d+$/.test(String(p)));
+  const n = Math.max(0, Math.min(80, Math.floor(Number(back)) || 0));
+  const t = Math.max(0, Math.min(200, Math.floor(Number(tail)) || 0));
+  const cap = `tmux capture-pane -p -J -t "$p" -S -${n} 2>/dev/null || echo WA_NOPANE`;
+  return `for p in ${list.join(' ')}; do printf 'WA_PANE_${nonce} %s\\n' "$p"; ${t ? `{ ${cap}; } | ${DROP_BLANK_END} | tail -n ${t}` : cap}; done\n`;
+}
+// -> Map pane -> its screen (last 80 lines, at most 12000 characters); a pane gone is left out.
+function pendingCaptures(out, nonce) {
+  const caps = new Map();
+  const mark = new RegExp(`^WA_PANE_${nonce} (%\\d+)$`);
+  let pane = null;
+  let lines = [];
+  const flush = () => {
+    const text = lines.join('\n').replace(/\s+$/, '');
+    if (pane && text !== 'WA_NOPANE') caps.set(pane, text.split('\n').slice(-80).join('\n').slice(-12000));
+  };
+  for (const line of String(out || '').split('\n')) {
+    const m = mark.exec(line);
+    if (m) { flush(); pane = m[1]; lines = []; } else if (pane) lines.push(line);
+  }
+  flush();
+  return caps;
+}
+// The sidebar's 응답 대기 from the screens (lib/hub.js readMenus): pane -> whether a Claude menu (menuOf: a permission
+// prompt, an AskUserQuestion, its review screen) is open at the end of its screen; a pane gone is left out. Claude
+// Code's own pickers the person opened (/model, /resume) do not wait on an answer to Claude: not counted.
+const OWN_PICKER = /^(Select model|Resume Session)\b/i;
+function screenMenus(out, nonce) {
+  return new Map([...pendingCaptures(out, nonce)].map(([pane, text]) => {
+    const m = menuOf(text);
+    return [pane, !!m && !OWN_PICKER.test(m.title)];
+  }));
+}
+// The list the phone shows: the candidates whose screen has a menu (menuOf, as the window screen sends it), and those a
+// question hook named without one (menu null: answered in the window); oldest wait first. run(script) -> its output;
+// one run for all panes.
+async function pending(tree, run) {
+  const cands = pendingPanes(tree);
+  if (!cands.length) return [];
+  const nonce = crypto.randomBytes(6).toString('hex');
+  const caps = pendingCaptures(await run(pendingScript(cands.map((c) => c.pane), nonce)), nonce);
+  const list = [];
+  for (const c of cands) {
+    const text = caps.get(c.pane);
+    if (text == null) continue;
+    const found = menuOf(text);
+    if (!found && !c.asks) continue;
+    list.push({ session: c.session, window: c.window, pane: c.pane, project: c.project, name: c.name, label: c.label, at: c.at,
+      menu: found ? { title: found.title, question: found.question, options: found.options, multi: found.multi } : null });
+  }
+  return list.sort((x, y) => (x.at == null) - (y.at == null) || (x.at || 0) - (y.at || 0) || String(x.project).localeCompare(String(y.project)) ||
+    x.window - y.window || x.label.localeCompare(y.label));
 }
 
 function tailscaleAddress(ifaces = os.networkInterfaces()) {
@@ -250,7 +414,124 @@ function fingerprint(keyB64) {
   return `${h.slice(0, 4)} ${h.slice(4)}`;
 }
 
+// 내 MR for the phone (main.js mrState, lib/mrwatch.js state): what the PC's 내 MR page shows of each row.
+function mrView(s) {
+  const x = s && typeof s === 'object' ? s : {};
+  const rows = (Array.isArray(x.rows) ? x.rows : []).slice(0, 50).map((r) => ({
+    kind: r.kind === 'merged' ? 'merged' : 'mr', project: String(r.project || ''), iid: Number.isInteger(r.iid) ? r.iid : null,
+    title: String(r.title || ''), branch: String(r.branch || ''), url: typeof r.url === 'string' ? r.url : null,
+    pipeline: r.pipeline && typeof r.pipeline.status === 'string' ? r.pipeline.status : null,
+    pipelineUrl: r.pipeline && typeof r.pipeline.url === 'string' ? r.pipeline.url : null,
+  }));
+  return { on: x.on !== false, connected: !!x.connected, auth: !!x.auth, error: x.error ? String(x.error) : null,
+    updatedAt: Number.isFinite(x.updatedAt) ? x.updatedAt : null, rows };
+}
+
+// 전체 MR for the phone (lib/groupmrs.js GroupMrs.get): only the fields the rows show, bounded.
+const PIPELINES = ['success', 'warning', 'failed', 'running', 'pending', 'canceled', 'skipped', 'manual'];
+function groupMrsView(g) {
+  const x = g && typeof g === 'object' ? g : {};
+  const num = (v) => (Number.isFinite(v) ? v : null);
+  const row = (r) => ({
+    title: String(r.title || ''), draft: !!r.draft, ref: String(r.ref || ''), author: String(r.author || ''),
+    assignees: (Array.isArray(r.assignees) ? r.assignees : []).slice(0, 5).map((n) => String(n).slice(0, 100)),
+    mergeStatus: typeof r.mergeStatus === 'string' && /^[a-z_]{1,40}$/.test(r.mergeStatus) ? r.mergeStatus : null,
+    created: num(r.created), updated: num(r.updated), target: String(r.target || ''),
+    defaultTarget: typeof r.defaultTarget === 'boolean' ? r.defaultTarget : null,
+    pipeline: PIPELINES.includes(r.pipeline) ? r.pipeline : null, url: typeof r.url === 'string' ? r.url : null,
+  });
+  // items: the open MRs (as an app before the sections reads them); merged: merged MRs whose pipeline still runs.
+  const items = (Array.isArray(x.items) ? x.items : []).slice(0, 100).map(row);
+  const merged = (Array.isArray(x.merged) ? x.merged : []).slice(0, 20).map((r) => ({ ...row(r), merged: true, mergedAt: num(r.mergedAt) }));
+  return { group: x.group ? String(x.group) : null, at: num(x.at), connected: !!x.connected,
+    note: x.note ? String(x.note) : null, error: x.error ? String(x.error) : null, items, merged };
+}
+
+// One MR's pipeline for the phone (lib/groupmrs.js pipeline): bounded, statuses as the icons know them.
+function mrPipelineView(x) {
+  const o = x && typeof x === 'object' ? x : {};
+  const num = (v) => (Number.isFinite(v) ? v : null);
+  const st = (v) => (PIPELINES.includes(v) ? v : null);
+  const p = o.pipeline && typeof o.pipeline === 'object' ? o.pipeline : null;
+  return {
+    ref: String(o.ref || '').slice(0, 200), at: num(o.at),
+    pipeline: p && {
+      id: num(p.id), status: st(p.status), ref: String(p.ref || '').slice(0, 200), sha: String(p.sha || '').slice(0, 8),
+      source: String(p.source || '').slice(0, 40), created: num(p.created), started: num(p.started), finished: num(p.finished),
+      duration: num(p.duration), url: typeof p.url === 'string' ? p.url : null,
+    },
+    jobs: (Array.isArray(o.jobs) ? o.jobs : []).slice(0, 100).map((j) => ({
+      name: String(j.name || '').slice(0, 200), stage: String(j.stage || '').slice(0, 100), status: st(j.status) || 'pending',
+      started: num(j.started), finished: num(j.finished), duration: num(j.duration),
+    })),
+  };
+}
+
+// The 사용량 cards for the phone ({ at, r }: main.js readUsage's result and when it was read): per account its limits as
+// the PC's card rows (renderer usageCard, limitRow): Claude 5시간, 주간 and the per-model weekly ones; Codex its windows.
+// used: percent used (0-100, null: 정보 없음); resetsAt: epoch ms. dir: the config folder as the phone's agents carry
+// it (a pane's account is the one whose kind and dir match, as renderer/common.js paneAgentCard).
+const windowLabel = (min, fallback) => (min === 300 ? '5시간' : min === 10080 ? '주간' : min ? `${Math.round(min / 60)}시간` : fallback);
+function usageView(u) {
+  const results = (u && u.r && Array.isArray(u.r.results)) ? u.r.results : [];
+  const lim = (label, l) => ({ label, used: l && Number.isFinite(l.used) ? Math.max(0, Math.min(100, Math.round(l.used))) : null,
+    resetsAt: l && Number.isFinite(l.resetsAt) ? l.resetsAt : null });
+  return {
+    at: (u && u.at) || null,
+    accounts: results.filter((x) => x && x.agent).map((x) => {
+      const ag = x.agent;
+      const d = x.error ? null : x.data;
+      const limits = !d ? [] : ag.kind === 'claude'
+        ? [lim('5시간', d.fiveHour), lim('주간', d.weekly), ...(Array.isArray(d.buckets) ? d.buckets : []).map((b) => lim(`주간 · ${b.label}`, b))]
+        : [lim(windowLabel(d.primary && d.primary.windowMinutes, '기본'), d.primary), ...(d.secondary ? [lim(windowLabel(d.secondary.windowMinutes, '보조'), d.secondary)] : [])];
+      return { id: String(ag.id), name: String(ag.name || ''), kind: ag.kind === 'codex' ? 'codex' : 'claude', server: String(x.server || ''),
+        main: ag.server === 'main', dir: ag.dir || '.' + ag.kind, login: x.status && x.status.login ? x.status.login.state : null,
+        running: (x.status && x.status.running) || 0, error: x.error ? String(x.error) : null, plan: (d && d.plan) || null,
+        at: (d && d.at) || null, limits };
+    }),
+  };
+}
+
+// A file name from the phone: one name the PC (Windows: files.localName leaves it as is) and the server take as it is,
+// no folder part, no '..', not hidden, no control or direction characters, at most 120 characters. -> the name or null
+function xferName(n) {
+  if (typeof n !== 'string') return null;
+  const s = n.normalize('NFC');
+  if (!s || s.length > 120 || s.startsWith('.') || s.includes('..') || /[/\\\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/.test(s)) return null;
+  return files.localName(s) === s ? s : null;
+}
+
+// A server path as one shell word, as the PC pastes it into a terminal (renderer.js shellWord).
+const shellWord = (p) => (/^[A-Za-z0-9._/@%+=:,-]+$/.test(p) ? p : "'" + p.replace(/'/g, "'\\''") + "'");
+
+// An Agent 전환 answer (lib/switch.js parse) as the phone needs it.
+const switchView = (r) => ({ ok: !!r.ok, reason: r.reason || null, message: r.message || null, force: !!r.force, started: !!r.started,
+  current: r.current ?? null, nudge: r.nudge || null, nudgeMessage: r.nudgeMessage || null });
+const SWITCH_MODES = ['check', 'switch', 'fresh', 'force'];
+
+// A server's limits for a phone on Tailscale: the timeouts checked every second (Node's default is 30 s; requestTimeout
+// covers reading the request only, not the held /pair answer), and at most PER_ADDR_HTTP sockets per address.
+function limitSockets(server) {
+  Object.assign(server, { maxConnections: 64, headersTimeout: 5000, requestTimeout: 10000, keepAliveTimeout: 5000 });
+  const perAddr = new Map();
+  server.on('connection', (sock) => {
+    const a = sock.remoteAddress;
+    const n = (perAddr.get(a) || 0) + 1;
+    perAddr.set(a, n);
+    sock.on('close', () => { const m = (perAddr.get(a) || 1) - 1; if (m > 0) perAddr.set(a, m); else perAddr.delete(a); });
+    if (n > PER_ADDR_HTTP) sock.destroy();
+  });
+  return server;
+}
+
 // opts: { dir, getState(), screen({ session, window }) -> Promise<string>, act(req) -> Promise<object>, apk() -> path|null,
+//   ipa() -> { file, version, bundleId } | null (the IPA 아이폰 설치 serves), iosPort (tests),
+//   paneName({ session, window, pane, name }) -> Promise<true>,
+//   mrs({ refresh }) -> mrState, usage({ fresh }) -> Promise<{ at, r }>, switchAccount({ session, window, pane, agent, mode }) -> Promise<switch result>,
+//   groupMrs({ refresh }) -> Promise<GroupMrs view>, mrPipeline({ ref }) -> Promise<GroupMrs pipeline>, btopServers() -> [{ id, name }] (what btop can run on),
+//   btop({ cols, rows, server }) -> pty (btop on that server: onData, onExit, resize, kill), btopTerminal (tests: a Terminal class),
+//   files(area) -> Promise<{ files, labels }>, download({ area, file, dest, signal, onBytes }) -> Promise (file into dest),
+//   upload({ path, signal }) -> Promise<{ paths }> (that file to the server as a drop),
 //   log(line), name (this PC, shown in the app), host (tests: listen here instead of the Tailscale address), port }.
 // Events: 'change' (status or devices changed: for 설정), 'paired' (device).
 class PhoneLink extends EventEmitter {
@@ -263,16 +544,26 @@ class PhoneLink extends EventEmitter {
     this.address = null;
     this.error = null;
     this.pairing = null; // { code, until, asked: { name, key, fp, answer(ok) } | null }
+    this.install = null; // the 앱 설치 QR's link: { path, file, name, until, left }
+    this.ios = null; // 아이폰 설치's HTTPS server: { server, name, address }
+    this.iosError = null; // why it is not listening: 'inuse' or a message
     this.pending = new Map(); // address -> unauthenticated sockets
     this.clients = new Set(); // authenticated sockets
     this.fails = new Map(); // address -> [times]
     this.stateTimer = null;
+    this.btop = new BtopStreams({ spawn: (size) => this.o.btop(size), log: opts.log, Terminal: opts.btopTerminal });
+    this.xfers = new Map(); // device id -> its file transfer
+    this.clipBase = '';
+    this.clipN = 0;
+    fs.rmSync(path.join(opts.dir, 'phone-xfer'), { recursive: true, force: true }); // left by a run that did not end
   }
 
   status() {
     return { on: !!this.server, address: this.address, port: this.port(), error: this.error, devices: this.devices.list(),
       connected: [...this.clients].map((ws) => ws.deviceId),
-      pairing: this.pairing && this.pairing.until > Date.now() ? { until: this.pairing.until, asked: this.pairing.asked ? { name: this.pairing.asked.name, fp: this.pairing.asked.fp } : null } : null };
+      pairing: this.pairing && this.pairing.until > Date.now() ? { until: this.pairing.until, asked: this.pairing.asked ? { name: this.pairing.asked.name, fp: this.pairing.asked.fp } : null } : null,
+      install: this.install && this.install.until > Date.now() ? { until: this.install.until, left: this.install.left } : null,
+      ios: this.ios ? { name: this.ios.name, port: this.ios.server.address().port } : null, iosError: this.iosError };
   }
 
   port() { return this.server ? this.server.address().port : (this.o.port ?? PORT); }
@@ -283,19 +574,8 @@ class PhoneLink extends EventEmitter {
     if (this.server && host === this.address) return this.status();
     await this.stop();
     if (!host) { this.error = 'notailscale'; this.emit('change'); return this.status(); }
-    // The timeouts are checked every second (Node's default is 30 s); requestTimeout covers reading the request only,
-    // not the held /pair answer. One address holds at most PER_ADDR_HTTP sockets.
-    const server = http.createServer({ connectionsCheckingInterval: 1000 }, (req, res) => this.http(req, res));
-    Object.assign(server, { maxConnections: 64, headersTimeout: 5000, requestTimeout: 10000, keepAliveTimeout: 5000 });
-    const perAddr = new Map();
-    server.on('connection', (sock) => {
-      const a = sock.remoteAddress;
-      const n = (perAddr.get(a) || 0) + 1;
-      perAddr.set(a, n);
-      sock.on('close', () => { const m = (perAddr.get(a) || 1) - 1; if (m > 0) perAddr.set(a, m); else perAddr.delete(a); });
-      if (n > PER_ADDR_HTTP) sock.destroy();
-    });
-    const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_MSG });
+    const server = limitSockets(http.createServer({ connectionsCheckingInterval: 1000 }, (req, res) => this.http(req, res)));
+    const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_IN });
     server.on('upgrade', (req, sock, head) => {
       const addr = req.socket.remoteAddress;
       const all = [...this.pending.values()].reduce((a, b) => a + b, 0);
@@ -315,12 +595,91 @@ class PhoneLink extends EventEmitter {
     return this.status();
   }
 
+  // Off at once (server and address cleared first: a serveIos finishing while the close waits on a long download must
+  // not start a server nothing would close), then waits for the sockets.
   async stop() {
+    const { server, wss } = this;
+    Object.assign(this, { server: null, wss: null, address: null, install: null });
+    await this.stopIos();
+    this.btop.stopAll();
+    for (const id of [...this.xfers.keys()]) this.xferStop(id);
     for (const ws of this.clients) ws.terminate();
     this.clients.clear();
-    if (this.wss) this.wss.close();
-    if (this.server) await new Promise((r) => this.server.close(() => r()));
-    Object.assign(this, { server: null, wss: null, address: null });
+    if (wss) wss.close();
+    if (server) await new Promise((r) => server.close(() => r()));
+  }
+
+  // 아이폰 설치: HTTPS with tls { cert, key, name } (PEM; name: this PC's Tailscale name the certificate is for) at the
+  // link's address, or stopped with null or while the link is off. The same name again only takes the renewed
+  // certificate. -> true when listening.
+  async serveIos(tls) {
+    if (!tls || !this.server) { await this.stopIos(); return false; }
+    const ctx = { cert: tls.cert, key: tls.key };
+    if (this.ios && this.ios.address === this.address && this.ios.name === tls.name) {
+      try { this.ios.server.setSecureContext(ctx); } catch (err) { this.o.log(`phone: ios certificate: ${err.message}`); return false; }
+      return true;
+    }
+    await this.stopIos();
+    const addr = this.address;
+    if (!this.server || !addr) return false;
+    let server;
+    const socks = new Set(); // every TCP socket, one still in its TLS handshake too (closeAllConnections skips those)
+    try {
+      server = limitSockets(https.createServer({ ...ctx, handshakeTimeout: 10000, connectionsCheckingInterval: 1000 }, (req, res) => this.iosHttp(req, res)));
+      server.on('connection', (sock) => { socks.add(sock); sock.on('close', () => socks.delete(sock)); });
+      await new Promise((resolve, reject) => { server.once('error', reject); server.listen(this.o.iosPort ?? IOS_PORT, addr, resolve); });
+    } catch (err) {
+      if (server) server.close();
+      this.iosError = err.code === 'EADDRINUSE' ? 'inuse' : err.message;
+      this.o.log(`phone: ios https: ${err.message}`);
+      this.emit('change');
+      return false;
+    }
+    // The link stopped or moved, or another serveIos won, while this one was listening.
+    if (!this.server || this.address !== addr || this.ios) {
+      server.close();
+      for (const s of socks) s.destroy();
+      return false;
+    }
+    this.ios = { server, socks, name: tls.name, address: addr };
+    this.iosError = null;
+    this.o.log(`phone: ios https on ${tls.name} (${this.address}:${server.address().port})`);
+    this.emit('change');
+    return true;
+  }
+
+  async stopIos() {
+    const it = this.ios;
+    this.ios = null;
+    if (it) {
+      await new Promise((r) => { it.server.close(() => r()); for (const s of it.socks) s.destroy(); });
+      this.emit('change');
+    }
+  }
+
+  // The base 아이폰 설치's QR names: https://<name>:<port>, or null while HTTPS is off.
+  iosBase() { return this.ios ? `https://${this.ios.name}:${this.ios.server.address().port}` : null; }
+
+  // GET (or HEAD) /ios/manifest.plist and /ios/work-all.ipa; anything else 404. base: tests (no TLS) name it.
+  iosHttp(req, res, base = this.iosBase()) {
+    const end = (code, type, body) => {
+      if (res.headersSent) return;
+      res.writeHead(code, { 'content-type': type, 'content-length': Buffer.byteLength(body), 'cache-control': 'no-store' });
+      res.end(req.method === 'HEAD' ? undefined : body);
+    };
+    if (req.method !== 'GET' && req.method !== 'HEAD') return end(405, 'text/plain', 'no');
+    const it = (req.url === '/ios/manifest.plist' || req.url === '/ios/work-all.ipa') && base && this.o.ipa ? this.o.ipa() : null;
+    if (!it) return end(404, 'text/plain', 'not found');
+    if (req.url === '/ios/manifest.plist') {
+      return end(200, 'text/xml; charset=utf-8', manifestPlist({ url: `${base}/ios/work-all.ipa`, bundleId: it.bundleId, version: it.version }));
+    }
+    let fd = null;
+    try { fd = fs.openSync(it.file, 'r'); } catch { return end(404, 'text/plain', 'not found'); } // gone: a newer IPA replaced it
+    const size = fs.fstatSync(fd).size;
+    res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': size, 'cache-control': 'no-store' });
+    if (req.method === 'HEAD') { fs.closeSync(fd); return res.end(); }
+    this.o.log(`phone: ios ipa to ${req.socket.remoteAddress}`);
+    return pipeline(fs.createReadStream(it.file, { fd }), res, () => {}); // an aborted download closes the file too
   }
 
   // A new QR code's content; the previous code is void.
@@ -338,6 +697,36 @@ class PhoneLink extends EventEmitter {
     this.emit('change');
   }
 
+  // 앱 설치 QR: a link a new phone's browser downloads the APK from (apk()), without the app or pairing. The previous
+  // link is void. -> { url, name, until, left }
+  startInstall() {
+    if (!this.server) throw new Error('폰 연결이 켜져 있지 않습니다');
+    const file = this.o.apk && this.o.apk();
+    if (!file || !fs.existsSync(file)) throw new Error('PC에 받아 둔 앱 설치 파일이 없습니다');
+    const name = path.basename(file);
+    const p = `/install/${crypto.randomBytes(16).toString('base64url')}/${encodeURIComponent(name)}`;
+    this.install = { path: p, file, name, until: Date.now() + INSTALL_MS, left: INSTALL_USES };
+    this.o.log(`phone: install link for ${name}: ${INSTALL_USES} downloads within ${INSTALL_MS / 60000} min`);
+    this.emit('change');
+    return { url: `http://${this.address}:${this.port()}${p}`, name, until: this.install.until, left: INSTALL_USES };
+  }
+
+  cancelInstall() {
+    if (!this.install) return;
+    this.install = null;
+    this.emit('change');
+  }
+
+  // The install link a request path names, while it is good; else null (no link, expired, used up, another path).
+  installFor(url) {
+    const it = this.install;
+    if (!it) return null;
+    if (it.until <= Date.now()) { this.install = null; this.emit('change'); return null; }
+    const got = Buffer.from(String(url));
+    const want = Buffer.from(it.path);
+    return got.length === want.length && crypto.timingSafeEqual(got, want) ? it : null;
+  }
+
   // The person at the PC said yes or no to the phone asking (status().pairing.asked).
   answerPairing(ok) {
     const asked = this.pairing && this.pairing.asked;
@@ -350,6 +739,8 @@ class PhoneLink extends EventEmitter {
     const ok = this.devices.remove(id);
     // At once: a socket closing gracefully still delivers messages for a while.
     for (const ws of this.clients) if (ws.deviceId === id) { this.clients.delete(ws); ws.terminate(); }
+    this.btop.stop(id);
+    this.xferStop(id);
     this.emit('change');
     return ok;
   }
@@ -371,7 +762,21 @@ class PhoneLink extends EventEmitter {
       const f = this.o.apk && this.o.apk();
       if (!f || !fs.existsSync(f)) return json(404, { error: 'noapk' });
       res.writeHead(200, { 'content-type': 'application/vnd.android.package-archive', 'content-disposition': 'attachment; filename="work-all.apk"' });
-      return fs.createReadStream(f).on('error', () => res.destroy()).pipe(res);
+      return pipeline(fs.createReadStream(f), res, () => {});
+    }
+    if (req.method === 'GET' && req.url.startsWith('/install/')) {
+      const it = this.installFor(req.url);
+      let fd = null;
+      try { if (it) fd = fs.openSync(it.file, 'r'); } catch { /* gone: a newer APK replaced it */ }
+      if (fd === null) return json(404, { error: 'notfound' });
+      const size = fs.fstatSync(fd).size;
+      it.left -= 1;
+      if (!it.left) this.install = null;
+      this.o.log(`phone: install download ${INSTALL_USES - it.left}/${INSTALL_USES} of ${it.name} to ${addr}`);
+      this.emit('change');
+      res.writeHead(200, { 'content-type': 'application/vnd.android.package-archive', 'content-length': size, 'cache-control': 'no-store',
+        'content-disposition': `attachment; filename="${it.name}"` });
+      return pipeline(fs.createReadStream(it.file, { fd }), res, () => {});
     }
     if (req.method === 'POST' && req.url === '/pair') {
       if (this.limited(addr)) return json(429, { error: 'wait' });
@@ -435,22 +840,22 @@ class PhoneLink extends EventEmitter {
     const port = this.port();
     const timer = setTimeout(() => { this.failed(addr); ws.terminate(); }, AUTH_MS);
     ws.send(JSON.stringify({ t: 'hello', v: PROTOCOL, pc, nonce, psig: this.devices.signAsPc(helloText(pc, host, port, nonce)) }));
-    ws.once('message', (raw) => {
+    ws.once('message', (raw, binary) => {
       clearTimeout(timer);
       try {
         let m = null;
-        try { m = JSON.parse(String(raw)); } catch { /* below */ }
+        try { m = binary || raw.length > MAX_MSG ? null : JSON.parse(String(raw)); } catch { /* below */ }
         const dev = m && m.t === 'auth' && typeof m.id === 'string' ? this.devices.find(m.id) : null;
         if (!dev || !verify(dev.key, authText(pc, host, port, nonce), m.sig)) { this.failed(addr); ws.terminate(); return; }
         uncount();
-        Object.assign(ws, { deviceId: dev.id, isAlive: true, inflight: { act: 0, screen: 0 }, bucket: { at: Date.now(), n: 0 } });
+        Object.assign(ws, { deviceId: dev.id, isAlive: true, inflight: { act: 0, screen: 0, history: 0, switch: 0, usage: 0, 'group-mrs': 0, 'mr-pipeline': 0, files: 0, summary: 0, pending: 0 }, bucket: { at: Date.now(), n: 0 } });
         this.clients.add(ws);
         this.devices.touch(dev.id);
         this.o.log(`phone: ${dev.name} connected`);
         this.emit('change');
         ws.on('pong', () => { ws.isAlive = true; });
-        ws.on('message', (data) => this.message(ws, data));
-        ws.on('close', () => { this.clients.delete(ws); this.emit('change'); });
+        ws.on('message', (data, binary) => this.message(ws, data, binary));
+        ws.on('close', () => { this.clients.delete(ws); this.btop.stop(dev.id, ws.btopSink); this.xferStop(dev.id, ws); this.emit('change'); });
         this.sendState(ws);
       } catch (err) {
         this.o.log(`phone: connection: ${err.message}`);
@@ -462,8 +867,10 @@ class PhoneLink extends EventEmitter {
   // Still allowed to act: the socket is a client and its device is still paired (removal drops it at once).
   alive(ws) { return this.clients.has(ws) && !!this.devices.find(ws.deviceId); }
 
-  async message(ws, raw) {
+  async message(ws, raw, binary) {
     if (!this.alive(ws)) { ws.terminate(); return; }
+    if (binary) { this.upChunk(ws, raw); return; }
+    if (raw.length > MAX_MSG) return;
     let m = null;
     try { m = JSON.parse(String(raw)); } catch { return; }
     if (!m || m.t !== 'req') return;
@@ -471,8 +878,8 @@ class PhoneLink extends EventEmitter {
     const now = Date.now();
     if (now - ws.bucket.at >= 1000) ws.bucket = { at: now, n: 0 };
     if (++ws.bucket.n > RATE) return reply(false, 'busy');
-    const kind = m.op === 'act' ? 'act' : m.op === 'screen' ? 'screen' : null;
-    if (kind && ws.inflight[kind] >= (kind === 'act' ? 1 : 2)) return reply(false, 'busy');
+    const kind = ['act', 'screen', 'history', 'switch', 'usage', 'group-mrs', 'mr-pipeline', 'files', 'summary', 'pending'].includes(m.op) ? m.op : null;
+    if (kind && ws.inflight[kind] >= (kind === 'screen' ? 2 : 1)) return reply(false, 'busy');
     if (kind) ws.inflight[kind]++;
     try {
       if (m.op === 'state') return reply(true, await this.o.getState());
@@ -487,16 +894,272 @@ class PhoneLink extends EventEmitter {
         const h = screenHash(menu ? t + '\n' + JSON.stringify(menu) : t);
         return reply(true, h === m.since ? { h, same: true } : { h, text: t, menu });
       }
+      if (m.op === 'history') {
+        if (!this.o.history) return reply(false, 'unknown');
+        const r = await this.o.history({ session: String(m.session || ''), window: Number(m.window), pane: typeof m.pane === 'string' ? m.pane : null,
+          before: Number.isInteger(m.before) && m.before >= 0 ? m.before : null });
+        if (r.none) return reply(true, { none: true });
+        const h = screenHash(JSON.stringify(r));
+        return reply(true, h === m.since ? { h, same: true } : { h, ...r });
+      }
+      if (m.op === 'pending') {
+        if (!this.o.pending) return reply(false, 'unknown');
+        const items = await this.o.pending();
+        const h = screenHash(JSON.stringify(items));
+        return reply(true, h === m.since ? { h, same: true } : { h, items });
+      }
+      if (m.op === 'summary') {
+        if (!this.o.summary) return reply(false, 'unknown');
+        return reply(true, summaryView(await this.o.summary({ session: String(m.session || ''), window: Number(m.window),
+          pane: typeof m.pane === 'string' ? m.pane : null, fresh: m.fresh === true })));
+      }
+      if (m.op === 'pane-name') {
+        if (!this.o.paneName) return reply(false, 'unknown');
+        if (!this.alive(ws)) { ws.terminate(); return undefined; }
+        return reply(true, await this.o.paneName({ session: String(m.session || ''), window: Number(m.window),
+          pane: typeof m.pane === 'string' ? m.pane : '', name: typeof m.name === 'string' ? m.name : '' }));
+      }
       if (m.op === 'act') {
         if (!this.alive(ws)) { ws.terminate(); return undefined; }
         return reply(true, await this.o.act(m.req && typeof m.req === 'object' ? m.req : {}));
       }
+      if (m.op === 'mrs') {
+        if (!this.o.mrs) return reply(false, 'unknown');
+        return reply(true, mrView(await this.o.mrs({ refresh: m.refresh === true })));
+      }
+      if (m.op === 'usage') {
+        if (!this.o.usage) return reply(false, 'unknown');
+        return reply(true, usageView(await this.o.usage({ fresh: m.fresh === true })));
+      }
+      if (m.op === 'group-mrs') {
+        if (!this.o.groupMrs) return reply(false, 'unknown');
+        const v = groupMrsView(await this.o.groupMrs({ refresh: m.refresh === true }));
+        const h = screenHash(JSON.stringify(v));
+        return reply(true, h === m.since ? { h, same: true } : { h, ...v });
+      }
+      if (m.op === 'mr-pipeline') {
+        if (!this.o.mrPipeline) return reply(false, 'unknown');
+        return reply(true, mrPipelineView(await this.o.mrPipeline({ ref: typeof m.ref === 'string' ? m.ref.slice(0, 200) : '' })));
+      }
+      if (m.op === 'btop-servers') return reply(true, { servers: this.btopServers() });
+      if (m.op === 'btop') {
+        if (!this.o.btop) return reply(false, 'unknown');
+        const server = m.server === undefined || m.server === null ? 'main' : String(m.server);
+        if (!this.btopServers().some((x) => x.id === server)) return reply(false, '그 서버를 찾지 못했습니다. 모니터 설정에서 다시 골라 주세요');
+        // Frames go as binary messages, zlib-deflated JSON: btop at 100 ms changes most rows each time (about 25 KB a
+        // frame at 120x40 as JSON, a tenth of that deflated).
+        if (!ws.btopSink) ws.btopSink = { send: (text) => ws.readyState === 1 && ws.send(zlib.deflateSync(text)), backlog: () => ws.bufferedAmount };
+        return reply(true, this.btop.start(ws.deviceId, ws.btopSink, { cols: m.cols, rows: m.rows }, { slot: m.slot, server }));
+      }
+      if (m.op === 'btop-stop') {
+        if (m.slot !== undefined && m.slot !== 0 && m.slot !== 1) return reply(true, { stopped: false });
+        return reply(true, { stopped: this.btop.stop(ws.deviceId, ws.btopSink || {}, m.slot,
+          typeof m.server === 'string' ? m.server : undefined) });
+      }
+      if (m.op === 'switch') {
+        if (!this.o.switchAccount) return reply(false, 'unknown');
+        if (!this.alive(ws)) { ws.terminate(); return undefined; }
+        const mode = SWITCH_MODES.includes(m.mode) ? m.mode : 'check';
+        return reply(true, switchView(await this.o.switchAccount({ session: String(m.session || ''), window: Number(m.window),
+          pane: typeof m.pane === 'string' ? m.pane : null, agent: String(m.agent || ''), mode })));
+      }
+      if (m.op === 'files') {
+        if (!this.o.files) return reply(false, 'unknown');
+        const area = files.AREAS.includes(m.area) ? m.area : 'outbox';
+        const r = await this.o.files(area);
+        return reply(true, { area, labels: r.labels || {}, files: (r.files || []).map((f) => ({ name: String(f.name), size: Number(f.size) || 0,
+          mtime: Number(f.mtime) || 0, owner: String(f.owner || ''), dir: !!f.dir })) });
+      }
+      if (m.op === 'upload') {
+        if (!this.o.upload) return reply(false, 'unknown');
+        return reply(true, this.upStart(ws, m));
+      }
+      if (m.op === 'download') {
+        if (!this.o.files || !this.o.download) return reply(false, 'unknown');
+        const { x, area, f } = await this.downStart(ws, m);
+        reply(true, { name: f.name, size: f.size, mtime: f.mtime });
+        this.downRun(x, area, f);
+        return undefined;
+      }
+      if (m.op === 'xfer-cancel') return reply(true, { canceled: this.xferStop(ws.deviceId, ws) });
       return reply(false, 'unknown');
     } catch (err) {
       return reply(false, String((err && err.message) || err));
     } finally {
       if (kind) ws.inflight[kind]--;
     }
+  }
+
+  // The servers btop may run on (main.js btopChoices): id and label only. Without the handler (a PC before it): main.
+  btopServers() {
+    let list = [];
+    try { list = this.o.btopServers ? this.o.btopServers() : [{ id: 'main', name: 'main' }]; } catch (err) { this.o.log(`phone: btop servers: ${err.message}`); }
+    return (Array.isArray(list) ? list : []).filter((x) => x && typeof x.id === 'string')
+      .map((x) => ({ id: x.id, label: String(x.name || x.label || x.id) })).slice(0, 100);
+  }
+
+  // ---- 파일: one transfer per device (see the top) ----
+
+  push(ws, x) { if (ws.readyState === 1) ws.send(JSON.stringify({ t: 'xfer', ...x })); }
+
+  xferDir() {
+    const d = path.join(this.o.dir, 'phone-xfer', crypto.randomBytes(9).toString('hex'));
+    fs.mkdirSync(d, { recursive: true, mode: 0o700 });
+    return d;
+  }
+
+  // A photo's name on the server, as a pasted screenshot's; a second one in the same second gets -2, -3, ...
+  clip(ext) {
+    const base = files.clipName(new Date(), '');
+    this.clipN = base === this.clipBase ? this.clipN + 1 : 1;
+    this.clipBase = base;
+    return base + (this.clipN > 1 ? `-${this.clipN}` : '') + ext;
+  }
+
+  // 'upload': checks what the phone says it sends and opens the temp file its chunks go to. -> { chunk, name }
+  upStart(ws, m) {
+    if (this.xfers.has(ws.deviceId)) throw new Error(BUSY_XFER);
+    const kind = m.kind === 'image' || m.kind === 'file' ? m.kind : null;
+    const name = xferName(m.name);
+    if (!kind || !name) throw new Error('파일 이름이 올바르지 않습니다');
+    const cap = kind === 'image' ? MAX_IMAGE : MAX_FILE;
+    if (!Number.isSafeInteger(m.size) || m.size < 1) throw new Error('빈 파일은 보낼 수 없습니다');
+    if (m.size > cap) throw new Error(`${kind === 'image' ? '사진은' : '파일은'} ${cap / MB} MB까지 보낼 수 있습니다`);
+    if (typeof m.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(m.sha256)) throw new Error('파일 확인값(sha256)이 없습니다');
+    const ext = path.extname(name).toLowerCase();
+    if (kind === 'image' && !files.IMAGE_EXT.includes(ext)) throw new Error('사진 파일이 아닙니다');
+    const final = kind === 'image' ? this.clip(ext) : name;
+    const tmp = this.xferDir();
+    const file = path.join(tmp, final);
+    let fd;
+    try { fd = fs.openSync(file, 'wx', 0o600); } catch (err) { fs.rmSync(tmp, { recursive: true, force: true }); throw err; }
+    this.xfers.set(ws.deviceId, { ws, dev: ws.deviceId, way: 'up', stage: 'recv', tmp, file, fd, size: m.size, sha: m.sha256,
+      hash: crypto.createHash('sha256'), got: 0, acked: 0, ctrl: new AbortController() });
+    return { chunk: XFER_CHUNK, name: final };
+  }
+
+  // A binary message: the next chunk of the device's upload (ignored without one, e.g. after a cancel).
+  upChunk(ws, data) {
+    const x = this.xfers.get(ws.deviceId);
+    if (!x || x.ws !== ws || x.way !== 'up' || x.stage !== 'recv' || !Buffer.isBuffer(data)) return;
+    if (x.got + data.length > x.size) { this.xferFail(x, '보낸 크기가 알린 크기와 다릅니다'); return; }
+    try {
+      for (let off = 0; off < data.length;) off += fs.writeSync(x.fd, data, off, data.length - off);
+    } catch (err) { this.xferFail(x, `PC에 저장하지 못했습니다: ${err.message}`); return; }
+    x.hash.update(data);
+    x.got += data.length;
+    if (x.got === x.size || x.got - x.acked >= ACK_EVERY) {
+      x.acked = x.got;
+      this.push(ws, { way: 'up', state: 'recv', got: x.got, total: x.size });
+    }
+    if (x.got === x.size) this.upFinish(x);
+  }
+
+  async upFinish(x) {
+    fs.closeSync(x.fd);
+    x.fd = null;
+    if (x.hash.digest('hex') !== x.sha) { this.xferFail(x, '받은 파일이 보낸 것과 다릅니다 (sha256)'); return; }
+    x.stage = 'server';
+    this.push(x.ws, { way: 'up', state: 'server' });
+    try {
+      const r = await this.o.upload({ path: x.file, signal: x.ctrl.signal });
+      const paths = ((r && r.paths) || []).map(String);
+      if (!paths.length) throw new Error('서버로 보내지 못했습니다');
+      this.o.log(`phone: uploaded ${paths.join(' ')}`);
+      this.push(x.ws, { way: 'up', state: 'done', paths, text: paths.map(shellWord).join(' ') + ' ' });
+    } catch (err) {
+      this.push(x.ws, { way: 'up', state: 'error', error: x.ctrl.signal.aborted ? '취소됨' : String((err && err.message) || err) });
+    } finally {
+      this.xferEnd(x);
+    }
+  }
+
+  // 'download': only a file (not a folder) the area's list has now, not too big. -> { x, area, f }
+  async downStart(ws, m) {
+    if (this.xfers.has(ws.deviceId)) throw new Error(BUSY_XFER);
+    const area = files.AREAS.includes(m.area) ? m.area : 'outbox';
+    const x = { ws, dev: ws.deviceId, way: 'down', stage: 'list', tmp: null, ctrl: new AbortController() };
+    this.xfers.set(ws.deviceId, x);
+    try {
+      const name = typeof m.name === 'string' ? m.name : '';
+      const f = (((await this.o.files(area)) || {}).files || []).find((e) => e.name === name && !e.dir);
+      if (!f) throw new Error('목록에 없는 파일입니다. 목록을 새로 읽어 주세요');
+      if (f.size > MAX_DOWN) throw new Error(`${MAX_DOWN / MB} MB보다 큰 파일은 폰으로 받을 수 없습니다`);
+      if (x.ctrl.signal.aborted || !this.alive(ws)) throw new Error('취소됨');
+      x.tmp = this.xferDir();
+      x.stage = 'server';
+      return { x, area, f };
+    } catch (err) {
+      this.xferEnd(x);
+      throw err;
+    }
+  }
+
+  // The file from the server into the temp file (the PC's own download), then to the phone in chunks, as fast as the
+  // socket takes them.
+  async downRun(x, area, f) {
+    const { signal } = x.ctrl;
+    const gone = () => signal.aborted || x.ws.readyState !== 1;
+    try {
+      const dest = path.join(x.tmp, 'file');
+      let got = 0;
+      let last = 0;
+      await this.o.download({ area, file: f, dest, signal, onBytes: (n) => {
+        got += n;
+        const now = Date.now();
+        if (now - last >= 250) { last = now; this.push(x.ws, { way: 'down', state: 'server', got, total: f.size }); }
+      } });
+      if (gone()) throw new Error('취소됨');
+      x.stage = 'send';
+      const hash = crypto.createHash('sha256');
+      const fh = await fs.promises.open(dest, 'r');
+      let sent = 0;
+      try {
+        const buf = Buffer.alloc(XFER_CHUNK);
+        for (;;) {
+          while (!gone() && x.ws.bufferedAmount > SEND_WINDOW) await new Promise((r) => setTimeout(r, 20));
+          if (gone()) throw new Error('취소됨');
+          const { bytesRead } = await fh.read(buf, 0, buf.length, null);
+          if (!bytesRead) break;
+          const chunk = buf.subarray(0, bytesRead);
+          hash.update(chunk);
+          x.ws.send(Buffer.concat([DOWN_TAG, chunk]));
+          sent += bytesRead;
+        }
+      } finally {
+        await fh.close();
+      }
+      if (sent !== f.size) throw new Error(`크기가 맞지 않습니다 (서버 ${f.size} B, 보낸 것 ${sent} B)`);
+      this.push(x.ws, { way: 'down', state: 'done', name: f.name, size: sent, sha256: hash.digest('hex') });
+    } catch (err) {
+      this.push(x.ws, { way: 'down', state: 'error', error: signal.aborted ? '취소됨' : String((err && err.message) || err) });
+    } finally {
+      this.xferEnd(x);
+    }
+  }
+
+  xferFail(x, error) {
+    x.ctrl.abort();
+    this.push(x.ws, { way: x.way, state: 'error', error });
+    this.xferEnd(x);
+  }
+
+  // Closes and removes what the transfer left; the device may start another.
+  xferEnd(x) {
+    if (x.fd != null) { try { fs.closeSync(x.fd); } catch { /* closed */ } x.fd = null; }
+    if (x.tmp) fs.rmSync(x.tmp, { recursive: true, force: true });
+    if (this.xfers.get(x.dev) === x) this.xfers.delete(x.dev);
+  }
+
+  // Stops the device's transfer (its cancel, its socket closing, its removal, the link stopping; ws: only if it is that
+  // socket's). A transfer still being received ends now; one at the server or being sent ends as its step sees the
+  // abort. -> whether there was one.
+  xferStop(dev, ws) {
+    const x = this.xfers.get(dev);
+    if (!x || (ws && x.ws !== ws)) return false;
+    x.ctrl.abort();
+    if (x.stage === 'recv') { this.push(x.ws, { way: 'up', state: 'error', error: '취소됨' }); this.xferEnd(x); }
+    return true;
   }
 
   async sendState(ws) {
@@ -528,4 +1191,4 @@ class PhoneLink extends EventEmitter {
   }
 }
 
-module.exports = { PhoneLink, Devices, trimScreen, talkScreen, menuOf, tailscaleAddress, parseKey, verify, fingerprint, authText, helloText, PORT, PAIR_MS, AUTH_PREFIX, PC_PREFIX, PROTOCOL, safeName };
+module.exports = { PhoneLink, Devices, xferName, shellWord, XFER_CHUNK, MAX_IMAGE, MAX_FILE, MAX_DOWN, mrView, groupMrsView, mrPipelineView, usageView, switchView, trimScreen, talkScreen, menuOf, pendingPanes, pendingScript, pendingCaptures, screenMenus, pending, tailscaleAddress, parseKey, verify, fingerprint, authText, helloText, PORT, IOS_PORT, PAIR_MS, INSTALL_MS, INSTALL_USES, AUTH_PREFIX, PC_PREFIX, PROTOCOL, safeName };

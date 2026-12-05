@@ -276,6 +276,30 @@ function paneInfoCommand(clientTty) {
   return `tmux display-message -p -c '${checkTty(clientTty)}' 'WA_PANE=#{pane_id} #{window_panes} #{pane_current_command}'`;
 }
 
+// Where the panes of the window client `clientTty` shows sit, read when a terminal holds a press (renderer.js
+// setupDragSelect): 'WA_WIN=<window id> <zoomed> <bigger> <status> <status-position>', then one 'WA_LP=' row per
+// pane. A subshell: it runs in the hub's long-lived shell (lib/control.js), which its exit and variable must not touch.
+function paneLayoutCommand(clientTty) {
+  return `(w=$(tmux display-message -p -c '${checkTty(clientTty)}' '#{window_id} #{window_zoomed_flag} #{window_bigger} #{status} #{status-position}') || exit 1; ` +
+    'echo "WA_WIN=$w"; tmux list-panes -t "${w%% *}" -F \'WA_LP=#{pane_id} #{pane_left} #{pane_top} #{pane_width} #{pane_height} #{mouse_any_flag} #{pane_in_mode} #{pane_active}\')';
+}
+
+// paneLayoutCommand's output -> { window, panes: [{ id, left, top, width, height, mouse }] } in the client's cells (a
+// status line on top moves the panes down), or null. A zoomed window shows its active pane only. mouse: the program
+// in it takes mouse drags (any-motion tracking, not in copy mode), as tmux's MouseDrag1Pane binding decides. Null too
+// for a window bigger than the client (another client's size): the client shows only part of it, so cells do not map.
+function parsePaneLayout(out) {
+  const w = /^WA_WIN=(@\d+) ([01]) ([01]) (\S+) (\S+)\s*$/m.exec(String(out));
+  if (!w || w[3] === '1') return null;
+  const above = w[5] === 'top' && w[4] !== 'off' ? (/^\d+$/.test(w[4]) ? Number(w[4]) : 1) : 0;
+  const panes = [];
+  for (const m of String(out).matchAll(/^WA_LP=(%\d+) (\d+) (\d+) (\d+) (\d+) ([01]) ([01]) ([01])\s*$/gm)) {
+    if (w[2] === '1' && m[8] !== '1') continue;
+    panes.push({ id: m[1], left: Number(m[2]), top: Number(m[3]) + above, width: Number(m[4]), height: Number(m[5]), mouse: m[6] === '1' && m[7] === '0' });
+  }
+  return panes.length ? { window: w[1], panes } : null;
+}
+
 // Splits the pane client `clientTty` shows, the new pane in that pane's folder and active (as the tmux.conf
 // bindings | and - do): 'h' side by side, 'v' one above the other.
 function splitPaneScript(clientTty, dir) {
@@ -288,6 +312,43 @@ function splitPaneScript(clientTty, dir) {
 function killPaneCommand(paneId) {
   if (!/^%\d+$/.test(String(paneId))) throw new Error('pane id must look like %12');
   return `n=$(tmux display-message -p -t '${paneId}' '#{window_panes}') || exit 1; [ "$n" -ge 2 ] || { echo WA_LAST; exit 1; }; tmux kill-pane -t '${paneId}'`;
+}
+
+// Makes one pane the active one of its window (the sidebar's Claude rows of a split window); `paneId` like %12.
+function selectPaneCommand(paneId) {
+  if (!/^%\d+$/.test(String(paneId))) throw new Error('pane id must look like %12');
+  return `tmux select-pane -t '${paneId}'`;
+}
+
+// 이 AI 이름 바꾸기: the name a person gives an agent pane, kept on the server as the pane's tmux option @wa_name
+// (it lives as long as the pane, and every PC and phone reads it with the agents, lib/agents.js). It is stored
+// base64-encoded: tmux's own command parsing eats a trailing ';' and stores '$' as '\$', so the plain text would
+// not come back as given. -> the trimmed name, '' to clear it; throws on a name that cannot be one.
+const PANE_NAME_MAX = 30;
+// Control, bidi, zero-width and filler characters (a name of them would look empty or reorder the text around it).
+const PANE_NAME_BAD = /[\u0000-\u001f\u007f-\u009f\u061c\u115f\u1160\u200b-\u200f\u2028-\u202e\u2060\u2066-\u2069\u3164\ufeff]/;
+const PANE_NAME_SEEN = /[\p{L}\p{N}\p{P}\p{S}]/u; // at least one character that shows
+function paneName(name) {
+  const s = String(name == null ? '' : name).trim();
+  if (!s.isWellFormed() || PANE_NAME_BAD.test(s) || (s && !PANE_NAME_SEEN.test(s))) throw new Error('이름에 쓸 수 없는 글자가 있습니다');
+  if (Array.from(s).length > PANE_NAME_MAX) throw new Error(`이름은 ${PANE_NAME_MAX}자까지 씁니다`);
+  return s;
+}
+// Sets (or, for an empty name, clears) the name of pane `paneId`. Only base64 characters reach the shell.
+function paneNameCommand(paneId, name) {
+  if (!/^%\d+$/.test(String(paneId))) throw new Error('pane id must look like %12');
+  const s = paneName(name);
+  if (!s) return `tmux set-option -p -u -t '${paneId}' @wa_name`;
+  return `tmux set-option -p -t '${paneId}' @wa_name '${Buffer.from(s, 'utf8').toString('base64')}'`;
+}
+// A pane name as the agents read carries it (base64 of @wa_name), or null: none, or not one paneNameCommand set.
+function decodePaneName(b64) {
+  const v = String(b64 || '');
+  if (!v || v.length > 200 || !/^[A-Za-z0-9+/]+={0,2}$/.test(v)) return null;
+  const buf = Buffer.from(v, 'base64');
+  const s = buf.toString('utf8');
+  if (Buffer.from(s, 'utf8').toString('base64') !== v) return null; // not canonical, or not UTF-8
+  try { return paneName(s) || null; } catch { return null; }
 }
 
 // Makes `window` current before a client attaches to its session.
@@ -507,7 +568,7 @@ module.exports = {
   sshConfigPath,
   renameWindowScript, killWindowScript,
   isSafeName, isSafeHost, sshArgs, probeScript, parseProbe, projectsScript, parseProjects, parseProjectRoot, buildTree,
-  checkTarget, attachCommand, findClientScript, switchCommand, paneInfoCommand, splitPaneScript, killPaneCommand, isGroup, realSession, groupName, attachGroupCommand, groupSwitchScript, groupCleanupScript, selectWindowCommand, newWindowScript, agentWindowScript, runHereScript, AGENT_COMMANDS,
+  checkTarget, attachCommand, findClientScript, switchCommand, paneInfoCommand, paneLayoutCommand, parsePaneLayout, splitPaneScript, killPaneCommand, selectPaneCommand, paneName, paneNameCommand, decodePaneName, isGroup, realSession, groupName, attachGroupCommand, groupSwitchScript, groupCleanupScript, selectWindowCommand, newWindowScript, agentWindowScript, runHereScript, AGENT_COMMANDS,
   DEFAULT_DIRS, isConfigDir, configEnv,
   isProjectName, newProjectScript, isFolderName, deleteProjectScript, killSessionScript, renameSessionScript,
   parseNotifyLine, classifySshError, btopCommand,

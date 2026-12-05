@@ -474,8 +474,14 @@ if __name__ == '__main__':
 // does it; 'fresh' does it without a conversation to carry, only when the one reason was notranscript; 'force'
 // does it also when Claude is at work (a refusal with force set), stopping it first and telling it to go on
 // afterwards. Prints WA_SWITCH<TAB>... lines (parse). Always exits 0: the reasons are in the output.
-function switchScript(session, window, folder, mode) {
-  const target = remote.checkTarget(session, window);
+// pane: one pane of that window by its id ('%12', the phone's choice among the window's Claudes; the caller checks it
+// is one), else the window's active pane.
+function switchScript(session, window, folder, mode, pane = null) {
+  let target = remote.checkTarget(session, window);
+  if (pane != null) {
+    if (!/^%\d+$/.test(String(pane))) throw new Error('pane must be a tmux pane id');
+    target = String(pane);
+  }
   if (folder && (!remote.isConfigDir(folder) || folder === remote.DEFAULT_DIRS.claude)) throw new Error('config folder is not a folder name under the home');
   if (!['check', 'switch', 'fresh', 'force'].includes(mode)) throw new Error('unknown mode');
   return `(command -v python3 >/dev/null 2>&1 || { printf 'WA_SWITCH\\terr\\tnopython\\n'; exit 0; }\n` +

@@ -3,13 +3,12 @@
 // boot.js and the tests can use it.
 'use strict';
 const fs = require('fs');
-const os = require('os');
 const path = require('path');
 
 function versionsDir() {
   if (process.env.WA_VERSIONS_DIR) return process.env.WA_VERSIONS_DIR;
-  const base = process.env.LOCALAPPDATA || path.join(os.homedir(), '.local', 'share');
-  return path.join(base, 'work-all-app', 'versions');
+  // Read at each call: the first-run test (main.js) points LOCALAPPDATA at its own folder after start.
+  return path.join(require('./platform').forPlatform().dataDir, 'work-all-app', 'versions');
 }
 
 function readJson(file, fallback) {

@@ -6,8 +6,8 @@
 
 const AWAKE_TEXT = { off: '끔', system: '절전만 막기', display: '화면까지 켜 두기' };
 const AWAKE_HELP = {
-  off: 'Windows 설정대로 절전하고 화면을 끕니다.',
-  system: 'PC가 잠들지 않습니다. 화면은 Windows 설정대로 꺼집니다.',
+  off: '시스템 설정대로 절전하고 화면을 끕니다.',
+  system: 'PC가 잠들지 않습니다. 화면은 시스템 설정대로 꺼집니다.',
   display: 'PC가 잠들지 않고, 화면도 꺼지지 않으며 화면 보호기도 뜨지 않습니다.',
 };
 let awakeMode = 'off';
@@ -52,6 +52,6 @@ function awakeSettingsCard() {
   const row = el('label', 'field');
   row.append(el('span', null, '절전 방지'), sel);
   return card('컴퓨터 절전 방지', el('p', 'muted', 'work-all이 켜져 있는 동안 PC가 잠들거나 화면이 꺼지지 않게 합니다.'), row, help,
-    more('앱을 끄면 Windows 설정대로 돌아갑니다. 사이드바 아래쪽의 절전 방지 글자를 눌러서도 바꿀 수 있습니다.\n'
+    more('앱을 끄면 시스템 설정대로 돌아갑니다. 사이드바 아래쪽의 절전 방지 글자를 눌러서도 바꿀 수 있습니다.\n'
       + '회사 정책으로 정해진 화면 잠금은 막지 못할 수 있습니다.'));
 }

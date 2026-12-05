@@ -21,6 +21,17 @@ const GITHUB_RELEASES = 'https://github.com/airforce1226/work-all-releases/relea
 const GITHUB_PAGE = 'https://github.com/airforce1226/work-all-releases/releases/latest';
 const MANIFEST_MAX = 64 * 1024;
 
+// Each OS has its own update files, so a PC never installs a build for another OS (node-pty is native code).
+// Windows ('' tag) keeps the names every installed PC reads; a Mac (tag 'darwin-arm64') reads, on the work
+// server, <folder>/darwin-arm64/manifest.json and, on GitHub, manifest-darwin-arm64.json, both naming an
+// app-<build>-darwin-arm64.tar.gz.
+const thisTag = () => require('./platform').current.updateTag;
+function checkTag(tag) {
+  if (tag && !/^[a-z0-9]+-[a-z0-9]+$/.test(tag)) throw new Error(`bad update tag ${tag}`);
+  return tag || '';
+}
+const manifestName = (tag) => (checkTag(tag) ? `manifest-${tag}.json` : 'manifest.json');
+
 // The channel updates come from: 'server' (개발, the release folders on the work server, over ssh) only in the
 // tmux mode, for a profile that picked it or, when it picked none, in a build whose default is 'server' (an
 // internal build: tools/site/update.json); everyone else 'github' (정식).
@@ -54,22 +65,22 @@ function releaseDir(profile) {
   throw new Error('update.path has characters outside the safe set');
 }
 
-// The folders to look in, in order: update.path alone, or the defaults.
-function releaseDirs(profile) {
-  if (profile.update && profile.update.path) return [releaseDir(profile)];
-  return DEFAULT_RELEASES.map((p) => releaseDir({ update: { path: p } }));
+// The folders to look in, in order: update.path alone, or the defaults; another OS's subfolder of each.
+function releaseDirs(profile, tag = '') {
+  const dirs = profile.update && profile.update.path ? [releaseDir(profile)] : DEFAULT_RELEASES.map((p) => releaseDir({ update: { path: p } }));
+  return checkTag(tag) ? dirs.map((d) => `${d}/${tag}`) : dirs;
 }
 
 // Remote command printing every readable release folder's manifest, each after a WA_DIR=<folder> line.
 // No double quotes (remote.js: Windows mangles them); the folder words are in the safe set. Needs a POSIX
 // login shell (sh, bash), like the rest of the app's remote commands.
-function manifestsCommand(profile) {
-  return `for d in ${releaseDirs(profile).join(' ')}; do [ -r $d/manifest.json ] && { echo WA_DIR=$d; cat $d/manifest.json; echo; }; done; exit 0`;
+function manifestsCommand(profile, tag = '') {
+  return `for d in ${releaseDirs(profile, tag).join(' ')}; do [ -r $d/manifest.json ] && { echo WA_DIR=$d; cat $d/manifest.json; echo; }; done; exit 0`;
 }
 
 // The newest build among the folders' manifests: a folder a publish skipped must not hold the PC back.
 // -> manifest plus `dir`, the folder to download from.
-function pickManifest(text) {
+function pickManifest(text, tag = '') {
   let best = null;
   let firstError = null;
   for (const part of String(text).split(/^WA_DIR=/m).slice(1)) {
@@ -77,7 +88,7 @@ function pickManifest(text) {
     const dir = part.slice(0, nl).trim();
     if (!dir.startsWith('/') || !remote.isSafeName(dir)) continue;
     try {
-      const m = parseManifest(part.slice(nl + 1));
+      const m = parseManifest(part.slice(nl + 1), tag);
       if (!best || m.build > best.build) best = { ...m, dir };
     } catch (err) { firstError = firstError || err; }
   }
@@ -85,11 +96,12 @@ function pickManifest(text) {
   return best;
 }
 
-function parseManifest(text) {
+// `tag`: this OS's (thisTag); a tarball named for another OS is refused.
+function parseManifest(text, tag = '') {
   let m;
   try { m = JSON.parse(text); } catch { throw new Error('manifest.json is not JSON'); }
   if (!Number.isInteger(m.build) || m.build <= 0) throw new Error('manifest: bad build');
-  if (!/^app-\d+\.tar\.gz$/.test(m.file)) throw new Error('manifest: bad file name');
+  if (!new RegExp(`^app-\\d+${checkTag(tag) ? `-${tag}` : ''}\\.tar\\.gz$`).test(m.file)) throw new Error('manifest: bad file name');
   if (!/^[0-9a-f]{64}$/.test(m.sha256)) throw new Error('manifest: bad sha256');
   if (!Number.isInteger(m.size) || m.size <= 0 || m.size > 200 * 1024 * 1024) throw new Error('manifest: bad size');
   return { build: m.build, file: m.file, sha256: m.sha256, size: m.size, electron: String(m.electron || '') };
@@ -124,9 +136,9 @@ function sshCat(sshPath, profile, command, { timeoutMs, sink, signal } = {}) {
 }
 
 // Short: the start-up waits for it, and an unreachable server must not hold the splash long.
-function fetchManifest(sshPath, profile, timeoutMs = 4000) {
-  return sshCat(sshPath, profile, manifestsCommand(profile), { timeoutMs })
-    .then((buf) => pickManifest(buf.toString('utf8')));
+function fetchManifest(sshPath, profile, timeoutMs = 4000, tag = '') {
+  return sshCat(sshPath, profile, manifestsCommand(profile, tag), { timeoutMs })
+    .then((buf) => pickManifest(buf.toString('utf8'), tag));
 }
 
 async function sha256File(file) {
@@ -137,14 +149,14 @@ async function sha256File(file) {
 
 // The 개발 channel: the release folders on the work server, over the profile's ssh.
 // -> { manifest(timeoutMs), download(manifest, onData, signal) }, both throwing UpdateError.
-function serverSource(sshPath, profile) {
+function serverSource(sshPath, profile, tag = '') {
   const host = (profile && profile.ssh && profile.ssh.host) || '?';
   const where = () => {
-    try { return releaseDirs(profile).map((d) => d.replace(/'/g, '')).join(', '); } catch { return String((profile.update || {}).path || ''); }
+    try { return releaseDirs(profile, tag).map((d) => d.replace(/'/g, '')).join(', '); } catch { return String((profile.update || {}).path || ''); }
   };
   return {
     async manifest(timeoutMs = 4000) {
-      try { return await fetchManifest(sshPath, profile, timeoutMs); } catch (err) {
+      try { return await fetchManifest(sshPath, profile, timeoutMs, tag); } catch (err) {
         throw new UpdateError('manifest', `작업 서버 ${host}의 릴리스 폴더(${where()})에서 manifest를 읽지 못했습니다 (${oneLine(err.message)})`, err.message);
       }
     },
@@ -164,7 +176,7 @@ function serverSource(sshPath, profile) {
 // GitHub's redirect to the asset host). Only https, unless a test allows http. Same shape as serverSource.
 // A download with no bytes for `idleMs` is dropped (a stalled connection must not hold the splash for the
 // whole timeout).
-function githubSource(fetch, { base = GITHUB_RELEASES, allowHttp = false, idleMs = 30000 } = {}) {
+function githubSource(fetch, { base = GITHUB_RELEASES, allowHttp = false, idleMs = 30000, tag = '' } = {}) {
   const root = String(base).replace(/\/+$/, '');
   const headers = { 'Cache-Control': 'no-cache' };
   const checkBase = (stage) => {
@@ -198,7 +210,7 @@ function githubSource(fetch, { base = GITHUB_RELEASES, allowHttp = false, idleMs
   return {
     async manifest(timeoutMs = 20000) {
       checkBase('manifest');
-      const url = `${root}/manifest.json`;
+      const url = `${root}/${manifestName(tag)}`;
       const timeout = AbortSignal.timeout(timeoutMs);
       const unreachable = (err) => new UpdateError('manifest', isProxyAuth(err) ? proxyAuth : timeout.aborted
         ? `GitHub가 ${Math.round(timeoutMs / 1000)}초 안에 답하지 않았습니다. 인터넷·프록시·방화벽을 확인하세요`
@@ -213,7 +225,7 @@ function githubSource(fetch, { base = GITHUB_RELEASES, allowHttp = false, idleMs
       let n = 0;
       try { await readBody(res, (d) => { n += d.length; chunks.push(d); return n <= MANIFEST_MAX; }, timeout); } catch (err) { throw unreachable(err); }
       if (n > MANIFEST_MAX) throw tooBig;
-      try { return parseManifest(Buffer.concat(chunks).toString('utf8')); } catch (err) {
+      try { return parseManifest(Buffer.concat(chunks).toString('utf8'), tag); } catch (err) {
         throw new UpdateError('manifest', `manifest 형식이 올바르지 않습니다 (${err.message})`, err.message);
       }
     },
@@ -252,8 +264,9 @@ function githubSource(fetch, { base = GITHUB_RELEASES, allowHttp = false, idleMs
   };
 }
 
-function source({ channel, fetch, githubBase, allowHttp, idleMs, sshPath, profile }) {
-  return channel === 'server' ? serverSource(sshPath, profile) : githubSource(fetch, { base: githubBase, allowHttp, idleMs });
+// opts.tag: this OS's update files (thisTag() unless a test names one).
+function source({ channel, fetch, githubBase, allowHttp, idleMs, sshPath, profile, tag = thisTag() }) {
+  return channel === 'server' ? serverSource(sshPath, profile, tag) : githubSource(fetch, { base: githubBase, allowHttp, idleMs, tag });
 }
 
 // Streams a download into `dest` through `start(onData, signal)`: stops once more bytes arrive than the
@@ -408,5 +421,33 @@ async function checkAndInstall(opts) {
   }
 }
 
-module.exports = { GITHUB_RELEASES, GITHUB_PAGE, UpdateError, channelOf, useDefaultChannel, prune, DEFAULT_RELEASE, DEFAULT_RELEASES, releaseDir, releaseDirs,
-  manifestsCommand, pickManifest, parseManifest, fetchManifest, verdict, latest, install, checkAndInstall, sshCat, receive, sha256File };
+// 사용 중 자동 업데이트 (설정 > 업데이트, off by default): whether the app may restart into `ready`, the build it
+// installed while running, right now. -> { act: 'off' } | { act: 'wait', reason, what? } | { act: 'apply', build }.
+// reason: 'none' (nothing installed yet), 'cancelled' (this build's countdown was cancelled: not before the next
+// start or a newer build), 'busy' (`what`: the keys of `open` with something a restart would lose: local, ssh,
+// rdp, transfer, deploy, unsaved), 'held' (now < holdUntil: the page said its MD editor tab has unsaved text),
+// 'active' (someone used the PC in the last idleNeedMs). A confirmed restart (지금 다시 시작, or the countdown
+// ran out) passes idleMs: Infinity.
+const AUTO_IDLE_MS = 3 * 60 * 1000;
+function autoApply({ enabled, ready, cancelled, idleMs, open = {}, idleNeedMs = AUTO_IDLE_MS, now = 0, holdUntil = 0 }) {
+  if (!enabled) return { act: 'off' };
+  if (!ready) return { act: 'wait', reason: 'none' };
+  if (ready === cancelled) return { act: 'wait', reason: 'cancelled' };
+  if (now < holdUntil) return { act: 'wait', reason: 'held' };
+  const what = Object.keys(open).filter((k) => open[k]);
+  if (what.length) return { act: 'wait', reason: 'busy', what };
+  if (!(idleMs >= idleNeedMs)) return { act: 'wait', reason: 'active' };
+  return { act: 'apply', build: ready };
+}
+
+// Whether 사용 중 자동 업데이트 should download and install `available` now. tried: { build, at } of the last
+// attempt (retried after retryMs); givenUp: a build that failed twice or that boot.js would not start, left alone
+// until a newer one appears.
+const AUTO_RETRY_MS = 10 * 60 * 1000;
+function autoShouldInstall({ available, ready, cancelled, givenUp, tried, now, retryMs = AUTO_RETRY_MS }) {
+  if (!available || available === ready || available === cancelled || available === givenUp) return false;
+  return !(tried && tried.build === available && now - tried.at < retryMs);
+}
+
+module.exports = { AUTO_IDLE_MS, AUTO_RETRY_MS, autoApply, autoShouldInstall, GITHUB_RELEASES, GITHUB_PAGE, UpdateError, channelOf, useDefaultChannel, prune, DEFAULT_RELEASE, DEFAULT_RELEASES, releaseDir, releaseDirs,
+  manifestName, manifestsCommand, pickManifest, parseManifest, fetchManifest, verdict, latest, install, checkAndInstall, sshCat, receive, sha256File };

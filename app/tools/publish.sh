@@ -5,7 +5,8 @@
 #   ~/.work-all-app/release           the default of builds before that, so they can still update
 # and puts the notify hook installer in /srv/share/.work-all-app/hook for the other accounts, and the site's
 # deploy settings (tools/site/deploy.json, not in git) in /srv/work-all/site/deploy.json.
-# `publish.sh <dir>` publishes to that one folder only.
+# `publish.sh <dir>` publishes to that one folder only. `publish.sh --mac` publishes the Mac bundle
+# (dist/release-darwin-arm64, from tools/build-mac-update.sh) to /srv/work-all/release/darwin-arm64 only.
 # The tarball goes first and manifest.json last, each through a temp name and rename, so a PC never sees
 # a manifest whose tarball is missing or half written. Only this account can write the shared copies
 # (folders 2755, files 644): a build is code every PC runs.
@@ -13,7 +14,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 SHARED=/srv/share/.work-all-app
 REL=dist/release
-[ -f "$REL/manifest.json" ] || { echo "no $REL/manifest.json: run tools/build-win.sh first" >&2; exit 1; }
+BUILDER=tools/build-win.sh
+if [ "${1:-}" = --mac ]; then REL=dist/release-darwin-arm64; BUILDER=tools/build-mac-update.sh; fi
+[ -f "$REL/manifest.json" ] || { echo "no $REL/manifest.json: run $BUILDER first" >&2; exit 1; }
 file=$(node -p "require('./$REL/manifest.json').file")
 build=$(node -p "require('./$REL/manifest.json').build")
 
@@ -37,6 +40,11 @@ shared() {
   echo "hook installer: bash $SHARED/hook/install-notify-hook.sh"
 }
 
+if [ "${1:-}" = --mac ]; then
+  [ -w /srv/work-all/release ] || { echo "/srv/work-all/release is not writable" >&2; exit 1; }
+  put /srv/work-all/release/darwin-arm64; chmod 755 /srv/work-all/release/darwin-arm64
+  exit
+fi
 if [ "${1:-}" = --shared ]; then shared; exit; fi
 if [ $# -gt 0 ]; then put "$1"; exit; fi
 # A shell started before this account joined workshare lacks the group: run the shared part through sg.
