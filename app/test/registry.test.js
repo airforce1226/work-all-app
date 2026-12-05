@@ -68,3 +68,40 @@ test('defaults stay unless the user deleted them: a second account added before 
   assert.strictEqual(ids(legacy), 'c1');
   assert.strictEqual(ids(reg.toStore(legacy, reg.validate(legacy), [])), 'c1');
 });
+
+// --- how a registered server is reached (main.js runOn) ---
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const remote = require('../lib/remote');
+
+test('serverLaunch: the main server of a local profile goes through the local launch, other servers over ssh', () => {
+  const local = { name: 'local', kind: 'local', wsl: { distro: 'work-all', user: 'tester' }, paths: {} };
+  const r = reg.resolve(null, local);
+  assert.strictEqual(r.servers[0].id, 'main', 'resolve does not throw for a local profile');
+  assert.strictEqual(r.servers[0].local, true);
+  const localLaunch = () => ({ file: 'WSL', args: ['-d', 'work-all'] });
+  assert.deepStrictEqual(reg.serverLaunch(r.servers[0], local, { sshPath: 'SSH', localLaunch }), { file: 'WSL', args: ['-d', 'work-all', 'sh'] });
+  const other = { id: 'b', name: 'B', host: 'b.example', port: 22, user: 'me' };
+  const L = reg.serverLaunch(other, local, { sshPath: 'SSH', localLaunch });
+  assert.strictEqual(L.file, 'SSH');
+  assert.deepStrictEqual(L.args, [...remote.sshArgs(reg.serverProfile(other), { tty: false }), 'sh']);
+  const sshMain = reg.resolve(null, profile).servers[0];
+  assert.strictEqual(sshMain.local, false);
+  assert.strictEqual(reg.serverLaunch(sshMain, profile, { sshPath: 'SSH', localLaunch }).file, 'SSH', 'a server profile never uses the local launch');
+});
+
+test('runVia: runOn(main) in local mode runs its script through fake-wsl', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-runvia-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const saved = process.env.WA_TEST_HOME;
+  process.env.WA_TEST_HOME = home;
+  t.after(() => { if (saved === undefined) delete process.env.WA_TEST_HOME; else process.env.WA_TEST_HOME = saved; });
+  const local = { name: 'local', kind: 'local', wsl: { distro: 'work-all', user: 'tester' }, paths: {} };
+  const srv = reg.resolve(null, local).servers[0];
+  const fakeWsl = path.join(__dirname, 'fake-wsl');
+  const L = reg.serverLaunch(srv, local, { sshPath: '/nonexistent/ssh', localLaunch: () => remote.launch('/nonexistent/ssh', local, { tty: false, wslPath: fakeWsl }) });
+  assert.strictEqual(L.file, fakeWsl);
+  assert.strictEqual(await reg.runVia(L, 'echo "$HOME"; echo ok\n', 10000), `${home}\nok\n`);
+  await assert.rejects(reg.runVia(L, 'echo bad >&2; exit 3\n', 10000), /bad/);
+});

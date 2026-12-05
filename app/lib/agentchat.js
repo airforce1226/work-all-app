@@ -224,11 +224,13 @@ function checkPrompt(text) {
 // 'end' (key, { code, stopped, started, gone }): started, the agent printed something (not an ssh failure
 // or a WA_ERR); gone, it said the conversation to resume does not exist (only then is its id dropped).
 class AgentRuns extends EventEmitter {
-  constructor({ spawn, sshPath, sshArgs }) {
+  // launch(): { file, args } that reach the work server (lib/remote.launch); the older sshPath + sshArgs() pair still works.
+  constructor({ spawn, sshPath, sshArgs, launch }) {
     super();
     this.spawn = spawn;
     this.sshPath = sshPath;
     this.sshArgs = sshArgs;
+    this.launch = launch || (() => ({ file: this.sshPath, args: this.sshArgs() }));
     this.runs = new Map(); // key -> { proc, agent, stopped, gotDone, gone, timer }
   }
 
@@ -237,8 +239,9 @@ class AgentRuns extends EventEmitter {
   start(key, dir, agent, sessionId, text) {
     if (this.runs.has(key)) throw new Error('이 프로젝트의 대화가 아직 진행 중입니다');
     const prompt = checkPrompt(text);
-    const args = [...this.sshArgs(), runCommand(dir, agent, sessionId || null)];
-    const p = this.spawn(this.sshPath, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    const L = this.launch();
+    const args = [...L.args, runCommand(dir, agent, sessionId || null)];
+    const p = this.spawn(L.file, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     const run = { proc: p, agent, stopped: false, gotDone: false, gone: false, timer: null };
     this.runs.set(key, run);
     const lines = new LineSplitter();
@@ -299,8 +302,10 @@ class AgentRuns extends EventEmitter {
   }
 }
 
-// The connection a run or a conversation belongs to: user@host:port of the profile.
+// The connection a run or a conversation belongs to: user@host:port of the profile; user@local for the local mode's
+// WSL distro (no ssh block).
 const connectionId = (profile) => {
+  if (profile && profile.kind === 'local') return `${(profile.wsl || {}).user || ''}@local`;
   const ssh = (profile && profile.ssh) || {};
   return `${ssh.user || ''}@${ssh.host || ''}:${Number(ssh.port || 22)}`;
 };

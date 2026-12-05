@@ -79,6 +79,18 @@ contextBridge.exposeInMainWorld('wa', {
   setupSave: (form) => ipcRenderer.invoke('wa:setup-save', form),
   setupImport: (mode) => ipcRenderer.invoke('wa:setup-import', mode),
   onSetupKeyDone: (fn) => on('wa:setup-key-done', fn),
+  // Local mode (the work-all WSL distro): status() -> { step, needs, error, profile?, available, user, vscode },
+  // next({ password }) the next setup steps, stop() ends its tmux, remove() unregisters it (ask first),
+  // addFolder() picks a Windows folder and links it into ~/project -> { ok, name } | { ok: false, canceled }.
+  local: {
+    status: () => ipcRenderer.invoke('wa:local-status'),
+    next: (o) => ipcRenderer.invoke('wa:local-next', { password: typeof o?.password === 'string' ? o.password : undefined }),
+    stop: () => ipcRenderer.invoke('wa:local-stop'),
+    remove: () => ipcRenderer.invoke('wa:local-remove'),
+    addFolder: () => ipcRenderer.invoke('wa:local-add-folder'),
+  },
+  openInExplorer: (linuxPath) => ipcRenderer.invoke('wa:open-in-explorer', String(linuxPath)), // -> { ok, reason? }
+  openInVscode: (linuxPath) => ipcRenderer.invoke('wa:open-in-vscode', String(linuxPath)), // -> { ok, reason? }
   // 관리자에게 계정 요청 (internal builds): { name, user, password, password2 } -> the request as the page sees it
   accountRequest: (form) => ipcRenderer.invoke('wa:account-request', form),
   accountRequestStatus: () => ipcRenderer.invoke('wa:account-request-status'),
@@ -204,6 +216,8 @@ contextBridge.exposeInMainWorld('wa', {
   pickUpload: (folders) => ipcRenderer.invoke('wa:pick-upload', folders),
   outboxList: (area) => ipcRenderer.invoke('wa:outbox-list', area),
   outboxGet: (names, overwrite, area) => ipcRenderer.invoke('wa:outbox-get', names, overwrite, area),
+  fileAreas: () => ipcRenderer.invoke('wa:file-areas'),
+  receiveOpen: (p) => ipcRenderer.invoke('wa:receive-open', p),
   outboxDelete: (names, area) => ipcRenderer.invoke('wa:outbox-delete', names, area),
   pickReceiveDir: () => ipcRenderer.invoke('wa:pick-receive-dir'),
   openReceiveDir: () => ipcRenderer.invoke('wa:open-receive-dir'),

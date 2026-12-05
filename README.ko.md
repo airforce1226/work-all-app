@@ -4,9 +4,9 @@
 
 [English](README.md)
 
-Claude Code와 Codex를 내 노트북이 아니라 Linux 작업 서버에서 여러 개 돌리고, Windows PC나 Mac의 앱 하나로 모두 지켜보고 답하는 데스크톱 앱입니다. 노트북을 덮어도 에이전트는 서버에서 계속 일하고, 끝나거나 질문하면 알림이 옵니다.
+Claude Code와 Codex를 내 노트북이 아니라 Linux 작업 서버에서 여러 개 돌리고, Windows PC나 Mac의 앱 하나로 모두 지켜보고 답하는 데스크톱 앱입니다. 노트북을 덮어도 에이전트는 서버에서 계속 일하고, 끝나거나 질문하면 알림이 옵니다. Windows에서는 서버 없이 내 PC에서만 돌릴 수도 있습니다(로컬 모드).
 
-**다운로드**: [Windows (work-all-Setup.exe)](https://github.com/airforce1226/work-all-releases/releases/latest/download/work-all-Setup.exe) · [macOS, Apple Silicon (work-all-mac.dmg)](https://github.com/airforce1226/work-all-releases/releases/latest/download/work-all-mac.dmg) · [모든 릴리스 파일](https://github.com/airforce1226/work-all-releases/releases/latest). 작업 서버를 먼저 준비해야 쓸 수 있습니다(아래 1단계).
+**다운로드**: [Windows (work-all-Setup.exe)](https://github.com/airforce1226/work-all-releases/releases/latest/download/work-all-Setup.exe) · [macOS, Apple Silicon (work-all-mac.dmg)](https://github.com/airforce1226/work-all-releases/releases/latest/download/work-all-mac.dmg) · [모든 릴리스 파일](https://github.com/airforce1226/work-all-releases/releases/latest). Windows PC 하나로 서버 없이 시작할 수도 있고, 작업 서버를 준비해서 쓸 수도 있습니다("시작하는 두 가지 방법" 참고).
 
 ## 이런 분께 맞습니다
 
@@ -28,7 +28,7 @@ Claude Code와 Codex를 내 노트북이 아니라 Linux 작업 서버에서 여
 
 ## 내 PC에서 돌릴 때와 무엇이 다른가요
 
-먼저 짚어 둘 점이 있습니다. Claude와 Codex의 모델은 어느 쪽이든 각 회사의 클라우드에서 돕니다. 내 컴퓨터가 맡는 것은 에이전트 프로그램과 에이전트가 시키는 일(빌드, 테스트, 패키지 설치, 컨테이너 실행 같은 것)입니다. work-all은 이 부분을 작업 서버로 옮기고, PC에는 화면과 SSH 연결만 남깁니다.
+먼저 짚어 둘 점이 있습니다. Claude와 Codex의 모델은 어느 쪽이든 각 회사의 클라우드에서 돕니다. 내 컴퓨터가 맡는 것은 에이전트 프로그램과 에이전트가 시키는 일(빌드, 테스트, 패키지 설치, 컨테이너 실행 같은 것)입니다. 작업 서버를 쓰면 work-all이 이 부분을 서버로 옮기고, PC에는 화면과 SSH 연결만 남깁니다. 로컬 모드에서는 에이전트가 내 PC의 WSL 안 Linux에서 돌기 때문에, 아래 표의 서버 열은 해당하지 않습니다.
 
 | | 내 PC에서 직접 | work-all과 작업 서버 |
 |---|---|---|
@@ -39,7 +39,7 @@ Claude Code와 Codex를 내 노트북이 아니라 Linux 작업 서버에서 여
 | 끝났는지 확인 | 창을 계속 들여다봐야 합니다 | 끝나거나 질문하면 알림과 표시가 옵니다 |
 | 팀으로 쓸 때 | 사람마다 환경과 설정이 따로입니다 | 서버 한 대에 계정별로, 관리자가 앱에서 계정을 만듭니다 |
 | 코드가 있는 곳 | 각자의 PC | 작업 서버 |
-| 필요한 것 | PC 하나 | sudo가 되는 Linux 서버 하나와, PC에서 SSH로 닿는 주소 |
+| 필요한 것 | PC 하나 | sudo가 되는 Linux 서버 하나와, PC에서 SSH로 닿는 주소(로컬 모드는 서버 필요 없음) |
 
 ### 실제 서버에서 잰 값
 
@@ -53,16 +53,24 @@ Claude Code와 Codex를 내 노트북이 아니라 Linux 작업 서버에서 여
 
 ## 맞지 않는 경우
 
-- 쓸 수 있는 Linux 서버가 없으면 쓸 수 없습니다. 서버 없이 저장한 SSH 세션만 다루는 방식도 있지만, 이 앱의 장점은 대부분 작업 서버에서 나옵니다.
+- 서버 없이 쓰는 방법(로컬 모드)은 Windows에서 내 PC로만 됩니다. Windows 10 22H2 이상이 필요하고, PC가 절전하거나 꺼지면 에이전트도 멈춥니다. Mac에서는 아직 Linux 작업 서버가 필요합니다.
 - Mac은 Apple Silicon(M1 이후)만 됩니다. Intel Mac은 지원하지 않습니다. Windows에만 있는 몇 가지는 Mac에서 빠집니다. 원격 데스크톱을 Windows의 원격 데스크톱 연결 창으로 여는 것(앱 안의 원격 데스크톱 탭은 됩니다), MobaXterm 세션 가져오기, 앱에서 Tailscale 설치하기입니다.
-- PC에서 서버로 SSH 연결이 늘 닿아야 합니다.
+- 작업 서버를 쓸 때는 PC에서 서버로 SSH 연결이 늘 닿아야 합니다.
 
 화면과 기능의 자세한 설명은 [app/README.ko.md](app/README.ko.md)에 있습니다.
+
+## 시작하는 두 가지 방법
+
+- **이 PC에서 (서버 없음).** Windows 전용입니다. work-all이 PC의 WSL 2 안에 전용 Linux를 만들고 에이전트를 거기서 돌립니다. 다른 준비물은 없습니다. 가장 빨리 써 보는 방법입니다.
+- **작업 서버에서.** Linux 서버가 에이전트를 돌리므로 PC를 꺼도 일이 계속됩니다. 긴 작업과 팀 사용에 맞습니다.
+
+처음 실행 화면에서 하나를 고릅니다. 이 문서의 나머지는 작업 서버 기준이고, 로컬 모드는 아래 "이 PC에서 쓰기"에 있습니다.
 
 ## 준비물
 
 - 작업 서버: Ubuntu 22.04·24.04·26.04, Debian 12·13, RHEL·Rocky Linux·AlmaLinux 9 가운데 하나, sudo 권한, PC에서 SSH(22번)로 닿는 주소
-- PC: Windows 10 또는 11. OpenSSH 클라이언트가 필요합니다(최신 Windows에는 기본으로 들어 있고, 없으면 설정 > 앱 > 선택적 기능에서 켭니다).
+- 로컬 모드(Windows 전용): Windows 10 22H2(빌드 19045 이상) 또는 Windows 11, 64비트 Intel·AMD, BIOS·UEFI에서 가상화 켜짐, 빈 디스크 공간 약 1GB. 서버와 SSH는 필요 없습니다.
+- 작업 서버용 PC: Windows 10 또는 11. OpenSSH 클라이언트가 필요합니다(최신 Windows에는 기본으로 들어 있고, 없으면 설정 > 앱 > 선택적 기능에서 켭니다).
 - Mac: Apple Silicon Mac, macOS 12 이상. 기본으로 들어 있는 ssh만 있으면 됩니다.
 
 ## 1. 작업 서버 준비 (관리자, 한 번)
@@ -93,6 +101,25 @@ sudo bash work-all-server/bootstrap.sh --admin <관리자 계정> --allow-passwo
 3. `저장 후 연결`을 누르면 메인 화면으로 넘어갑니다.
 
 관리자 계정으로 연결한 뒤 설정 > 계정 관리에서 팀원 계정을 만들고, 팀원에게 서버 주소와 처음 비밀번호를 알려 줍니다. 팀원은 2~3단계를 그대로 하면 됩니다.
+
+## 이 PC에서 쓰기 (로컬 모드)
+
+처음 실행 화면에서 `내 PC에서 쓰기 (서버 없음)`을 고릅니다. 서버도 SSH도 필요 없습니다.
+
+1. work-all이 WSL(Windows Subsystem for Linux)을 확인합니다. 없으면 Windows가 관리자 권한(UAC)을 한 번 묻습니다. `예`를 누르세요. PC를 한 번 다시 시작해야 할 수 있습니다. 재부팅한 뒤 work-all을 다시 열면 멈춘 곳부터 이어서 진행합니다.
+2. work-all이 Ubuntu 24.04를 전용 배포판 `work-all`로 `%LOCALAPPDATA%\work-all\wsl`에 설치합니다. PC의 다른 WSL 배포판은 건드리지 않습니다.
+3. Linux 비밀번호를 두 번 입력해 정합니다(8자 이상). 그다음 work-all이 작업 환경을 설치하고 메인 화면을 엽니다.
+
+`%USERPROFILE%\.wslconfig`에 메모리 반환 설정이 없으면 work-all이 추가해, WSL이 쓰지 않는 메모리를 Windows에 돌려주게 합니다. 이미 있는 값은 바꾸지 않습니다.
+
+쓰는 동안 알아 둘 점입니다.
+
+- 앱을 닫아도 세션이 남아 있는 동안 에이전트는 계속 돕니다. 일이 이 PC에 있으므로 PC가 절전하거나 꺼지면 멈춥니다. PC보다 오래 가야 하는 일은 작업 서버를 쓰세요.
+- 프로젝트는 기본으로 Linux 홈(`~/project`)에 둡니다. 프로젝트를 오른쪽 클릭하면 `탐색기에서 열기`(VS Code가 설치돼 있으면 `VS Code에서 열기`도)가 있습니다. 새 프로젝트 창의 `Windows 폴더 추가`로 PC의 폴더를 프로젝트로 넣을 수도 있지만, 거기서는 git, npm, 빌드가 몇 배 느립니다.
+- 에이전트는 PC의 파일을 읽을 수 있습니다. Windows에서 Claude Code를 직접 돌릴 때와 같습니다. 맡겨도 되는 작업에만 쓰세요.
+- 서버가 있어야 하는 기능은 로컬 모드에서 보이지 않습니다. 계정 관리와 계정 요청, 팀 사용량, 접속·명령 기록, 팀 채팅과 공유 폴더, 업데이트 채널 선택, 서버 메모리 가드, 폰 앱 캐시입니다.
+- 설정에 `로컬 Linux` 카드가 있습니다. `로컬 에이전트 멈추기`는 열린 에이전트와 셸 창을 모두 닫고 파일은 남기며, 그만큼 PC 메모리를 돌려줍니다. `처음 설정으로 돌아가기`는 Linux와 프로젝트를 그대로 두고 처음 화면으로 가서 작업 서버를 연결하거나 `내 PC에서 쓰기`로 이어 쓰게 합니다. `로컬 Linux 지우기`는 확인을 거쳐 work-all Linux와 그 안의 모든 것을 지웁니다.
+- 로컬 모드는 공개 빌드의 Windows에서만 쓸 수 있습니다. Mac 버전은 나중에 나옵니다.
 
 ## 언어
 

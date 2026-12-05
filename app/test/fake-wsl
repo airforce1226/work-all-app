@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Test stand-in for wsl.exe: accepts only `-d <distro> -u <user> --cd ~ -e bash -lc <command>` and runs the command
+# locally with HOME pointed at $WA_TEST_HOME. Every tmux call goes through a wrapper pinned to a socket inside
+# $WA_TEST_HOME (-S), so the user's real tmux server is never reached. WA_FAKE_WSL_DELAY seconds are slept first.
+set -u
+if [ -z "${WA_TEST_HOME:-}" ] || [ ! -d "$WA_TEST_HOME" ]; then
+  echo "fake-wsl: WA_TEST_HOME must be an existing test directory" >&2
+  exit 255
+fi
+if [ $# -ne 10 ] || [ "$1" != -d ] || [ "$3" != -u ] || [ "$5" != --cd ] || [ "$6" != '~' ] || [ "$7" != -e ] || [ "$8" != bash ] || [ "$9" != -lc ]; then
+  echo "fake-wsl: unexpected arguments: $*" >&2
+  exit 255
+fi
+cmd=${10}
+unset CLAUDE_CONFIG_DIR CODEX_HOME WA_HOOK_NO_SWEEP WA_HOOK_ONLY_DEFAULTS WA_HOOK_RULES WA_HOOK_TEMPLATE
+sleep "${WA_FAKE_WSL_DELAY:-0}"
+sockdir="$WA_TEST_HOME/tmux/tmux-$(id -u)"
+mkdir -p "$WA_TEST_HOME/.fake-bin" "$sockdir" && chmod 700 "$sockdir"
+real=$(PATH=/usr/local/bin:/usr/bin:/bin command -v tmux)
+printf '#!/bin/sh\nexec %s -S %s "$@"\n' "$real" "$sockdir/default" > "$WA_TEST_HOME/.fake-bin/tmux"
+chmod +x "$WA_TEST_HOME/.fake-bin/tmux"
+export HOME="$WA_TEST_HOME" TMUX_TMPDIR="$WA_TEST_HOME/tmux" PATH="$WA_TEST_HOME/.fake-bin:$WA_TEST_HOME/bin:$PATH"
+unset TMUX TMUX_PANE
+cd "$HOME" || exit 255
+exec bash --noprofile --norc -c "$cmd"

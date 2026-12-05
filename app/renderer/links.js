@@ -20,6 +20,53 @@ const LINK_RE = new RegExp(`(?<![\\w+.-])https?://[^${LINK_STOP}]+`, 'gi');
 
 const linkChar = (ch) => !!ch && !LINK_STOP_RE.test(ch);
 
+// --- server file paths --------------------------------------------------------------------------------------
+// A path to a file directly in one of the server's file areas (~/outbox/name, /home/<user>/inbox/name,
+// /srv/share/name: the folders the files page receives from) is received to the PC and opened on Ctrl+click.
+// The prefixes come from main ('wa:file-areas'); only those paths are underlined. A name is whatever runs on up
+// to whitespace, a quote, an angle bracket, box drawing or a '/', 한글 and other letters included; sentence
+// punctuation, CJK punctuation and unbalanced closing brackets after it are not part of it.
+const FILE_HINT = `${/^Mac/.test(String((typeof navigator !== 'undefined' && navigator.platform) || '')) ? '⌘' : 'Ctrl+'}클릭으로 PC에 받아서 열기`;
+const PATH_STOP_RE = /[\s"'`<>\u2018\u2019\u201c\u201d\u2500-\u259f]/;
+const PATH_RUN_RE = /[^\s"'`<>\u2018\u2019\u201c\u201d\u2500-\u259f\u3001\u3002\u3009\u300b\u300d\u300f\u3011\uff09\uff3d/]+/y;
+const PATH_BEFORE_RE = /[\w./~-]/; // a path starts where no path character comes right before it
+const pathChar = (ch) => !!ch && !PATH_STOP_RE.test(ch);
+
+function trimName(s) {
+  while (s) {
+    const last = s[s.length - 1];
+    const open = { ')': '(', ']': '[', '}': '{' }[last];
+    const count = (c) => s.split(c).length - 1;
+    if (!'.,;:!?'.includes(last) && !/[\u3001-\u3003\u3008-\u3011\uff01\uff09\uff0c\uff0e\uff1a\uff1b\uff1f\uff3d]/.test(last) && !(open && count(last) > count(open))) break;
+    s = s.slice(0, -1);
+  }
+  return s;
+}
+
+// The area paths in a text: [{ start, end, rawEnd, url }] (url is the path), end exclusive after trimming.
+function findAreaPaths(text, prefixes) {
+  const out = [];
+  for (const prefix of prefixes) {
+    for (let at = text.indexOf(prefix); at >= 0; at = text.indexOf(prefix, at + 1)) {
+      if (at > 0 && PATH_BEFORE_RE.test(text[at - 1])) continue;
+      PATH_RUN_RE.lastIndex = at + prefix.length;
+      const m = PATH_RUN_RE.exec(text);
+      if (!m || text[PATH_RUN_RE.lastIndex] === '/') continue; // nothing after the folder, or a deeper path
+      const name = trimName(m[0]);
+      if (!name || name === '.' || name === '..' || name.length + prefix.length > LINK_MAX) continue;
+      const end = at + prefix.length + name.length;
+      if (out.some((o) => at < o.end && end > o.start)) continue; // two prefixes on one path
+      out.push({ start: at, end, rawEnd: at + prefix.length + m[0].length, url: text.slice(at, end) });
+    }
+  }
+  return out.sort((a, b) => a.start - b.start);
+}
+
+// What a kind of link looks for: URLs, or the paths under `prefixes`.
+const urlKind = { chars: linkChar, find: findUrls };
+const pathKind = (prefixes) => ({ chars: pathChar, find: (text) => findAreaPaths(text, prefixes) });
+const kindOf = (kind) => (kind ? pathKind(kind.prefixes) : urlKind);
+
 // An http or https URL with a host, at most LINK_MAX long: the only links opened.
 function webUrl(s) {
   if (typeof s !== 'string' || s.length > LINK_MAX) return false;
@@ -58,17 +105,18 @@ function findUrls(text) {
 const colOf = (row, i) => (row.starts ? row.starts[i] : i);
 
 // Whether row b goes on from row a: xterm says so, or a's last column holds a URL character and b starts with one.
-function rowJoins(a, b, cols) {
+function rowJoins(a, b, cols, chars = linkChar) {
   if (!a || !b) return false;
   if (b.wrapped) return true;
   const k = a.text.length - 1;
-  return k >= 0 && colOf(a, k) === cols - 1 && linkChar(a.text[k]) && colOf(b, 0) === 0 && linkChar(b.text[0]);
+  return k >= 0 && colOf(a, k) === cols - 1 && chars(a.text[k]) && colOf(b, 0) === 0 && chars(b.text[0]);
 }
 
 // The links in consecutive rows, the first of them buffer row `first` (0-based), joined into runs by rowJoins.
 // Ranges as xterm takes them: 1-based, end inclusive, may span rows. A URL reaching the end of a run cut short by
 // the caps is left out, since its rest is not known.
-function findLinks(rows, cols, first = 0) {
+function findLinks(rows, cols, first = 0, kindArg) {
+  const kind = kindOf(kindArg);
   const links = [];
   for (let i = 0; i < rows.length;) {
     let text = '';
@@ -81,10 +129,10 @@ function findLinks(rows, cols, first = 0) {
       text += row.text;
       n++;
       const next = rows[i + n];
-      if (!rowJoins(row, next, cols)) break;
+      if (!rowJoins(row, next, cols, kind.chars)) break;
       if (n >= LINK_ROWS || text.length + next.text.length > LINK_MAX) { cut = true; break; }
     }
-    for (const u of findUrls(text)) {
+    for (const u of kind.find(text)) {
       if (cut && u.rawEnd === text.length) continue;
       const s = at[u.start];
       const e = at[u.end - 1];
@@ -97,17 +145,18 @@ function findLinks(rows, cols, first = 0) {
 
 // The links on buffer row y (0-based), including those that start or end on rows joined to it. rowAt(i) gives
 // row i, or null past the buffer.
-function linksAround(rowAt, y, cols) {
+function linksAround(rowAt, y, cols, kindArg) {
+  const kind = kindOf(kindArg);
   if (!rowAt(y)) return [];
   let first = y;
-  while (first > 0 && y - first < LINK_ROWS - 1 && rowJoins(rowAt(first - 1), rowAt(first), cols)) first--;
+  while (first > 0 && y - first < LINK_ROWS - 1 && rowJoins(rowAt(first - 1), rowAt(first), cols, kind.chars)) first--;
   const rows = [rowAt(first)];
   while (rows.length < y - first + LINK_ROWS) {
     const next = rowAt(first + rows.length);
-    if (!rowJoins(rows[rows.length - 1], next, cols)) break;
+    if (!rowJoins(rows[rows.length - 1], next, cols, kind.chars)) break;
     rows.push(next);
   }
-  return findLinks(rows, cols, first).filter((l) => l.range.start.y <= y + 1 && l.range.end.y >= y + 1);
+  return findLinks(rows, cols, first, kindArg).filter((l) => l.range.start.y <= y + 1 && l.range.end.y >= y + 1);
 }
 
 // --- in the page --------------------------------------------------------------------------------------------
@@ -142,7 +191,8 @@ function linkTip(e, text) {
 }
 function linkTipHide() { if (linkTipEl) linkTipEl.hidden = true; }
 
-function setupLinks(term, open) {
+// files (optional): { prefixes: () => the area prefixes now, open: (path) => ... } adds the server file paths.
+function setupLinks(term, open, files) {
   const activate = (e, url) => {
     if (!(e.ctrlKey || e.metaKey) || !webUrl(url)) return;
     linkTipHide();
@@ -168,6 +218,26 @@ function setupLinks(term, open) {
       callback(links.length ? links.map((l) => ({
         range: l.range, text: l.url, decorations: { underline: true, pointerCursor: false },
         activate, hover: (e) => linkTip(e, LINK_HINT), leave: linkTipHide,
+      })) : undefined);
+    },
+  });
+  if (!files) return;
+  term.registerLinkProvider({
+    provideLinks(y, callback) {
+      const prefixes = files.prefixes();
+      if (!prefixes.length) { callback(undefined); return; }
+      const buf = term.buffer.active;
+      const cell = buf.getNullCell();
+      const rows = new Map();
+      const rowAt = (i) => {
+        if (!rows.has(i)) { const line = buf.getLine(i); rows.set(i, line ? termRow(line, term.cols, cell) : null); }
+        return rows.get(i);
+      };
+      const links = linksAround(rowAt, y - 1, term.cols, { prefixes });
+      callback(links.length ? links.map((l) => ({
+        range: l.range, text: l.url, decorations: { underline: true, pointerCursor: false },
+        activate: (e) => { if (!(e.ctrlKey || e.metaKey)) return; linkTipHide(); files.open(l.url); },
+        hover: (e) => linkTip(e, FILE_HINT), leave: linkTipHide,
       })) : undefined);
     },
   });
@@ -328,4 +398,4 @@ function setupBangLinks(term, run) {
   });
 }
 
-if (typeof module !== 'undefined') module.exports = { findUrls, findLinks, linksAround, webUrl, LINK_MAX, LINK_ROWS, bangAt, BANG_MAX, BANG_ROWS };
+if (typeof module !== 'undefined') module.exports = { findAreaPaths, findUrls, findLinks, linksAround, webUrl, LINK_MAX, LINK_ROWS, bangAt, BANG_MAX, BANG_ROWS };

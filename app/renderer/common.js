@@ -559,4 +559,17 @@ function sesTabMove(order, kind, target, after) {
   return out;
 }
 
-if (typeof module !== 'undefined') module.exports = { keepText, weekday, isMacPlatform, appMod, keyLabel, SES_TABS, sesTabOrder, sesTabMove, ACCOUNT_RE, accountName, LIST_COLORS, listColor, setListColor, resetClock, isAppMouse, holdsPress, dragStarts, paneAt, paneSpans, spansText, rowsShift, virtualSpans, virtualText, pressInit, compositionAt, cursorRest, restPlace, restUpdate, charCells, cellChars, paneTail, echoAhead, echoAt, echoPending, compositionCells, secretPrompt, secretKey, agentTitles, paneAsks, askingOf, askOf, winState, agentPaneRows, paneAgentCard, cardAction, hintClashes, agentHint };
+// Local mode (the work-all WSL distro on this PC, no shared server): the features that need a team server are not
+// shown, and main.js refuses them too ('로컬 모드에서는 쓰지 않는 기능입니다'). renderer.js sets the mode from wa:init.
+const LOCAL_HIDDEN = new Set(['accounts', 'account-requests', 'team-usage', 'audit-log', 'team-chat', 'shared-folder',
+  'server-update-channel', 'memory-guard', 'phone-apk-cache']);
+let waLocalMode = false;
+function setLocalMode(on) { waLocalMode = !!on; }
+const isLocalMode = () => waLocalMode;
+// Whether the feature is hidden now; an unknown key throws (a typo must not hide or show something by accident).
+function localHidden(key) {
+  if (!LOCAL_HIDDEN.has(key)) throw new Error('unknown local-mode feature: ' + key);
+  return waLocalMode;
+}
+
+if (typeof module !== 'undefined') module.exports = { keepText, weekday, isMacPlatform, appMod, keyLabel, SES_TABS, sesTabOrder, sesTabMove, ACCOUNT_RE, accountName, LIST_COLORS, listColor, setListColor, resetClock, isAppMouse, holdsPress, dragStarts, paneAt, paneSpans, spansText, rowsShift, virtualSpans, virtualText, pressInit, compositionAt, cursorRest, restPlace, restUpdate, charCells, cellChars, paneTail, echoAhead, echoAt, echoPending, compositionCells, secretPrompt, secretKey, agentTitles, paneAsks, askingOf, askOf, winState, agentPaneRows, paneAgentCard, cardAction, hintClashes, agentHint, LOCAL_HIDDEN, setLocalMode, isLocalMode, localHidden };

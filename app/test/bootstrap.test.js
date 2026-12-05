@@ -196,6 +196,80 @@ test('Ubuntu 24.04: the steps in order, apt with needrestart in list mode, ssh r
   assert.match(r.out, /기록: /);
 });
 
+test('--local <user>: one person\'s machine: packages, folder, tmux.conf and work, agent and hook, the hook installed as that user; no accounts, groups, shares, timers or sshd', (t) => {
+  const s = setup(t, { systemd: false });
+  const r = s.run(['--local', 'kim'], { FAKE_USERS: 'kim' });
+  assert.strictEqual(r.code, 0, r.all);
+  assert.deepStrictEqual(stepsOf(r.out), ['1 점검', '2 패키지', '4 폴더', '5 tmux 설정과 work', '6 agent·훅', '7 알림 훅과 상태 줄', '12 요약']);
+  const apt = 'env NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get';
+  const want = [`${apt} install -y tmux git curl python3 ca-certificates xz-utils`, `${apt} install -y btop`,
+    'install -d -o root -g root -m 0755 /srv/work-all',
+    'install -o root -g root -m 0644 <bundle>/tmux.conf /etc/tmux.conf', 'install -o root -g root -m 0755 <bundle>/work /usr/local/bin/work',
+    'mv -T /srv/work-all/.wa-tmp /srv/work-all/agent', 'mv -fT /srv/work-all/hook/.wa-tmp /srv/work-all/hook/toast-log.py',
+    'runuser -u kim -- sh -c umask 027 && cd "$1" && mkdir -p project outbox inbox screenshots && chmod 0750 project outbox inbox screenshots sh /home/kim',
+    'runuser -u kim -- env HOME=/home/kim bash /srv/work-all/hook/install-notify-hook.sh'];
+  let at = -1;
+  for (const w of want) {
+    const i = r.dry.indexOf(w);
+    assert.ok(i > at, `${w} after the one before:\n${r.dry.join('\n')}`);
+    at = i;
+  }
+  const dry = r.dry.join('\n');
+  for (const bad of ['groupadd', '/srv/share', 'install-admin', 'install-usage', 'sshd', 'wa-audit', 'useradd', 'usermod', 'passwd', 'systemctl', 'restorecon']) {
+    assert.ok(!dry.includes(bad), `${bad} is not part of the local profile:\n${dry}`);
+  }
+  assert.doesNotMatch(r.all, /systemd가 돌지 않습니다/, 'no systemd is the normal case here: no warning');
+  assert.match(r.out, /내 PC 전용\(로컬\) 설정을 마쳤습니다\. 계정: kim/);
+  assert.doesNotMatch(r.out, /work-all-Setup\.exe|install-audit/);
+});
+
+test('--local: --admin, --shared-login and --allow-password-login are refused, as are an unsafe or missing name and an account that does not exist', (t) => {
+  const s = setup(t);
+  const env = { FAKE_USERS: 'kim' };
+  for (const args of [['--local', 'kim', '--admin', 'x'], ['--admin', 'x', '--local', 'kim'], ['--local', 'kim', '--shared-login', 'a@b.c'],
+    ['--local', 'kim', '--allow-password-login'], ['--local', 'Kim'], ['--local', 'root'], ['--local', 'a;b'], ['--local'], ['--local', ''],
+    ['--local', 'nobody2']]) {
+    const r = s.run(args, env);
+    assert.strictEqual(r.code, 2, `${args.join(' ')}: ${r.all}`);
+    assert.match(r.err, /^!! /m, args.join(' '));
+    assert.deepStrictEqual(r.dry, [], args.join(' '));
+    assert.doesNotMatch(r.out, /\[1\/12\]/, args.join(' '));
+  }
+  assert.match(s.run(['--local', 'kim', '--admin', 'x'], env).err, /--admin과 함께 쓸 수 없습니다/);
+  assert.match(s.run(['--local', 'nobody2'], env).err, /nobody2이 없습니다/);
+  assert.match(s.run(['--help']).out, /--local <계정>/);
+});
+
+test('--local: --replace-tmux-conf and --force still apply', (t) => {
+  const s = setup(t, { os: 'ID=fedora\nVERSION_ID=41\nPRETTY_NAME="Fedora Linux 41"\n' });
+  const env = { FAKE_USERS: 'kim' };
+  assert.strictEqual(s.run(['--local', 'kim'], env).code, 1, 'an unsupported OS stops without --force');
+  const f = s.run(['--local', 'kim', '--force'], env);
+  assert.strictEqual(f.code, 0, f.all);
+  assert.ok(!f.dry.some((l) => /apt-get|dnf/.test(l)), f.out);
+  fs.writeFileSync(s.p('etc', 'os-release'), 'ID=ubuntu\nVERSION_ID="24.04"\n');
+  fs.writeFileSync(s.p('etc', 'tmux.conf'), 'my own\n');
+  const keep = s.run(['--local', 'kim'], { ...env, FAKE_PKGS: UBUNTU_PKGS });
+  assert.strictEqual(keep.code, 0, keep.all);
+  assert.match(keep.err, /직접 만든 파일/);
+  assert.ok(!keep.dry.some((l) => /\/etc\/tmux\.conf$/.test(l)), 'kept');
+  const rep = s.run(['--local', 'kim', '--replace-tmux-conf'], { ...env, FAKE_PKGS: UBUNTU_PKGS });
+  assert.ok(rep.dry.some((l) => /^cp -p \/etc\/tmux\.conf \/etc\/tmux\.conf\.bak-/.test(l)), rep.out);
+});
+
+test('--check --local <user>: only the local pieces; exit 1 until the hook of the account is in place', (t) => {
+  const s = setup(t);
+  const env = { FAKE_USERS: 'kim', FAKE_PKGS: UBUNTU_PKGS };
+  const bare = s.run(['--check', '--local', 'kim'], env);
+  assert.strictEqual(bare.code, 1, bare.all);
+  assert.match(bare.out, /없음 {2}kim의 toast-log\.py/);
+  assert.match(bare.out, /--local kim 로 채웁니다/);
+  assert.doesNotMatch(bare.out, /그룹|\/srv\/share|wa-account|sudoers|wa-usage|timer|SSH|SELinux/);
+  assert.deepStrictEqual(bare.dry, []);
+  const bad = s.run(['--check', '--local', 'kim', '--admin', 'x'], env);
+  assert.strictEqual(bad.code, 2);
+});
+
 test('Ubuntu 26.04 is supported: apt as on 24.04, no --force needed', (t) => {
   const s = setup(t, { os: 'ID=ubuntu\nVERSION_ID="26.04"\nPRETTY_NAME="Ubuntu 26.04.1 LTS"\n' });
   const r = s.run(['--admin', 'opsadm']);
@@ -591,4 +665,36 @@ test('server-bundle.sh: exactly the expected files under work-all-server/, modes
   assert.strictEqual(fs.readFileSync(path.join(x, 'work-all-server', 'VERSION'), 'utf8'), 'layout=1\nrelease=1.2.3\n');
   const help = spawnSync('bash', [path.join(x, 'work-all-server', 'bootstrap.sh'), '--help'], { encoding: 'utf8' });
   assert.strictEqual(help.status, 0, help.stderr);
+});
+
+// --- tools/server-bundle.sh --list / --dir (the app carries the same tree, tools/stage.sh) ---
+test('server-bundle.sh --list and --dir: the same tree as the tarball, for the app to carry; stage.sh uses it', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-bundle-dir-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const tool = path.join(__dirname, '..', 'tools', 'server-bundle.sh');
+  const env = { ...process.env, SOURCE_DATE_EPOCH: '1800000000' };
+  const ls = spawnSync('bash', [tool, '--list'], { encoding: 'utf8', env });
+  assert.strictEqual(ls.status, 0, ls.stderr);
+  const listed = ls.stdout.trim().split('\n');
+  for (const f of ['bootstrap.sh', 'tmux.conf', 'VERSION', 'work']) assert.ok(listed.includes(f), f);
+  assert.ok(listed.some((f) => f.startsWith('agent/')), 'agent/');
+  assert.ok(!listed.some((f) => f.includes('agent.site')), 'agent.site never ships');
+
+  const out = path.join(dir, 'server');
+  const r = spawnSync('bash', [tool, '--dir', out, '20261205010203'], { encoding: 'utf8', env });
+  assert.strictEqual(r.status, 0, r.stderr);
+  assert.strictEqual(fs.readFileSync(path.join(out, 'VERSION'), 'utf8'), 'layout=1\nrelease=20261205010203\n');
+  assert.strictEqual(fs.statSync(path.join(out, 'bootstrap.sh')).mode & 0o777, 0o755);
+  assert.strictEqual(fs.statSync(path.join(out, 'tmux.conf')).mode & 0o777, 0o644);
+  const walk = (d, p = '') => fs.readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(path.join(d, e.name), `${p}${e.name}/`) : [`${p}${e.name}`]));
+  assert.deepStrictEqual(walk(out).sort(), [...listed].sort());
+
+  // the tarball holds the same files
+  assert.strictEqual(spawnSync('bash', [tool, '1.2.3', path.join(dir, 'a')], { encoding: 'utf8', env }).status, 0);
+  const tarred = spawnSync('tar', ['tzf', path.join(dir, 'a', 'work-all-server.tar.gz')], { encoding: 'utf8' }).stdout
+    .trim().split('\n').filter((n) => !n.endsWith('/')).map((n) => n.replace(/^work-all-server\//, ''));
+  assert.deepStrictEqual(tarred.sort(), [...listed].sort());
+
+  const stage = fs.readFileSync(path.join(__dirname, '..', 'tools', 'stage.sh'), 'utf8');
+  assert.match(stage, /tools\/server-bundle\.sh --dir "\$STAGE\/server" "\$BUILD"/);
 });

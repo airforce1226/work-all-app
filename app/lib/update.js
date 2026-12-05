@@ -38,6 +38,7 @@ const manifestName = (tag) => (checkTag(tag) ? `manifest-${tag}.json` : 'manifes
 let defaultChannel = 'github';
 function useDefaultChannel(c) { defaultChannel = c === 'server' ? 'server' : 'github'; }
 function channelOf(profile, mode) {
+  if (remote.isLocal(profile)) return 'github'; // local mode: the work server is this PC's WSL distro
   const c = profile && profile.update && profile.update.channel;
   const picked = c === 'server' || c === 'github' ? c : defaultChannel;
   return mode === 'tmux' && picked === 'server' ? 'server' : 'github';
@@ -111,7 +112,8 @@ function parseManifest(text, tag = '') {
 // An aborted `signal` ends the ssh. A `sink` returning a promise pauses the output until it settles.
 function sshCat(sshPath, profile, command, { timeoutMs, sink, signal } = {}) {
   return new Promise((resolve, reject) => {
-    const p = spawn(sshPath, [...remote.sshArgs(profile, { tty: false }), command], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    const L = remote.launch(sshPath, profile, { tty: false });
+    const p = spawn(L.file, [...L.args, command], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     const chunks = [];
     let err = '';
     let timedOut = false;

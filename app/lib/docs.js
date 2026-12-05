@@ -20,7 +20,8 @@ function pathWord(p) {
 
 function run(sshPath, profile, command, input) {
   return new Promise((resolve, reject) => {
-    const p = spawn(sshPath, [...remote.sshArgs(profile, { tty: false }), command],
+    const L = remote.launch(sshPath, profile, { tty: false });
+    const p = spawn(L.file, [...L.args, command],
       { stdio: [input == null ? 'ignore' : 'pipe', 'pipe', 'pipe'], windowsHide: true });
     const out = [];
     let err = '';

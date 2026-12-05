@@ -40,6 +40,7 @@ function forPlatform(platform = process.platform, { env = process.env, home = os
     isWindows,
     isMac,
     toolPath,
+    wslPath: isWindows ? win('wsl.exe') : 'wsl',
     tarPath: isWindows ? win('tar.exe') : isMac ? '/usr/bin/tar' : 'tar',
     localShell,
     localShellArgs,

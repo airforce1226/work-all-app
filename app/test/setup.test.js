@@ -281,3 +281,19 @@ test('btop: no path by default, and the command tries the set path, PATH, then /
     'an old default path that is not there falls through to PATH');
   assert.strictEqual(remote.btopCommand("/x';y"), remote.btopCommand(''), 'an unsafe path is ignored');
 });
+
+test('loadProfile reads an own config whose only profile is a local one (no ssh block)', () => {
+  const own = path.join(dir, 'own-local', 'config.json');
+  const local = { name: 'local', kind: 'local', wsl: { distro: 'work-all', user: 'leejh' }, paths: {} };
+  config.saveOwn(own, [local], 'local', { ui: { mode: 'tmux' } });
+  const saved = process.env.WORK_ALL_DATA;
+  process.env.WORK_ALL_DATA = path.join(dir, 'no-launcher-here');
+  try {
+    const loaded = config.loadProfile([], own);
+    assert.strictEqual(loaded.file, own);
+    assert.deepStrictEqual(loaded.profile, local);
+    assert.strictEqual(loaded.cfg.ui.mode, 'tmux');
+  } finally {
+    if (saved === undefined) delete process.env.WORK_ALL_DATA; else process.env.WORK_ALL_DATA = saved;
+  }
+});

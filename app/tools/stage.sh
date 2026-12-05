@@ -28,6 +28,9 @@ ptytgz="lydell-$ptypkg-$PTY.tgz"
 rm -rf dist/stage
 mkdir -p "$STAGE/node_modules/@xterm" "$STAGE/node_modules/@lydell/$ptypkg"
 cp -r package.json boot.js main.js preload.js lib renderer assets i18n "$STAGE/"
+# The server bundle (bootstrap.sh, agent/, VERSION ...): the local setup runs it inside the work-all WSL distro.
+# One definition with the release tarball: tools/server-bundle.sh. VERSION's release is this build.
+bash tools/server-bundle.sh --dir "$STAGE/server" "$BUILD"
 # The site's deploy settings (lib/site.js: names, pipeline variables, project list) are not in git: embedded
 # from tools/site/deploy.json when the build host has it (the main checkout), else {} (a public build).
 mkdir -p "$STAGE/site"

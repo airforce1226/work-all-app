@@ -201,3 +201,62 @@ test('two names that differ only in their Unicode form upload once, the other is
   assert.deepStrictEqual(names.filter((n) => n === '자료/보고서.md'), ['자료/보고서.md'], 'one entry, not one overwriting the other');
   assert.deepStrictEqual(planned.skipped, ['자료/보고서.md']);
 });
+
+test('areaPrefixes lists the folders the files page can receive from, for ~ and /home/<user>', () => {
+  assert.deepStrictEqual(files.areaPrefixes(profile, 'tester'), [
+    ['~/outbox/', 'outbox'], ['/home/tester/outbox/', 'outbox'], ['~/inbox/', 'inbox'], ['/home/tester/inbox/', 'inbox'], ['/srv/share/', 'shared'],
+  ]);
+  const custom = { ssh: { user: 'u' }, files: { outbox: 'out/x', inbox: 'in', shared: '/data/share/' } };
+  assert.deepStrictEqual(files.areaPrefixes(custom, 'u').map((p) => p[0]), ['~/out/x/', '/home/u/out/x/', '~/in/', '/home/u/in/', '/data/share/']);
+});
+
+test('areaPrefixes and areaFileOf in local mode: the home folders only (no shared folder there)', () => {
+  const local = { name: 'local', kind: 'local', wsl: { distro: 'work-all', user: 'leejh' }, paths: {} };
+  assert.deepStrictEqual(files.areaPrefixes(local, 'leejh'), [
+    ['~/outbox/', 'outbox'], ['/home/leejh/outbox/', 'outbox'], ['~/inbox/', 'inbox'], ['/home/leejh/inbox/', 'inbox'],
+  ]);
+  assert.deepStrictEqual(files.areaFileOf(local, 'leejh', '/home/leejh/outbox/a.md'), { area: 'outbox', name: 'a.md' });
+  assert.strictEqual(files.areaFileOf(local, 'leejh', '/srv/share/a.md'), null);
+});
+
+test('areaFileOf maps a path in a file area to { area, name } and refuses everything else', () => {
+  const of = (p) => files.areaFileOf(profile, 'tester', p);
+  assert.deepStrictEqual(of('~/outbox/보고서-20261205.docx'), { area: 'outbox', name: '보고서-20261205.docx' });
+  assert.deepStrictEqual(of('/home/tester/outbox/a (1).md'), { area: 'outbox', name: 'a (1).md' });
+  assert.deepStrictEqual(of('~/inbox/x.png'), { area: 'inbox', name: 'x.png' });
+  assert.deepStrictEqual(of('/home/tester/inbox/x.png'), { area: 'inbox', name: 'x.png' });
+  assert.deepStrictEqual(of('/srv/share/team.xlsx'), { area: 'shared', name: 'team.xlsx' });
+  assert.strictEqual(of('/home/other/outbox/x.md'), null); // another user's home
+  assert.strictEqual(of('~/outbox/sub/x.md'), null); // nested
+  assert.strictEqual(of('~/outbox/../.ssh/id'), null);
+  assert.strictEqual(of('~/outbox/..'), null);
+  assert.strictEqual(of('~/outbox/.'), null);
+  assert.strictEqual(of('~/outbox/'), null);
+  assert.strictEqual(of('~/outbox2/x.md'), null);
+  assert.strictEqual(of('/srv/share/../etc/passwd'), null);
+  assert.strictEqual(of('/etc/passwd'), null);
+  assert.strictEqual(of('~/outbox/a\0b'), null);
+  assert.strictEqual(of(42), null);
+  assert.strictEqual(of('~/outbox/' + 'x'.repeat(5000)), null);
+});
+
+test('pickLocal reuses an identical local copy, never overwrites a different one', () => {
+  const entry = { name: 'a.docx', size: 10, mtime: 1_700_000_000_000 };
+  const stats = { 'a.docx': { size: 10, mtimeMs: 1_700_000_001_500 }, 'a (2).docx': { size: 11, mtimeMs: 1 } };
+  const pick = (names, st) => files.pickLocal(entry, names, (n) => st[n] || null);
+  assert.deepStrictEqual(pick([], {}), { name: 'a.docx', fresh: true }); // nothing local: receive under the plain name
+  assert.deepStrictEqual(pick(['a.docx'], stats), { name: 'a.docx', fresh: false }); // same size, mtime within 2 s
+  assert.deepStrictEqual(pick(['a.docx'], { 'a.docx': { size: 10, mtimeMs: 1_700_000_005_000 } }), { name: 'a (2).docx', fresh: true }); // other mtime
+  assert.deepStrictEqual(pick(['a.docx'], { 'a.docx': { size: 9, mtimeMs: entry.mtime } }), { name: 'a (2).docx', fresh: true }); // other size
+  assert.deepStrictEqual(pick(['a.docx', 'a (2).docx'], { 'a.docx': { size: 9, mtimeMs: 1 }, 'a (2).docx': { size: 10, mtimeMs: entry.mtime } }), { name: 'a (2).docx', fresh: false }); // an earlier copy
+  assert.deepStrictEqual(pick(['a.docx', 'a (2).docx'], { 'a.docx': { size: 9, mtimeMs: 1 }, 'a (2).docx': { size: 11, mtimeMs: 1 } }), { name: 'a (3).docx', fresh: true });
+  assert.deepStrictEqual(files.pickLocal({ ...entry, name: 'con.md' }, [], () => null), { name: '_con.md', fresh: true }); // Windows name
+  assert.deepStrictEqual(pick(['A.DOCX'], { 'A.DOCX': { size: 9, mtimeMs: 1 } }), { name: 'a (2).docx', fresh: true }); // case-insensitive local folder
+});
+
+test('opensDirectly is false for file types the OS would run, true for documents', () => {
+  for (const n of ['a.exe', 'A.BAT', 'x.cmd', 'x.com', 'x.lnk', 'x.ps1', 'x.psm1', 'x.vbs', 'x.vbe', 'x.js', 'x.jse', 'x.wsf', 'x.wsh', 'x.hta', 'x.msi', 'x.msp', 'x.scr', 'x.cpl', 'x.jar', 'x.url', 'x.reg', 'x.pif', 'x.appref-ms', 'report.docx.exe', 'x.exe.', 'x.exe ', 'x.Exe']) {
+    assert.strictEqual(files.opensDirectly(n), false, n);
+  }
+  for (const n of ['보고서.docx', 'a.pdf', 'a.md', 'a.xlsx', 'a.png', 'noext', 'exe', 'a.exe.txt', 'a.json']) assert.strictEqual(files.opensDirectly(n), true, n);
+});

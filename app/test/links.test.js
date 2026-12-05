@@ -204,3 +204,45 @@ test("'!' commands: every row of a wrapped command comes with its own columns, s
   assert.strictEqual(got[0].rows[1].a, 2);
   assert.ok(got[0].rows[1].b < 30, 'the second row ends where its text ends, not at the pane edge');
 });
+
+// --- server file paths ------------------------------------------------------------------------------------
+const { findAreaPaths } = require('../renderer/links');
+const PFX = ['~/outbox/', '/home/u/outbox/', '~/inbox/', '/home/u/inbox/', '/srv/share/'];
+const paths = (text, prefixes = PFX) => findAreaPaths(text, prefixes).map((p) => p.url);
+
+test('a file path in an area folder is found, Korean names and punctuation inside the name included', () => {
+  assert.deepStrictEqual(paths('  - ~/outbox/sso-ldap-보안조치-완료보고서-20261205.docx'), ['~/outbox/sso-ldap-보안조치-완료보고서-20261205.docx']);
+  assert.deepStrictEqual(paths('see /home/u/inbox/a (1).md'), ['/home/u/inbox/a']);
+  assert.deepStrictEqual(paths('x /srv/share/보고서(최종).xlsx y'), ['/srv/share/보고서(최종).xlsx']);
+  assert.deepStrictEqual(findAreaPaths('x ~/outbox/a.md y', PFX).map(({ start, end }) => [start, end]), [[2, 15]]);
+});
+
+test('trailing punctuation, unbalanced brackets and CJK punctuation are not part of the name', () => {
+  assert.deepStrictEqual(paths('저장: ~/outbox/a.docx.'), ['~/outbox/a.docx']);
+  assert.deepStrictEqual(paths('(~/outbox/a.docx)'), ['~/outbox/a.docx']);
+  assert.deepStrictEqual(paths('[~/outbox/a.docx], ~/inbox/b.md;'), ['~/outbox/a.docx', '~/inbox/b.md']);
+  assert.deepStrictEqual(paths('「~/outbox/보고서.docx」에 있습니다'), ['~/outbox/보고서.docx']);
+  assert.deepStrictEqual(paths('`~/outbox/a.md` and "~/outbox/b.md" and \'~/outbox/c.md\''), ['~/outbox/a.md', '~/outbox/b.md', '~/outbox/c.md']);
+  assert.deepStrictEqual(paths('~/outbox/a.md: 만들었습니다'), ['~/outbox/a.md']);
+});
+
+test('paths outside the areas, nested ones, folders and look-alikes are ignored', () => {
+  assert.deepStrictEqual(paths('~/outbox/sub/a.md'), []);
+  assert.deepStrictEqual(paths('~/outbox/ and ~/outbox'), []);
+  assert.deepStrictEqual(paths('~/project/x/a.md /etc/passwd /home/other/outbox/a.md'), []);
+  assert.deepStrictEqual(paths('https://h.io/home/u/outbox/a.md'), []);
+  assert.deepStrictEqual(paths('x~/outbox/a.md a/srv/share/b.md'), []);
+  assert.deepStrictEqual(paths('~/outbox/.. ~/outbox/.'), []);
+  assert.deepStrictEqual(paths('~/outbox/a.md', []), []);
+});
+
+test('a file path broken over tmux rows is joined, the range spans both rows', () => {
+  const kind = { prefixes: PFX };
+  // a row that does not reach the last column does not join
+  assert.deepStrictEqual(findLinks(rows(['see ~/outbox/보고서-', '최종.docx ok']), 20, 0, kind).map((l) => l.url), ['~/outbox/보고서-']);
+  const two = findLinks(rows(['x ~/outbox/aaaaaaa', 'bbbb.docx ok']), 18, 0, kind);
+  assert.strictEqual(two.length, 1);
+  assert.strictEqual(two[0].url, '~/outbox/aaaaaaabbbb.docx');
+  assert.deepStrictEqual(two[0].range, { start: { x: 3, y: 1 }, end: { x: 9, y: 2 } });
+  assert.deepStrictEqual(linksAround((i) => rows(['x ~/outbox/aaaaaaa', 'bbbb.docx ok'])[i] || null, 1, 18, kind).map((l) => l.url), ['~/outbox/aaaaaaabbbb.docx']);
+});

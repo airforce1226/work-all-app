@@ -169,6 +169,7 @@ function startHub() {
   // then its hub; without any the hub closes at once as before.
   if (hub && logins.size) { const old = hub; old.removeAllListeners(); endAllLogins(old).finally(() => old.close()); } else if (hub) hub.close();
   hub = null;
+  localKeeper = null;
   loadError = null;
   setupMode = false;
   last = { tree: null, status: null };
@@ -184,7 +185,7 @@ function startHub() {
     const loaded = loadProfile(process.argv, ownConfigPath());
     configFile = loaded.file;
     loadedCfg = loaded.cfg;
-    hub = new Hub(loaded.profile, { sshPath: sshPath(), autoCompact: ((loadedCfg && loadedCfg.ui) || {}).autoCompact,
+    hub = new Hub(loaded.profile, { sshPath: sshPath(), wslPath: wslPath(), autoCompact: ((loadedCfg && loadedCfg.ui) || {}).autoCompact,
       server: userMode() === 'tmux' }); // throws on an invalid host/user/port
   } catch (err) {
     if (err instanceof SetupNeeded) setupMode = true;
@@ -193,12 +194,20 @@ function startHub() {
     return;
   }
   agentChatKeepRuns(); // a save of the same account keeps its 대화형 runs
-  hub.on('tree', (tree) => { last.tree = tree; send('wa:tree', tree); if (phone) phone.changed(); });
+  const h = hub;
+  localKeeper = isLocalHub(h) && userMode() === 'tmux' ? newLocalKeeper(h) : null;
+  hub.on('tree', (tree) => {
+    last.tree = tree;
+    send('wa:tree', tree);
+    if (phone) phone.changed();
+    if (localKeeper && hub === h) localKeeper.tree(require('./lib/wslkeeper').sessionsOf(tree)); // local mode: WSL stays up while sessions exist
+  });
   hub.on('status', (s) => {
     last.status = s;
     send('wa:status', s);
     if (s.ok) probeDocker(hub);
     if (s.ok && assist.first !== hub) { assist.first = hub; setTimeout(runAssistant, 3000); } // 비서: the first read, once per connection
+    if (s.ok && isLocalHub(h) && hub === h) localRebootstrap(h).catch((err) => log(`local bootstrap: ${err.message}`));
     if (!s.ok && s.error === 'nokey') repairKey(hub.profile); // the next poll connects with the key
   });
   // btop lives in its own window; everything else in the main one.
@@ -365,7 +374,7 @@ function createWindow() {
     if (splash) splash.destroy();
   };
   win.once('ready-to-show', () => {
-    splashSay(setupMode ? '처음 설정 화면을 여는 중입니다' : hub && userMode() === 'tmux' ? `서버에 연결하는 중입니다 (${hub.profile.ssh.host})` : '화면을 준비하는 중입니다');
+    splashSay(setupMode ? '처음 설정 화면을 여는 중입니다' : hub && userMode() === 'tmux' ? `서버에 연결하는 중입니다 (${require('./lib/remote').hostLabel(hub.profile)})` : '화면을 준비하는 중입니다');
     setTimeout(() => revealMain(), 20000);
   });
   win.on('focus', () => hub && hub.setFocused(true));
@@ -488,10 +497,10 @@ ipcMain.handle('wa:init', () => {
   if (loadError) return { error: loadError };
   const p = hub.profile;
   return {
-    profile: p.name, host: p.ssh.user ? `${p.ssh.user}@${p.ssh.host}` : p.ssh.host, configFile, build: build.build, ui: (loadedCfg && loadedCfg.ui) || {},
+    profile: p.name, host: require('./lib/remote').isLocal(p) ? require('./lib/remote').hostLabel(p) : p.ssh.user ? `${p.ssh.user}@${p.ssh.host}` : p.ssh.host, configFile, build: build.build, ui: (loadedCfg && loadedCfg.ui) || {},
     folders: (() => { const f = require('./lib/files'); try { return f.folders(p); } catch { return { ...f.DEFAULTS, shared: f.SHARED_DEFAULT }; } })(),
     tools: enabledTools(), colors: p.colors || {}, tree: last.tree, status: last.status,
-    deployShown: deployShown(), edition: pub.edition,
+    deployShown: deployShown(), edition: pub.edition, local: require('./lib/remote').isLocal(p),
   };
 });
 // The SSH-session user's PC must never run tmux on the server, whatever the page asks.
@@ -632,6 +641,7 @@ function formProfile(form) {
 ipcMain.handle('wa:reset-setup', () => {
   if (hub) hub.close();
   hub = null;
+  localKeeper = null;
   if (agentRuns) agentRuns.stopAll();
   forgetDeployConnection();
   loadError = null;
@@ -646,7 +656,8 @@ ipcMain.handle('wa:reset-setup', () => {
 // the update check and the connection register it again with that password.
 
 const credFile = () => path.join(app.getPath('userData'), 'credentials.json');
-const credKey = (p) => `${p.ssh.user}@${p.ssh.host}:${Number(p.ssh.port) || 22}`;
+// A local profile keeps no password here (no ssh): its key matches nothing stored.
+const credKey = (p) => (require('./lib/remote').isLocal(p) ? `local:${require('./lib/remote').userOf(p)}` : `${p.ssh.user}@${p.ssh.host}:${Number(p.ssh.port) || 22}`);
 
 function storedPassword(p) {
   const enc = (readJsonFile(credFile()) || {})[credKey(p)];
@@ -747,6 +758,233 @@ ipcMain.handle('wa:setup-test', async (_e, form) => {
   return r;
 });
 
+// --- local mode: the work-all WSL 2 distro on this PC is the work server (lib/localsetup.js, lib/wslkeeper.js) ---
+// Offered on Windows in the public build only (a company build keeps its server), never in 처음 화면 시험: the
+// distro is the PC's own, not that test's. WA_WSL (tests) stands in for wsl.exe, as WA_SSH does for ssh.
+const wslPath = () => process.env.WA_WSL || platform.wslPath;
+const localAvailable = () => platform.isWindows && edition().edition !== 'internal' && !firstRunTest;
+const isLocalHub = (h = hub) => !!h && require('./lib/remote').isLocal(h.profile);
+// Features that need a real server (accounts, passwords, the team's shared pieces) refuse a local profile.
+function notLocal() { if (isLocalHub()) throw new Error('로컬 모드에서는 쓰지 않는 기능입니다'); }
+function localProfile() {
+  if (!isLocalHub()) throw new Error('로컬 모드가 아닙니다');
+  return hub.profile;
+}
+const localStateFile = () => path.join(app.getPath('userData'), 'local-setup.json');
+const runProgram = (file, args, opts) => require('./lib/localsetup').makeRun(require('child_process').spawn)(file, args, opts);
+// One UAC prompt for `file args` (wsl --install): PowerShell's Start-Process -Verb RunAs waits and passes the exit code.
+function elevate(file, args) {
+  return runProgram(sysPath('WindowsPowerShell', 'v1.0', 'powershell.exe'),
+    ['-NoProfile', '-NonInteractive', '-Command', require('./lib/localsetup').elevateScript(file, args)], { timeoutMs: 30 * 60 * 1000 })
+    .then((r) => ({ code: r.code }));
+}
+let localSetupObj = null;
+function localSetup() {
+  if (localSetupObj) return localSetupObj;
+  const L = require('./lib/localsetup');
+  let windowsUser = '';
+  try { windowsUser = os.userInfo().username; } catch { /* the Linux user falls back to work */ }
+  const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+  localSetupObj = new L.LocalSetup({
+    run: runProgram, elevate, stateFile: localStateFile(),
+    // this build's own copy (an update's build runs from its own folder, not the installer's resources\app)
+    bundleDir: L.serverBundleDir(__dirname),
+    wslconfigPath: path.join(os.homedir(), '.wslconfig'), windowsUser,
+    windowsBuild: Number(String(os.release()).split('.')[2]) || 0, arch: L.windowsArch(process.arch, process.env),
+    location: path.join(localAppData, 'work-all', 'wsl'), wslPath: wslPath(), log,
+  });
+  return localSetupObj;
+}
+const oneLine = (t) => String(t || '').replace(/\s+/g, ' ').trim().slice(0, 300);
+const localStepLog = (s) => `local setup: ${s.step}${s.needs ? ` needs ${s.needs}` : ''}${s.error ? ` error ${s.error.code}${s.error.detail ? `: ${oneLine(s.error.detail)}` : ''}` : ''}`;
+
+// -> LocalSetup.status() + available (the first-run choice shows) + user (the Linux account the setup makes) + vscode
+// (VS Code's code.cmd was found).
+ipcMain.handle('wa:local-status', (e) => {
+  fromMain(e);
+  const available = localAvailable();
+  const L = localSetup();
+  return { ...L.status(), available, user: L.state.user, vscode: available && !!require('./lib/wsl').findVscode() };
+});
+
+// The next setup steps, until one needs the person (password, admin, reboot), fails, or all are done. Done: the
+// local profile becomes this PC's config and the app connects to it (as wa:setup-save). The password goes to
+// chpasswd only: never kept, logged or sent back.
+let localRunning = null;
+ipcMain.handle('wa:local-next', (e, arg) => {
+  fromMain(e);
+  if (!localAvailable()) throw new Error('이 PC에서는 로컬 모드를 쓸 수 없습니다');
+  if (!setupMode) throw new Error('not in setup');
+  if (localRunning) return localRunning; // one run at a time; a second click waits for the same one
+  const password = arg && typeof arg.password === 'string' ? arg.password : undefined;
+  localRunning = (async () => {
+    const s = await localSetup().next({ password });
+    log(localStepLog(s));
+    if (s.step === 'done' && s.profile) {
+      require('./lib/config').saveOwn(ownConfigPath(), [s.profile], 'local', { ui: { mode: 'tmux' } });
+      log(`local mode set up: ${s.profile.wsl.distro} as ${s.profile.wsl.user}`);
+      finishSetup();
+    }
+    return { ...s, available: true };
+  })().finally(() => { localRunning = null; });
+  return localRunning;
+});
+
+// 로컬 에이전트 멈추기: the distro's tmux server ends (and every agent in it); the keeper sees no session and ends by
+// itself, so WSL may idle-stop the distro.
+ipcMain.handle('wa:local-stop', async (e) => {
+  fromMain(e);
+  localProfile();
+  const L = hub.launch(false);
+  const r = await runProgram(L.file, [...L.args, 'tmux kill-server 2>/dev/null; true'], { timeoutMs: 60 * 1000 });
+  log(`local stop: tmux kill-server (exit ${r.code})`);
+  return { ok: r.code === 0 };
+});
+
+// 로컬 Linux 지우기 (asked in the page first): wsl --unregister work-all, then the setup state and the local profile
+// go. With no other profile left the app is back at the first-run screen (as wa:reset-setup); with one, it connects
+// to that. Never touches the person's other distros.
+ipcMain.handle('wa:local-remove', async (e) => {
+  fromMain(e);
+  if (!localAvailable()) throw new Error('이 PC에서는 로컬 모드를 쓸 수 없습니다');
+  // Only a distro this app set up: local mode is on, or the setup screen has a setup in progress. A work-all distro
+  // the person made themselves (server mode, no local state) is never removed.
+  const wasLocal = isLocalHub();
+  if (!wasLocal && !(setupMode && fs.existsSync(localStateFile()))) throw new Error('로컬 모드가 아닙니다');
+  const W = require('./lib/wsl');
+  const L = require('./lib/localsetup');
+  if (wasLocal) { // its control channel would only reconnect against a distro going away
+    hub.close();
+    hub = null;
+    localKeeper = null;
+  }
+  const textOf = (x) => [W.decodeWslOutput(x.out), W.decodeWslOutput(x.err)].filter(Boolean).join('\n');
+  const r = await runProgram(wslPath(), ['--unregister', W.DISTRO], { timeoutMs: 5 * 60 * 1000 });
+  const text = textOf(r);
+  if (r.code !== 0 && W.errorOf(text) !== 'notfound') {
+    log(`local remove: wsl --unregister failed (exit ${r.code}): ${oneLine(text)}`);
+    // 처음부터 다시 before the distro step (WSL not running yet): there is nothing to unregister, and the setup state
+    // is reset all the same. A distro that is still listed (or may be) keeps the error.
+    const l = await runProgram(wslPath(), ['-l', '-q'], { timeoutMs: 60 * 1000 });
+    if (!L.distroGone({ list: { code: l.code, text: textOf(l) }, step: wasLocal ? 'done' : localSetup().state.step })) {
+      const code = W.errorOf(text) || 'failed';
+      if (wasLocal) startHub(); // still there: connect to it again
+      return { ok: false, error: { code, message: L.MESSAGES[code] || L.MESSAGES.failed, detail: text.split('\n').slice(-10).join('\n') } };
+    }
+    log(`local remove: ${W.DISTRO} is not there (wsl -l -q exit ${l.code}), setup state reset`);
+  } else log(`local remove: ${W.DISTRO} unregistered`);
+  fs.rmSync(localStateFile(), { force: true });
+  localSetupObj = null;
+  const own = readJsonFile(ownConfigPath());
+  const all = own && Array.isArray(own.profiles) ? own.profiles : [];
+  const rest = all.filter((p) => !(p && require('./lib/remote').isLocal(p)));
+  const removed = rest.length !== all.length;
+  if (removed && rest.length) {
+    const def = rest.some((p) => p && p.name === own.defaultProfile) ? own.defaultProfile : rest[0].name;
+    require('./lib/config').saveOwn(ownConfigPath(), rest, def, { autoUpdate: own.autoUpdate, ui: own.ui });
+    finishSetup();
+  } else if (removed || setupMode || wasLocal) {
+    if (removed) fs.rmSync(ownConfigPath(), { force: true });
+    if (hub) hub.close();
+    hub = null;
+    localKeeper = null;
+    if (agentRuns) agentRuns.stopAll();
+    stopChat();
+    forgetDeployConnection();
+    loadError = null;
+    setupMode = true;
+    if (win) win.reload();
+  }
+  return { ok: true };
+});
+
+// 탐색기에서 열기: a folder of the distro as \\wsl.localhost\work-all\... (the account's home or /mnt/<drive>).
+ipcMain.handle('wa:open-in-explorer', async (e, linuxPath) => {
+  fromMain(e);
+  const p = localProfile();
+  const W = require('./lib/wsl');
+  if (p.wsl.distro !== W.DISTRO) throw new Error('열 수 없는 경로입니다');
+  const dir = W.checkLinuxPath(linuxPath, p.wsl.user);
+  // folders only: Explorer on a file would run its default program (an .exe, .bat or .lnk an agent wrote)
+  if (!W.parseDirCheck((await hub.control.run(W.dirCheckScript(dir), 15000)).out)) throw new Error('열 수 없는 경로입니다');
+  // A folder that resolves into a Windows drive (Windows 폴더 추가's link, /mnt/...) opens as that Windows folder.
+  const real = W.parseRealPath((await hub.control.run(W.realPathScript(dir), 15000)).out);
+  const err = await shell.openPath((real && W.wslToWindowsPath(real)) || W.explorerPath(dir));
+  return err ? { ok: false, reason: err } : { ok: true };
+});
+
+// VS Code에서 열기: code --remote wsl+work-all <path>, through the person's own code.cmd (cmd.exe runs a .cmd).
+ipcMain.handle('wa:open-in-vscode', (e, linuxPath) => {
+  fromMain(e);
+  const p = localProfile();
+  const W = require('./lib/wsl');
+  if (p.wsl.distro !== W.DISTRO) throw new Error('열 수 없는 경로입니다');
+  const dir = W.checkLinuxPath(linuxPath, p.wsl.user);
+  const code = platform.isWindows ? W.findVscode() : null;
+  if (!code) return { ok: false, reason: 'VS Code를 찾지 못했습니다. VS Code를 설치한 뒤 다시 시도하세요' };
+  const c = require('child_process').spawn(sysPath('cmd.exe'), W.vscodeArgs(code, dir),
+    { windowsVerbatimArguments: true, windowsHide: true, detached: true, stdio: 'ignore' });
+  c.on('error', (err) => log(`open in VS Code: ${err.message}`));
+  c.unref();
+  return { ok: true };
+});
+
+// Windows 폴더 추가: a folder the person picks on this PC's drives, linked as ~/project/<name> (ln -s through the
+// control channel), so it shows as a project. The tree lists such a link under its own path (remote.projectsScript
+// links), so the Windows path may hold Hangul, spaces and quotes; only the link's name keeps the project-name rules.
+ipcMain.handle('wa:local-add-folder', async (e) => {
+  fromMain(e);
+  const p = localProfile();
+  const W = require('./lib/wsl');
+  const remote = require('./lib/remote');
+  const r = await dialog.showOpenDialog(win, { title: T('프로젝트로 쓸 Windows 폴더 고르기'), properties: ['openDirectory'] });
+  if (r.canceled || !r.filePaths || !r.filePaths[0]) return { ok: false, canceled: true };
+  const target = W.windowsToWslPath(r.filePaths[0]);
+  if (!target) throw new Error('드라이브(C: 등) 안의 폴더만 추가할 수 있습니다');
+  const name = W.linkFolderName(target);
+  if (!remote.isProjectName(name)) throw new Error('폴더를 추가하지 못했습니다: ' + name);
+  if ((hub.tree || []).some((x) => x.key === name || x.session === name)) throw new Error(`같은 이름의 프로젝트가 이미 있습니다: ${name}`);
+  const out = (await hub.control.run(W.linkScript(target, name), 15000)).out;
+  if (/WA_ERR=exists/.test(out)) throw new Error(`같은 이름의 프로젝트가 이미 있습니다: ${name}`);
+  if (/WA_ERR=missing/.test(out)) throw new Error('고른 폴더를 Linux에서 찾지 못했습니다');
+  if (!/^WA_LINK=ok\r?$/m.test(out)) throw new Error('폴더를 추가하지 못했습니다: ' + oneLine(out));
+  log(`local: linked a Windows folder as ~/project/${name}`);
+  await hub.refresh({ scan: true }).catch(() => {});
+  return { ok: true, name };
+});
+
+// The keeper (lib/wslkeeper.js) of a local hub: checked as sessions appear in its trees, started when none runs.
+let localKeeper = null;
+function localKeeperEnsure(h, timeoutMs = 15000) {
+  const K = require('./lib/wslkeeper');
+  const { distro, user } = h.profile.wsl;
+  return K.ensure({ run: (script) => h.control.run(script, timeoutMs), wslPath: wslPath(), distro, user })
+    .then((r) => { if (r === 'started') log(`local keeper started for ${distro}`); return r; });
+}
+function newLocalKeeper(h) {
+  return new (require('./lib/wslkeeper').Keeper)(() => localKeeperEnsure(h));
+}
+
+// After an app update: the bundled server (this build's server/VERSION) against the distro's /srv/work-all/VERSION;
+// a different one runs the bootstrap step again in the background, once per app run.
+let localBootstrapAsked = false;
+async function localRebootstrap(h) {
+  if (localBootstrapAsked) return;
+  localBootstrapAsked = true;
+  const L = require('./lib/localsetup');
+  const bundled = L.bundleVersion(L.serverBundleDir(__dirname));
+  if (!bundled) return; // a dev checkout carries no bundle
+  let installed;
+  try { installed = L.versionOf((await h.control.run(L.INSTALLED_VERSION_SCRIPT, 15000)).out); } catch (err) {
+    log(`local bootstrap: /srv/work-all/VERSION not read: ${err.message}`);
+    return;
+  }
+  if (!L.needsRebootstrap(installed, bundled)) return;
+  log(`local bootstrap ${installed || 'none'} -> ${bundled}`);
+  const r = await localSetup().rebootstrap({ user: h.profile.wsl.user });
+  log(r.ok ? `local bootstrap ${bundled} done` : `local bootstrap failed: ${r.error.code}${r.error.detail ? `: ${oneLine(r.error.detail)}` : ''}`);
+}
+
 // --- a server account's password changed over ssh (lib/passwd.js) ---------------------------------------
 // target: { kind: 'form', form } (the connection form, before it is saved) or { kind: 'main' } (the work
 // server now connected). mode 'expired': the
@@ -756,7 +994,7 @@ ipcMain.handle('wa:setup-test', async (_e, form) => {
 function passwordTarget(target) {
   const t = target || {};
   if (t.kind === 'form') return pinned(formProfile(t.form));
-  if (t.kind === 'main' && hub) { tmuxOnly(); return hub.profile; }
+  if (t.kind === 'main' && hub) { tmuxOnly(); notLocal(); return hub.profile; }
   throw new Error('비밀번호를 바꿀 서버를 알 수 없습니다');
 }
 ipcMain.handle('wa:password-change', async (_e, target, current, next, mode) => {
@@ -1111,7 +1349,7 @@ const gateFiles = (ed) => [require('./lib/edition').gateKeyFile(ed, app.getPath(
 // or an external build, keeps p as it is. Never saved: the profile keeps the user's known_hosts.
 function pinned(p) {
   const ed = edition();
-  if (ed.edition !== 'internal' || p.ssh.host !== ed.server.host || (Number(p.ssh.port) || 22) !== ed.server.port) return p;
+  if (ed.edition !== 'internal' || !p.ssh || p.ssh.host !== ed.server.host || (Number(p.ssh.port) || 22) !== ed.server.port) return p;
   const c = JSON.parse(JSON.stringify(p));
   c.ssh.knownHostsFile = gateFiles(ed)[1];
   return c;
@@ -1121,7 +1359,7 @@ function pinned(p) {
 // that server yet, so the later connections (accept-new) can no longer take a stranger's key first.
 function rememberHostKeys(p) {
   const ed = edition();
-  if (!p.ssh.knownHostsFile || ed.edition !== 'internal') return;
+  if (!p.ssh || !p.ssh.knownHostsFile || ed.edition !== 'internal') return;
   const file = path.join(os.homedir(), '.ssh', 'known_hosts');
   const host = ed.server.port === 22 ? ed.server.host : `[${ed.server.host}]:${ed.server.port}`;
   try {
@@ -1207,6 +1445,7 @@ function queueTransfer(kind, label, fn) {
 // outer: a signal of the caller's own (the phone's cancel or its link going away) that also stops the transfer.
 async function uploadPaths(paths, force, target, outer) {
   tmuxOnly();
+  if (target === 'shared') notLocal(); // local mode: shared-folder
   const list = (Array.isArray(paths) ? paths : []).map(String).filter((p) => path.isAbsolute(p));
   if (!list.length) throw new Error('보낼 파일이 없습니다');
   const files = require('./lib/files');
@@ -1254,7 +1493,10 @@ ipcMain.handle('wa:pick-upload', async (_e, folders) => {
   return r.canceled ? [] : r.filePaths;
 });
 
-const areaOf = (a) => (require('./lib/files').AREAS.includes(a) ? a : 'outbox');
+const areaOf = (a) => {
+  if (a === 'shared') notLocal(); // local mode: shared-folder
+  return require('./lib/files').AREAS.includes(a) ? a : 'outbox';
+};
 
 ipcMain.handle('wa:outbox-list', async (_e, area) => tmuxOnly() || ({
   files: await require('./lib/files').listOutbox(sshPath(), hub.profile, areaOf(area)), dir: receiveDir(),
@@ -1308,6 +1550,50 @@ ipcMain.handle('wa:outbox-get', async (_e, names, overwrite, areaArg) => {
     if (got.length) shell.showItemInFolder(got[0]);
     return { dir, received: todo.length - failed.length, failed, skipped: list.length - todo.length };
   });
+});
+
+// Ctrl+click on a server file path in a terminal (renderer/links.js): the folder prefixes whose paths are links ...
+ipcMain.handle('wa:file-areas', (e) => {
+  fromMain(e);
+  if (userMode() !== 'tmux' || !hub || !hub.profile) return { prefixes: [] };
+  try { return { prefixes: require('./lib/files').areaPrefixes(hub.profile, require('./lib/remote').userOf(hub.profile)).map((x) => x[0]) }; } catch { return { prefixes: [] }; }
+});
+
+// ... and the click: receives the file like "서버에서 받기" (same folder, same transfer queue) and opens it.
+// Only a file directly in a file area; an identical copy already in the receive folder is opened as it is, a
+// different one is never overwritten (name (2).ext).
+ipcMain.handle('wa:receive-open', async (e, p) => {
+  fromMain(e);
+  tmuxOnly();
+  const files = require('./lib/files');
+  if (!hub || !hub.profile) return { ok: false, reason: '서버에 아직 연결되지 않았습니다' };
+  const hit = typeof p === 'string' && p.length <= 4096 ? files.areaFileOf(hub.profile, require('./lib/remote').userOf(hub.profile), p) : null;
+  if (!hit) return { ok: false, reason: '받을 수 있는 서버 폴더의 파일이 아닙니다' };
+  const entry = (await files.listOutbox(sshPath(), hub.profile, hit.area)).find((f) => f.name === hit.name);
+  if (!entry) return { ok: false, reason: '서버에 그 파일이 없습니다' };
+  if (entry.dir) return { ok: false, reason: '폴더는 열 수 없습니다' };
+  const dir = receiveDir();
+  fs.mkdirSync(dir, { recursive: true });
+  // The local name is picked inside the queued job: downloads run one at a time, so a second click on the same
+  // path (or one made while another transfer waits) finds the copy the first one received and only opens it.
+  const got = await queueTransfer('download', entry.name, async (signal, progress) => {
+    const pick = files.pickLocal(entry, fs.readdirSync(dir), (n) => { try { const st = fs.statSync(path.join(dir, n)); return st.isFile() ? { size: st.size, mtimeMs: st.mtimeMs } : null; } catch { return null; } });
+    const to = path.join(dir, pick.name);
+    if (pick.fresh) {
+      let done = 0;
+      await files.downloadOne(sshPath(), hub.profile, entry, to, { area: hit.area, signal, onBytes: (n) => { done += n; progress(done, entry.size); } });
+      log(`receive-open: ${hit.area}/${entry.name} to ${dir}`);
+    }
+    return { target: to, downloaded: pick.fresh };
+  });
+  // Documents open with their default app; what the OS would run or install is only shown in its folder.
+  if (!files.opensDirectly(path.basename(got.target))) {
+    shell.showItemInFolder(got.target);
+    return { ok: false, reason: '그 형식은 받은 폴더에서 직접 여세요', path: got.target };
+  }
+  const err = await shell.openPath(got.target);
+  if (err) { shell.showItemInFolder(got.target); return { ok: false, reason: `열지 못했습니다: ${err}`, path: got.target }; }
+  return { ok: true, path: got.target, downloaded: got.downloaded };
 });
 
 ipcMain.handle('wa:outbox-delete', async (_e, names, area) => {
@@ -2124,8 +2410,11 @@ ipcMain.handle('wa:settings-save', async (_e, v) => {
     if (s && !remote.isSafeName(s)) throw new Error(`${what}에 쓸 수 없는 문자가 있습니다`);
     return s;
   };
-  p.ssh = { ...p.ssh, host: String(v.host || '').trim(), user: String(v.user || '').trim(), port: Number(v.port) || 22,
-    identityFile: keyFileOf(v.identityFile) };
+  const local = remote.isLocal(p); // the work-all WSL distro: no server, account or key to save
+  if (!local) {
+    p.ssh = { ...p.ssh, host: String(v.host || '').trim(), user: String(v.user || '').trim(), port: Number(v.port) || 22,
+      identityFile: keyFileOf(v.identityFile) };
+  }
   const mode = v.mode == null ? userMode() : modeOf(v.mode);
   // Hidden in the SSH-session mode: kept as they are, unchecked (an imported value must not block the save).
   if (mode === 'tmux') p.paths = { ...p.paths, work: safePath(v.work, 'work 스크립트 경로'), btop: safePath(v.btop, 'btop 경로') };
@@ -2137,7 +2426,7 @@ ipcMain.handle('wa:settings-save', async (_e, v) => {
   p.update = { ...p.update, path: String(v.updatePath || '').trim() || undefined, channel };
   delete p.update.user; // the update-server account of builds before the channels
   // The SSH-session user's work server is never connected to (its card is hidden, maybe never filled in).
-  if (mode === 'tmux') {
+  if (mode === 'tmux' && !local) {
     remote.sshArgs(p, { tty: false });      // host, user, port
     await keepPassword(p, String(v.password || ''));
   }
@@ -2167,6 +2456,7 @@ ipcMain.handle('wa:settings-quick', (_e, v) => {
   const profiles = clone(loadedCfg.profiles || [cur]);
   let p = profiles.find((x) => x && x.name === cur.name);
   if (!p) { p = clone(cur); profiles.push(p); }
+  if (v.updateChannel === 'server') notLocal(); // local mode: server-update-channel
   const server = userMode() === 'tmux';
   const channel = !server || v.updateChannel === undefined ? (p.update || {}).channel : v.updateChannel === 'server' ? 'server' : 'github';
   const update = { ...p.update, path: String(v.updatePath || '').trim() || undefined, channel };
@@ -2384,6 +2674,7 @@ ipcMain.on('wa:auto-update-answer', (_e, id, answer) => {
 // logged; the log names the action and the account.
 async function waAccount(args, input) {
   tmuxOnly();
+  notLocal(); // local mode: accounts
   const accounts = require('./lib/accounts');
   const r = await accounts.run(sshPath(), hub.profile, args, { input });
   if (r.code !== 0) throw new Error((r.err.trim().split('\n').pop() || '').replace(/^wa-account: /, '') || 'wa-account 실패');
@@ -2392,6 +2683,7 @@ async function waAccount(args, input) {
 }
 ipcMain.handle('wa:accounts-list', async () => {
   tmuxOnly();
+  notLocal(); // local mode: accounts
   const accounts = require('./lib/accounts');
   const r = await accounts.run(sshPath(), hub.profile, ['list']);
   return accounts.parseAdmin(r) ? { admin: true, accounts: accounts.parseList(r.out) } : { admin: false };
@@ -2408,6 +2700,7 @@ ipcMain.handle('wa:account-passwd', async (_e, name) => {
 // { busy, message } (wa-account exit 4: what runs), so the page can ask.
 ipcMain.handle('wa:account-delete', async (_e, name, force) => {
   tmuxOnly();
+  notLocal(); // local mode: accounts
   const accounts = require('./lib/accounts');
   const args = ['delete', accounts.checkName(String(name)), ...(force === true ? ['force'] : [])];
   const r = await accounts.run(sshPath(), hub.profile, args);
@@ -2422,6 +2715,7 @@ ipcMain.handle('wa:account-delete', async (_e, name, force) => {
 // wa-account's stdin, never on a command line).
 ipcMain.handle('wa:account-requests', async () => {
   tmuxOnly();
+  notLocal(); // local mode: account-requests
   const accounts = require('./lib/accounts');
   const r = await accounts.run(sshPath(), hub.profile, ['requests']);
   if (r.code !== 0) return { admin: false };
@@ -2458,7 +2752,7 @@ function requestsSeen(requests) {
   return fresh;
 }
 async function checkRequests() {
-  if (!hub || userMode() !== 'tmux' || !last.status || !last.status.ok) return;
+  if (!hub || userMode() !== 'tmux' || !last.status || !last.status.ok || isLocalHub()) return; // local mode: account-requests
   const accounts = require('./lib/accounts');
   const r = accounts.parseRequestsScript((await hub.control.run(accounts.REQUESTS_SCRIPT, 20000)).out);
   if (!r.admin || !r.requests) return;
@@ -2491,14 +2785,14 @@ const memFile = () => (!app.isPackaged && process.env.WA_SSH && process.env.WA_T
 function memPublic() {
   const s = memGuard.hub === hub ? memGuard.sample : null;
   return { at: s ? memGuard.at : 0, error: memGuard.error, level: s ? memGuard.level : 'ok', alerts: s ? memGuard.alerts : [], settings: memSettings(),
-    host: hub ? hub.profile.ssh.host : '', mem: s ? s.mem : null, procs: s ? require('./lib/memguard').view(s) : [] };
+    host: hub ? require('./lib/remote').hostLabel(hub.profile) : '', mem: s ? s.mem : null, procs: s ? require('./lib/memguard').view(s) : [] };
 }
 function memNotify(fresh) {
   log(`memguard: ${fresh.map((a) => a.level + ' ' + a.kind + (a.pid ? ' pid ' + a.pid : '')).join(', ')}`);
   if (phone) phone.alert({ kind: 'memory', at: Date.now(), level: fresh.some((a) => a.level === 'kill') ? 'kill' : 'warn', title: '서버 메모리', body: fresh.map((a) => a.text).join('\n') });
   if (!hub || (hub.profile.notify && hub.profile.notify.enabled === false) || !Notification.isSupported()) return;
   const kill = fresh.some((a) => a.level === 'kill');
-  const n = toast({ title: `서버 메모리 ${kill ? '위험' : '주의'} · ${hub.profile.ssh.host}`,
+  const n = toast({ title: `서버 메모리 ${kill ? '위험' : '주의'} · ${require('./lib/remote').hostLabel(hub.profile)}`,
     body: `${fresh.map((a) => a.text).join('\n')}\n누르면 서버 메모리 가드를 엽니다`.slice(0, 300) });
   toasts.add(n);
   n.on('close', () => toasts.delete(n));
@@ -2512,7 +2806,7 @@ function memNotify(fresh) {
   n.show();
 }
 function readMemGuard() {
-  if (!hub || userMode() !== 'tmux' || !last.status || !last.status.ok) return Promise.resolve(null);
+  if (!hub || userMode() !== 'tmux' || !last.status || !last.status.ok || isLocalHub()) return Promise.resolve(null); // local mode: memory-guard
   if (memGuard.reading) return memGuard.reading;
   const M = require('./lib/memguard');
   const h = hub;
@@ -2540,12 +2834,14 @@ function startMemGuard() {
   memTimer = setInterval(runMemGuard, require('./lib/memguard').INTERVAL_MS);
 }
 ipcMain.handle('wa:memguard-get', async (_e, fresh) => {
+  notLocal(); // local mode: memory-guard
   if (userMode() !== 'tmux') return memPublic();
   if (fresh || memGuard.hub !== hub || !memGuard.sample) await readMemGuard();
   return memPublic();
 });
 ipcMain.handle('wa:memguard-kill', async (_e, pid, start, sum) => {
   tmuxOnly();
+  notLocal(); // local mode: memory-guard
   const M = require('./lib/memguard');
   const h = hub;
   const p = M.killTarget(memGuard.hub === h ? memGuard.sample : null, pid, start, sum);
@@ -2565,7 +2861,7 @@ let assistTimer = null;
 function assistPublic() {
   const A = require('./lib/assistant');
   const s = assist.hub === hub ? assist.snap : null;
-  return { at: s ? assist.at : 0, error: assist.error, host: hub ? hub.profile.ssh.host : '', root: s ? s.root : '', partial: !!(s && s.partial),
+  return { at: s ? assist.at : 0, error: assist.error, host: hub ? require('./lib/remote').hostLabel(hub.profile) : '', root: s ? s.root : '', partial: !!(s && s.partial),
     checkouts: s ? s.checkouts.length : 0, findings: s ? A.findings(s) : [], connected: !!(hub && last.status && last.status.ok),
     actions: s && Array.isArray(s.actions) ? s.actions.slice(-8).reverse().map((e) => ({ at: e.at, ok: !!e.ok, verb: e.verb, label: e.label || '',
       text: String(e.text || '').slice(0, 200), message: require('./lib/assistact').describe(e) })) : [] };
@@ -2667,7 +2963,7 @@ let phone = null;
 // The phone app's own updates (lib/apkcache.js): the APK tools/publish-apk.sh put on the work server, cached here.
 let apkCache = null;
 function apkCheck() {
-  if (!hub) return;
+  if (!hub || isLocalHub()) return; // local mode: phone-apk-cache (no /srv of a team server)
   const update = require('./lib/update');
   const A = require('./lib/apkcache');
   const profile = hub.profile;
@@ -2681,7 +2977,7 @@ function apkCheck() {
 // served over HTTPS on this PC's Tailscale name (lib/phone.js serveIos) with the certificate `tailscale cert` gets.
 let ipaCache = null;
 function ipaCheck() {
-  if (!hub || process.platform !== 'win32') return; // only a Windows PC serves iPhones (the certificate needs tailscale.exe)
+  if (!hub || isLocalHub() || process.platform !== 'win32') return; // local mode: phone-apk-cache // only a Windows PC serves iPhones (the certificate needs tailscale.exe)
   const update = require('./lib/update');
   const I = require('./lib/ipacache');
   const profile = hub.profile;
@@ -2777,7 +3073,7 @@ function phoneState() {
   const mr = mrState();
   const mem = memPublic();
   return {
-    at: Date.now(), host: hub ? hub.profile.ssh.host : '', connected: !!(last.status && last.status.ok),
+    at: Date.now(), host: hub ? require('./lib/remote').hostLabel(hub.profile) : '', connected: !!(last.status && last.status.ok),
     projects: tree.map((p) => ({ key: p.key, name: p.name, session: p.session, windows: p.windows.map((w) => ({
       index: w.index, name: w.name, claude: !!w.claude, codex: !!w.codex,
       agents: (w.agents || []).map((x) => ({ kind: x.kind, pane: x.pane, status: phoneAgentStatus(x), folder: x.folder || null, name: x.name || null })),
@@ -2968,6 +3264,7 @@ ipcMain.handle('wa:phone-pair', () => { if (!phone) throw new Error('폰 연결�
 ipcMain.handle('wa:phone-pair-cancel', () => { if (phone) phone.cancelPairing(); });
 // 앱 설치 QR: a download link for a phone without the app (lib/phone.js startInstall), with the build it serves.
 ipcMain.handle('wa:phone-install-qr', () => {
+  notLocal(); // local mode: phone-apk-cache
   if (!phone || !phone.server) throw new Error('폰 연결이 켜져 있지 않습니다');
   const cur = apkCache ? apkCache.current() : null;
   const f = apkCache ? apkCache.file() : null;
@@ -2978,6 +3275,7 @@ ipcMain.handle('wa:phone-install-cancel', () => { if (phone) phone.cancelInstall
 // 아이폰 설치 QR: the itms-services link to this PC's manifest, or { error } (renderer/phone.js says what to do). Not
 // ready: the certificate is tried again now (the first `tailscale cert` may take a minute).
 ipcMain.handle('wa:phone-ios-qr', async () => {
+  notLocal(); // local mode: phone-apk-cache
   if (!phone || !phone.server) throw new Error('폰 연결이 켜져 있지 않습니다');
   const I = require('./lib/ipacache');
   if (!phone.ios || iosTls.error) await iosHttpsCheck(true);
@@ -3433,11 +3731,12 @@ const chatNotifyOn = () => ((loadedCfg && loadedCfg.ui) || {}).chatNotify !== fa
 // Follows the room file over ssh (like the notify watcher); reconnects after 5 s when ssh ends.
 function startChat() {
   if (userMode() !== 'tmux') return; // the SSH-session user: the chat room is the workshare group's
-  if (!hub || chatState.proc) return;
+  if (!hub || chatState.proc || isLocalHub()) return; // local mode: team-chat
   const chat = require('./lib/chat');
   let cmd;
   try { cmd = chat.followCommand(hub.profile, 'general'); } catch (err) { chatState.error = err.message; return; }
-  const p = require('child_process').spawn(sshPath(), [...require('./lib/remote').sshArgs(hub.profile, { tty: false }), cmd],
+  const L = hub.launch(false);
+  const p = require('child_process').spawn(L.file, [...L.args, cmd],
     { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
   chatState.proc = p;
   chatState.messages = [];
@@ -3459,7 +3758,7 @@ function startChat() {
     chatState.messages.push(...fresh);
     chatState.messages.splice(0, Math.max(0, chatState.messages.length - 300));
     send('wa:chat', fresh);
-    const me = hub.profile.ssh.user;
+    const me = require('./lib/remote').userOf(hub.profile);
     const others = fresh.filter((m) => m.user !== me);
     if (!initial && others.length && chatNotifyOn() && !(win && win.isFocused() && chatState.visible) && Notification.isSupported()) {
       const m = others[others.length - 1];
@@ -3488,12 +3787,14 @@ function stopChat() {
 
 ipcMain.handle('wa:chat-history', () => {
   tmuxOnly();
+  notLocal(); // local mode: team-chat
   loadChatProfiles(true);
-  return { me: hub.profile.ssh.user, messages: chatState.messages, error: chatState.error, notify: chatNotifyOn(), profiles: chatState.profiles };
+  return { me: require('./lib/remote').userOf(hub.profile), messages: chatState.messages, error: chatState.error, notify: chatNotifyOn(), profiles: chatState.profiles };
 });
 // 내 프로필: this account's nickname and photo (checked again in lib/chat.js), then everyone's read again.
 ipcMain.handle('wa:chat-profile-set', async (_e, v) => {
   tmuxOnly();
+  notLocal(); // local mode: team-chat
   const x = v || {};
   const r = await hub.control.run(require('./lib/chat').profileWriteScript(hub.profile, { nick: x.nick, avatar: x.avatar }), 30000);
   if (!/WA_OK/.test(r.out)) throw new Error('프로필을 저장하지 못했습니다' + (/Permission denied|Operation not permitted/.test(r.out) ? ' (같은 이름의 파일을 다른 계정이 먼저 만들어 두었습니다. 관리자에게 알려 주세요)' : ''));
@@ -3508,6 +3809,7 @@ ipcMain.handle('wa:chat-notify', (_e, on) => {
 });
 ipcMain.handle('wa:chat-send', async (_e, text) => {
   tmuxOnly();
+  notLocal(); // local mode: team-chat
   const r = await hub.control.run(require('./lib/chat').sendScript(hub.profile, 'general', String(text)));
   if (r.code !== 0) throw new Error(r.out.trim().split('\n').pop() || '보내지 못했습니다');
 });
@@ -3521,7 +3823,7 @@ function agentChatRuns() {
   if (agentRuns) return agentRuns;
   const { AgentRuns } = require('./lib/agentchat');
   // A run takes the ssh options of the account at its start and keeps them, so it outlives a reconnect.
-  agentRuns = new AgentRuns({ spawn: require('child_process').spawn, sshPath: sshPath(), sshArgs: () => require('./lib/remote').sshArgs(hub.profile, { tty: false }) });
+  agentRuns = new AgentRuns({ spawn: require('child_process').spawn, sshPath: sshPath(), launch: () => hub.launch(false) });
   agentRuns.on('events', (key, events) => send('wa:agentchat', key, events));
   agentRuns.on('end', (key, info) => { send('wa:agentchat-end', key, info); if (info.code !== 0 && !info.stopped) log(`agentchat ${key}: exit ${info.code}${info.started ? '' : ' (agent not started)'}${info.gone ? ' (conversation gone)' : ''}`); });
   return agentRuns;
@@ -3570,22 +3872,12 @@ const registry = () => require('./lib/registry').resolve(readJsonFile(regFile())
 const serverOf = (id) => registry().servers.find((s) => s.id === id) || registry().servers[0];
 
 // One short command on a registered server (BatchMode; the script goes through stdin).
+// The main server of a local profile is the work-all WSL distro: through the hub's wsl.exe line (lib/registry.js).
 function runOn(srv, script, timeoutMs = 20000) {
-  const remote = require('./lib/remote');
-  const args = [...remote.sshArgs(require('./lib/registry').serverProfile(srv), { tty: false }), 'sh'];
-  return new Promise((resolve, reject) => {
-    const p = require('child_process').spawn(sshPath(), args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
-    let out = '';
-    let err = '';
-    const timer = setTimeout(() => p.kill(), timeoutMs);
-    p.stdout.setEncoding('utf8');
-    p.stdout.on('data', (d) => { out += d; });
-    p.stderr.on('data', (d) => { err = (err + d).slice(-2000); });
-    p.on('error', (e) => { clearTimeout(timer); reject(e); });
-    p.on('close', (code) => { clearTimeout(timer); if (code === 0) resolve(out); else reject(new Error(err.trim().split('\n').pop() || `ssh exited ${code}`)); });
-    p.stdin.on('error', () => {});
-    p.stdin.end(script);
-  });
+  const R = require('./lib/registry');
+  let L;
+  try { L = R.serverLaunch(srv, hub && hub.profile, { sshPath: sshPath(), localLaunch: () => hub.launch(false) }); } catch (err) { return Promise.reject(err); }
+  return R.runVia(L, script, timeoutMs);
 }
 
 // hidden: ids of the agents this server account has no folder for (still listed in 설정, marked there).
@@ -3659,7 +3951,7 @@ let usageRead = false; // a usage read of this account's main server succeeded (
 // Default agents once seen logged in on this PC, per server account (agents-seen.json): an expired login keeps
 // its card with 재인증 instead of vanishing (lib/usage.js cardShown).
 const seenFile = () => path.join(app.getPath('userData'), 'agents-seen.json');
-const seenKey = () => (hub ? `${hub.profile.ssh.user}@${hub.profile.ssh.host}` : '');
+const seenKey = () => (hub ? require('./lib/remote').accountOf(hub.profile) : '');
 function seenAgents() { const all = readJsonFile(seenFile()) || {}; return new Set(Array.isArray(all[seenKey()]) ? all[seenKey()] : []); }
 function markSeen(ids) {
   const had = seenAgents();
@@ -3679,7 +3971,7 @@ const oldHookLogged = new Set(); // 'user@host\t' (+ 'rules') of accounts whose 
 // any). -> the 'kind\tfolder' keys repaired by this call (their cards show the note at once).
 async function repairFolders(parsed, agents) {
   const usage = require('./lib/usage');
-  const acct = `${hub.profile.ssh.user}@${hub.profile.ssh.host}\t`;
+  const acct = `${require('./lib/remote').accountOf(hub.profile)}\t`;
   const doneOf = (kind) => new Set([...repairs.keys()].filter((k) => k.startsWith(`${acct}${kind}\t`)).map((k) => k.slice(acct.length + kind.length + 1)));
   const targets = { claude: usage.repairTargets(parsed, agents, doneOf('claude'), 'claude'), codex: usage.repairTargets(parsed, agents, doneOf('codex'), 'codex') };
   const fresh = new Set();
@@ -3768,7 +4060,7 @@ async function readUsage(withAuth) {
   if (main && main.parsed) {
     try { fresh = await repairFolders(main.parsed, reg.agents); } catch (err) { log(`usage: settings repair failed: ${err.message}`); }
   }
-  const acct = hub ? `${hub.profile.ssh.user}@${hub.profile.ssh.host}\t` : '';
+  const acct = hub ? `${require('./lib/remote').accountOf(hub.profile)}\t` : '';
   const agents = shownAgents(reg);
   const results = [];
   for (const ag of agents) {
@@ -3848,6 +4140,7 @@ ipcMain.handle('wa:usage-claim', async (_e, agentId, couponId) => {
 let teamUsage = null; // { hub, at, parsed }
 ipcMain.handle('wa:team-usage', async (_e, period, fresh, ai, group) => {
   tmuxOnly();
+  notLocal(); // local mode: team-usage
   if (!hub) throw new Error('작업 서버에 연결하는 중입니다');
   const t = require('./lib/teamusage');
   if (fresh || !teamUsage || teamUsage.hub !== hub || Date.now() - teamUsage.at > 30000) {
@@ -3870,6 +4163,7 @@ ipcMain.handle('wa:team-usage', async (_e, period, fresh, ai, group) => {
 let auditAccess = null; // { hub, group }
 ipcMain.handle('wa:audit-access', async () => {
   tmuxOnly();
+  notLocal(); // local mode: audit-log
   if (!hub) throw new Error('작업 서버에 연결하는 중입니다');
   if (!auditAccess || auditAccess.hub !== hub) {
     const a = require('./lib/audit');
@@ -3881,12 +4175,14 @@ ipcMain.handle('wa:audit-access', async () => {
 });
 ipcMain.handle('wa:audit-status', async () => {
   tmuxOnly();
+  notLocal(); // local mode: audit-log
   if (!hub) throw new Error('작업 서버에 연결하는 중입니다');
   const a = require('./lib/audit');
   return a.parse((await hub.control.run(a.statusScript(), 30000)).out);
 });
 ipcMain.handle('wa:audit-day', async (_e, req) => {
   tmuxOnly();
+  notLocal(); // local mode: audit-log
   if (!hub) throw new Error('작업 서버에 연결하는 중입니다');
   const a = require('./lib/audit');
   const script = a.dayScript(req); // checks the request before anything goes to the server
@@ -3924,8 +4220,10 @@ function spawnBtop(serverId, cols, rows) {
   if (sid && !session) throw new Error('저장된 세션이 없습니다');
   const srv = session ? { id: serverId, name: session.name } : serverOf(serverId);
   const profile = session ? S.sessionProfile(session) : require('./lib/registry').serverProfile(srv);
-  const args = [...require('./lib/remote').sshArgs(profile, { tty: true }), btopCommand(srv)];
-  const t = require('@lydell/node-pty').spawn(sshPath(), args, { name: 'xterm-256color', cols, rows });
+  // Local mode's own work server is the work-all WSL distro: through the hub's wsl.exe line, not ssh.
+  const L = !session && srv.id === 'main' && hub && require('./lib/remote').isLocal(hub.profile) ? hub.launch(true)
+    : { file: sshPath(), args: require('./lib/remote').sshArgs(profile, { tty: true }) };
+  const t = require('@lydell/node-pty').spawn(L.file, [...L.args, btopCommand(srv)], { name: 'xterm-256color', cols, rows });
   // A session's stored password goes into ssh's login prompt, as in its own tab; else the prompt shows there.
   const typer = session ? S.passwordTyper(sessionPassword(session), (text) => t.write(text), { user: session.user, host: session.host }) : null;
   return { t, srv, typer };
@@ -4804,11 +5102,15 @@ app.on('before-quit', (e) => {
   if (quitWaited) return;
   const runs = !!(agentRuns && agentRuns.runs.size);
   const open = !!(logins.size && hub);
-  if (!runs && !open) return;
+  // Local mode with sessions: one last keeper check (at most 3 s), so the distro and its agents stay up once the
+  // app's own wsl.exe processes end, even when the periodic check had not run yet.
+  const keep = !!(localKeeper && isLocalHub() && require('./lib/wslkeeper').sessionsOf(last.tree) > 0);
+  if (!runs && !open && !keep) return;
   e.preventDefault();
   quitWaited = true;
   if (runs) agentRuns.stopAll();
-  Promise.all([runs ? agentRuns.idle(5000) : null, open ? endAllLogins() : null]).finally(() => app.quit());
+  const keeperCheck = keep ? Promise.race([localKeeperEnsure(hub, 3000).catch(() => 'unknown'), new Promise((r) => setTimeout(r, 3000))]) : null;
+  Promise.all([runs ? agentRuns.idle(5000) : null, open ? endAllLogins() : null, keeperCheck]).finally(() => app.quit());
 });
 app.on('will-quit', () => {
   for (const id of btops.keys()) stopBtop(id);

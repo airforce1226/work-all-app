@@ -49,7 +49,8 @@ function command(args) {
 
 function runCommand(sshPath, profile, command, { input, timeoutMs }) {
   return new Promise((resolve, reject) => {
-    const p = spawn(sshPath, [...remote.sshArgs(profile, { tty: false }), command], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    const L = remote.launch(sshPath, profile, { tty: false });
+    const p = spawn(L.file, [...L.args, command], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     let out = '';
     let err = '';
     const timer = setTimeout(() => p.kill(), timeoutMs);

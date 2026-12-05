@@ -2,7 +2,7 @@
 // Terminal ids: 'tmux' (one client shared by every window), 'tmux-2'... (the own clients of further cells of a
 // split main area), 'btop', 'local', 'ssh-…' (saved sessions).
 'use strict';
-/* global Terminal, FitAddon, wa, askYesBox, WaAttention, memGuardSetup, memGuardBadge, openMemGuard, memGuardSettingsCard, awakeSetup, awakeSettingsCard, phoneSettingsCard, tailscaleGuideCard, PHONE_READY, assistantSetup, assistantBadge, assistantChanged, openAssistant, opHostsView, WA_TERM_THEME, WA_THEMES, WA_THEME_DEFAULT, waTheme, WaLayout, el, load, save, errText, fmtSize, fmtTime, isAppMouse, resetClock, holdsPress, dragStarts, paneAt, rowsShift, virtualSpans, virtualText, pressInit, setupIme, setupSecret, setupLinks, setupBangLinks, docsView */
+/* global Terminal, FitAddon, wa, askYesBox, localHidden, setLocalMode, isLocalMode, WaAttention, memGuardSetup, memGuardBadge, openMemGuard, memGuardSettingsCard, awakeSetup, awakeSettingsCard, phoneSettingsCard, tailscaleGuideCard, PHONE_READY, assistantSetup, assistantBadge, assistantChanged, openAssistant, opHostsView, WA_TERM_THEME, WA_THEMES, WA_THEME_DEFAULT, waTheme, WaLayout, el, load, save, errText, fmtSize, fmtTime, isAppMouse, resetClock, holdsPress, dragStarts, paneAt, rowsShift, virtualSpans, virtualText, pressInit, setupIme, setupSecret, setupLinks, setupBangLinks, docsView */
 
 const TOOL_LABELS = { btop: '서버 모니터링 (새 창)', local: '내 PC 터미널' };
 const SUB_LABELS = { notes: '메모', todo: '할 일', chat: '채팅', local: '내 PC 터미널', files: '파일', deploy: '배포', docs: 'MD', multi: '일괄 명령', tmuxhelp: '단축키 도움말', teamusage: '사용량 현황', audit: '접속·명령 기록', memguard: '서버 메모리', assistant: '비서', mr: '내 MR', alerts: '알림 기록' };
@@ -70,6 +70,10 @@ let mode = 'tmux';
 let appEdition = 'external';
 let deployShown = false; // 배포 현황 in the 도구 list (main.js deployShown): group docker or a saved GitLab token
 let deployRestore = false; // its tab was open last time and comes back once it shows
+let localVscode = false; // local mode: VS Code was found on this PC (main.js wa:local-status), for 'VS Code에서 열기'
+// The 도구 rows that local mode hides (renderer/common.js localHidden): row id -> feature key.
+const TOOL_LOCAL_FEATURE = { chat: 'team-chat', teamusage: 'team-usage', memguard: 'memory-guard', audit: 'audit-log' };
+const toolLocalHidden = (id) => !!TOOL_LOCAL_FEATURE[id] && localHidden(TOOL_LOCAL_FEATURE[id]);
 let auditGroup = null; // 접속·명령 기록 (main.js wa:audit-access): 'session' | 'member' (wa-admin) | 'no', null until known
 let folderNames = { images: 'screenshots', inbox: 'inbox', outbox: 'outbox' }; // server folders (settings)
 const recent = [];       // server paths uploaded in this session, newest first
@@ -390,7 +394,8 @@ function getTerm(id, parent = $('panes')) {
   });
   setupIme(term, el); // IME composition (한글), ime.js
   secret = setupSecret(term, el, (e) => keyHandler(term, e, id)); // password prompts: no 한글, secret.js
-  setupLinks(term, (url) => wa.openExternal(url)); // Ctrl+click on a URL opens the browser, links.js
+  // Ctrl+click on a URL opens the browser; in a tmux terminal a server file path in an area folder is received and opened, links.js
+  setupLinks(term, (url) => wa.openExternal(url), isTmux(id) ? { prefixes: () => fileAreaPrefixes, open: receiveOpenFile } : undefined);
   if (isTmux(id)) setupBangLinks(term, (text, x, y) => typeCommand(id, text, x, y)); // a click on Claude's '! command' line, links.js
   // Copy on select, like Windows Terminal's copyOnSelect: a mouse selection goes to the clipboard.
   let copyTimer = null;
@@ -1101,6 +1106,19 @@ async function autoUpdatePrompt({ id, build, deadline }) {
   autoBox = null;
   if (!yes) flash('이번 새 버전은 다음에 앱을 열 때 적용합니다', 'info');
   wa.autoUpdateAnswer(id, yes ? 'now' : 'cancel');
+}
+
+// The server folders whose file paths in a terminal can be received (main 'wa:file-areas'); asked again when the
+// connection changes.
+let fileAreaPrefixes = [];
+async function loadFileAreas() {
+  try { fileAreaPrefixes = (await wa.fileAreas()).prefixes || []; } catch { fileAreaPrefixes = []; }
+}
+async function receiveOpenFile(p) {
+  try {
+    const r = await wa.receiveOpen(p);
+    if (!r.ok) flash(r.reason);
+  } catch (err) { flash('파일을 받지 못했습니다: ' + errText(err)); }
 }
 
 function flash(text, kind) {
@@ -2436,6 +2454,12 @@ function addProjectDialog(after) {
   const no = el('button', null, '취소');
   buttons.append(fromGitLab, ok, no);
   fromGitLab.addEventListener('click', () => { if (!busy) { close(); gitlabImportDialog(); } });
+  if (isLocalMode()) { // the work-all Linux on this PC: a Windows folder may be a project too
+    const fromWindows = el('button', 'left', 'Windows 폴더 추가');
+    fromWindows.title = '이 PC에 있는 폴더를 프로젝트로 씁니다';
+    fromWindows.addEventListener('click', () => { if (!busy) { close(); addWindowsFolder(); } });
+    buttons.insertBefore(fromWindows, ok);
+  }
   box.append(form, el('p', 'muted', '서버에 빈 폴더를 만들고 바로 엽니다.\n이름은 한글·숫자·띄어쓰기 모두 되고, 나중에 오른쪽 클릭 > 이름 변경으로 바꿀 수 있습니다.'), error, buttons);
   name.focus();
   let busy = false, custom = false, seq = 0;
@@ -4010,6 +4034,12 @@ function agentMenu(e, p, wt) {
   }
   items.push({ label: `셸 창${where}`, run: start('shell') });
   if (!wt && p.main) items.push({ label: '대화로 열기', run: () => agentChatOpen(p), title: '채팅 화면에서 Claude·Codex에게 일을 시킵니다 (설정 > 화면 방식)' });
+  // Local mode, right click: the folder in Windows Explorer and in VS Code (only when VS Code is on this PC).
+  const dir = wt ? wt.dir : p.main;
+  if (isLocalMode() && dir && e.type === 'contextmenu') {
+    items.push({ label: '탐색기에서 열기', sep: true, run: () => openLocalFolder('explorer', dir), title: 'Windows 탐색기로 이 폴더를 엽니다' });
+    if (localVscode) items.push({ label: 'VS Code에서 열기', run: () => openLocalFolder('vscode', dir), title: 'VS Code로 이 폴더를 엽니다' });
+  }
   // Right click on the project row only (not its + button or a worktree): its colour, and a plain folder may go to the trash.
   if (!wt && e.type === 'contextmenu') items.push({ label: '색상 변경…', sep: true, run: () => colorMenu(e, p), title: p.main ? '목록에서 이 프로젝트의 이름과 아이콘 색' : '목록에서 이 작업 공간의 이름과 아이콘 색' });
   // A row with an open tmux session: a session of its own (no project folder) can be renamed; any can be closed.
@@ -4021,6 +4051,24 @@ function agentMenu(e, p, wt) {
   if (!wt && e.type === 'contextmenu' && p.main && !p.windows.length && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(p.key)) items.push({ label: '이름 변경…', sep: true, run: () => projectLabelDialog(p), title: '목록에 보이는 이름만 바꿉니다. 서버 폴더 이름은 그대로입니다' });
   if (!wt && e.type === 'contextmenu' && p.deletable) items.push({ label: '삭제…', sep: true, run: () => deleteProjectDialog(p), title: `서버의 ${p.key} 폴더를 휴지통(~/.wa-trash)으로 옮기고 이 프로젝트의 창을 모두 닫습니다` });
   showMenu(e, items);
+}
+
+// Local mode: a folder of the work-all Linux in Explorer (\\wsl.localhost\work-all\...) or VS Code (main.js checks it).
+async function openLocalFolder(kind, dir) {
+  try {
+    const r = await (kind === 'vscode' ? wa.openInVscode(dir) : wa.openInExplorer(dir));
+    if (!r.ok) flash('열지 못했습니다: ' + (r.reason || ''));
+  } catch (err) { flash('열지 못했습니다: ' + errText(err)); }
+}
+
+// Local mode's Windows 폴더 추가 (main.js wa:local-add-folder): a folder on this PC's drives shows as a project. The
+// note about speed comes first, once, before the folder picker.
+async function addWindowsFolder() {
+  if (!(await askYes('Windows 폴더를 프로젝트로 추가할까요?\nWindows 폴더에서는 git·npm·빌드가 몇 배 느립니다.\n자주 빌드하는 프로젝트는 새로 만들거나 GitLab에서 가져오세요.', '폴더 고르기', '취소'))) return;
+  try {
+    const r = await wa.local.addFolder();
+    if (r.ok) flash(`${r.name} 폴더를 프로젝트로 추가했습니다`, 'info');
+  } catch (err) { flash('폴더를 추가하지 못했습니다: ' + errText(err)); }
 }
 
 // The colours of LIST_COLORS at the same spot as the menu before, the current one checked; 기본 색상 drops it.
@@ -4469,7 +4517,7 @@ function render() {
   // Each entry: [id, row]; the ids the user hid (도구 표시 설정, kept on this PC) are left out.
   const entries = [
     ...tools.filter((id) => server || id === 'local').map((id) => [id, row(on(id), [el('span', 'name', TOOL_LABELS[id] || id)], () => selectTool(id))]),
-    ...(ready && server ? [['files', row(on('files'), [el('span', 'name', '파일 주고받기')], () => openFiles(), '서버로 보내기, ~/outbox·~/inbox·공유 폴더')]] : []),
+    ...(ready && server ? [['files', row(on('files'), [el('span', 'name', '파일 주고받기')], () => openFiles(), localHidden('shared-folder') ? '서버로 보내기, ~/outbox·~/inbox' : '서버로 보내기, ~/outbox·~/inbox·공유 폴더')]] : []),
     ...(ready ? [
       ...(server ? [['assistant', row(on('assistant'), [el('span', 'name', '비서'), assistantBadge()], () => openAssistant(),
         '내 프로젝트에서 하다 만 일: push 안 한 커밋, 오래 둔 변경, 머지 뒤 남은 작업 폴더, 오래 기다리는 AI')]] : []),
@@ -4492,7 +4540,7 @@ function render() {
         ['memguard', row(on('memguard'), [el('span', 'name', '서버 메모리 가드'), memGuardBadge()], () => openMemGuard(), '작업 서버의 남은 메모리·스왑과 내 계정의 큰 프로세스, 작업 프로세스 종료')],
         ...(auditGroup === 'session' || auditGroup === 'member'
           ? [['audit', row(on('audit'), [el('span', 'name', '접속·명령 기록')], () => openAudit(), '관리자(wa-admin): 지정한 계정의 접속 IP와 실행한 명령')]] : [])] : [])] : []),
-  ];
+  ].filter(([id]) => !toolLocalHidden(id) && !(id === 'passwd' && isLocalMode())); // local mode: no team server (main.js refuses these too)
   shownTools = entries.map(([id, r]) => ({ id, label: r.querySelector('.name').textContent }));
   const hidden = hiddenTools();
   const visible = entries.filter(([id]) => !hidden.has(id));
@@ -4827,12 +4875,14 @@ async function main() {
   wa.onSetupKeyDone((r) => { if (keyDone) keyDone(r); });
   const info = await wa.init();
   appEdition = info.edition === 'internal' ? 'internal' : 'external';
+  setLocalMode(!!info.local);
+  if (info.local) wa.local.status().then((st) => { localVscode = !!st.vscode; }).catch(() => {});
   // index.html's fixed key hints: Cmd on a Mac.
   if (IS_MAC) for (const n of [$('notes-close'), ...document.querySelector('footer').childNodes]) {
     if (n.nodeType === Node.TEXT_NODE) n.textContent = n.textContent.replace(/Ctrl\+/g, '⌘');
     else if (n.title) n.title = n.title.replace(/Ctrl\+/g, '⌘');
   }
-  if (info.setup) { if (appEdition === 'internal') internalSetupScreen(info); else setupScreen(info.defaults); wa.shown(); return; }
+  if (info.setup) { if (appEdition === 'internal') internalSetupScreen(info); else await setupScreen(info.defaults); wa.shown(); return; }
   if (info.error) {
     wa.shown();
     placeholder(info.error, false);
@@ -4862,7 +4912,7 @@ async function main() {
     render();
   });
   setupUpdateButton();
-  if (mode === 'tmux') memGuardSetup(); // renderer/memguard.js: the footer line, warnings, the 도구 row's count
+  if (mode === 'tmux' && !localHidden('memory-guard')) memGuardSetup(); // renderer/memguard.js: the footer line, warnings, the 도구 row's count
   if (mode === 'tmux') assistantSetup(); // renderer/assistant.js: 비서, the 도구 row's count
   awakeSetup(); // renderer/awake.js: 컴퓨터 절전 방지, the footer switch
   // Restarted into a new build: what changed since the one this PC ran before.
@@ -4884,7 +4934,7 @@ async function main() {
     $('gear').title = n > 0 ? `설정 · 계정 요청 ${n}건` : '설정';
   };
   wa.onAccountRequests(gearCount);
-  wa.accountRequestsCount().then(gearCount).catch(() => {});
+  if (!localHidden('account-requests')) wa.accountRequestsCount().then(gearCount).catch(() => {});
   wa.onAccountRequestsOpen(() => openSettings('accounts'));
   $('right').hidden = false;
   setRightShut(load('wa.rightShut', false));
@@ -4937,10 +4987,11 @@ async function main() {
   }
   placeholder(`서버에 연결하는 중입니다 (${info.host})`, true);
   render();
-  probeAudit();
+  if (!localHidden('audit-log')) probeAudit();
 
   wa.onTree(onTree);
-  wa.onStatus((s) => onStatus(s, info));
+  wa.onStatus((s) => { onStatus(s, info); if (s.ok) loadFileAreas(); });
+  loadFileAreas();
   if (info.status) onStatus(info.status, info);
   if (info.tree) onTree(info.tree);
   wa.onGoto((session, window) => {
@@ -4986,6 +5037,51 @@ function field(label, name, value, placeholderText, type = 'text') {
   input.spellcheck = false;
   wrap.appendChild(input);
   return wrap;
+}
+
+// 설정 > 로컬 Linux (local mode only): the work-all Linux on this PC, with 로컬 에이전트 멈추기 (its tmux ends, every
+// agent with it), 처음 설정으로 돌아가기 (main.js wa:reset-setup: the first-run screen, where a work server can be set
+// up; the Linux and its projects stay, and 내 PC에서 쓰기 there picks them up again) and 로컬 Linux 지우기
+// (wsl --unregister; the window goes back to the first-run screen), each asked first.
+function localLinuxCard(p) {
+  const w = p.wsl || {};
+  const result = el('div', 'result');
+  const detail = el('div');
+  const say = (text, kind) => { result.textContent = text; result.className = 'result ' + (kind || ''); detail.replaceChildren(); };
+  const bStop = el('button', null, '로컬 에이전트 멈추기');
+  const bReset = el('button', null, '처음 설정으로 돌아가기');
+  const bRemove = el('button', 'danger', '로컬 Linux 지우기');
+  const row = el('div', 'buttons');
+  row.append(bStop, bReset, bRemove);
+  bReset.addEventListener('click', async () => {
+    if (!(await askYes('처음 설정으로 돌아갈까요?\n로컬 Linux와 프로젝트는 그대로 둡니다. 작업 서버를 연결하거나 내 PC에서 쓰기로 다시 이어 쓸 수 있습니다.', '돌아가기', '취소'))) return;
+    wa.resetSetup(); // main reloads the window into the first-run screen
+  });
+  bStop.addEventListener('click', async () => {
+    if (!(await askYes('로컬 에이전트를 모두 멈출까요?\n열려 있는 Claude·Codex 창과 셸이 모두 닫힙니다. 파일은 그대로 남습니다.', '멈추기', '취소'))) return;
+    bStop.disabled = true;
+    say('멈추는 중입니다…', 'busy');
+    try { const r = await wa.local.stop(); say(r.ok ? '멈췄습니다.' : '멈추지 못했습니다.', r.ok ? 'ok' : 'error'); } catch (err) { say('멈추지 못했습니다: ' + errText(err), 'error'); } finally { bStop.disabled = false; }
+  });
+  bRemove.addEventListener('click', async () => {
+    if (!(await askYes('로컬 Linux를 지울까요?\n그 안의 프로젝트와 파일이 모두 지워지고 되돌릴 수 없습니다.', '지우기', '취소', { safe: true }))) return;
+    bStop.disabled = bRemove.disabled = true;
+    say('지우는 중입니다…', 'busy');
+    try {
+      const r = await wa.local.remove(); // done: main reloads the window into the first-run screen
+      if (!r.ok) {
+        say((r.error && r.error.message) || '지우지 못했습니다.', 'error');
+        if (r.error && r.error.detail) { const d = more(r.error.detail); keepText(d.querySelector('p')); detail.append(d); }
+      }
+    } catch (err) { say('지우지 못했습니다: ' + errText(err), 'error'); } finally { bStop.disabled = bRemove.disabled = false; }
+  });
+  const c = card('로컬 Linux',
+    el('p', null, `이 PC의 WSL 안에 있는 work-all 전용 Linux를 씁니다 (계정 ${w.user || ''}).\nPC를 끄거나 절전하면 에이전트도 멈춥니다.`),
+    row, result, detail,
+    more('멈추기는 열려 있는 Claude·Codex 창과 셸을 모두 닫고, 그만큼 PC 메모리를 돌려줍니다. 프로젝트와 파일은 그대로 남습니다.\n'
+      + '지우기는 이 Linux와 그 안의 파일을 모두 지웁니다. Windows 폴더 추가로 쓰던 PC의 폴더는 그대로 남습니다.'));
+  c.classList.add('local-card');
+  return c;
 }
 
 // 언어 (lib/lang.js): saved on change, used from the next start. The language names stay in their own
@@ -5047,12 +5143,13 @@ function card(title, ...children) {
 // Host, port, user and key file with [연결 테스트] and [SSH 키 등록]. Returns
 // { el, values(), tested(), say(text, kind), busy(on) } for the page around it.
 // 사용 방식: the two kinds of users, for the first-run setup and the settings. Its 'mode' value goes with
-// the form values that are saved.
-function modeChoice(current) {
+// the form values that are saved. local: the first-run setup offers 내 PC에서 쓰기 too (main.js wa:local-status available).
+function modeChoice(current, { local = false } = {}) {
   const f = el('form', 'mode-choice');
   f.addEventListener('submit', (e) => e.preventDefault());
   for (const [value, title, desc] of [
     ['tmux', '작업 서버에서 프로젝트별로 일하기 (권장)', '프로젝트마다 Claude·Codex 창을 열어 일합니다.\n앱을 닫아도 서버에서 하던 일은 계속됩니다.'],
+    ...(local ? [['local', '내 PC에서 쓰기 (서버 없음)', '이 PC의 WSL 안에 work-all 전용 Linux를 만들어 씁니다.\nPC를 끄거나 절전하면 하던 일도 멈춥니다.']] : []),
     ['ssh', 'SSH 접속만 쓰기', '여러 서버의 접속 정보를 저장해 두고 탭으로 접속합니다(MobaXterm처럼).'],
   ]) {
     const l = el('label', 'mode-opt');
@@ -5060,7 +5157,7 @@ function modeChoice(current) {
     r.type = 'radio';
     r.name = 'mode';
     r.value = value;
-    r.checked = (current === 'ssh' ? 'ssh' : 'tmux') === value;
+    r.checked = (current === 'ssh' || (current === 'local' && local) ? current : 'tmux') === value;
     const text = el('div');
     text.append(el('strong', null, title), el('span', 'muted', desc));
     l.append(r, text);
@@ -5185,14 +5282,139 @@ function serverChecklist(rep) {
   return out;
 }
 
-function setupScreen(defaults) {
+// 내 PC에서 쓰기 (main.js wa:local-*, lib/localsetup.js): the step in plain words, one wa.local.next() at a time (it runs
+// until a step needs the person, fails or all are done); while it runs the status is read every 2 s for the step it
+// is on. Done: main saves the local profile and reloads the window.
+const LOCAL_STEP_TEXT = {
+  check: 'PC를 확인하는 중입니다', wsl: 'Windows의 WSL을 준비하는 중입니다', reboot: 'PC를 다시 시작했는지 확인하는 중입니다',
+  distro: 'work-all 전용 Linux를 설치하는 중입니다. 몇 분 걸립니다', user: 'Linux 계정을 만드는 중입니다',
+  bootstrap: '작업 환경을 설치하는 중입니다. 몇 분 걸립니다', memory: '메모리 설정을 확인하는 중입니다', done: '준비를 마쳤습니다. 연결하는 중입니다',
+};
+const LOCAL_STEP_ORDER = ['check', 'wsl', 'distro', 'user', 'bootstrap', 'memory', 'done']; // reboot counts as wsl's
+const LOCAL_FIX_MORE = {
+  virtualization: 'PC를 다시 시작하면서 F2나 Del 키로 BIOS/UEFI 설정에 들어가 Intel VT-x 또는 AMD-V(SVM)를 켜고 저장합니다.\n키와 메뉴 이름은 PC 제조사마다 다릅니다. 회사 PC라면 담당자에게 부탁하세요.',
+};
+const LOCAL_MIN_PASSWORD = 8; // lib/localsetup.js MIN_PASSWORD
+
+function localSetupSection(first) {
+  const box = el('div', 'local-setup');
+  const stepLine = el('p', 'local-step');
+  const body = el('div');
+  box.append(el('p', 'muted', 'WSL 안에 work-all 전용 Linux를 만들고 작업 환경을 설치합니다.\nPC의 다른 WSL Linux는 건드리지 않습니다.'), stepLine, body,
+    more('PC의 WSL 전체에 적용되는 메모리 반환 설정을 그 값이 없을 때만 더합니다.'));
+  let cur = first;
+  let running = false;
+  let removing = false; // 처음부터 다시 is removing the Linux
+  let finished = false; // a run ended done: main saves the profile and reloads (a 'done' left from before still asks)
+  const button = (text, run, cls = 'primary') => {
+    const b = el('button', cls, text);
+    b.type = 'button';
+    b.addEventListener('click', run);
+    const r = el('div', 'buttons');
+    r.append(b);
+    return r;
+  };
+  const drawStep = () => {
+    const i = LOCAL_STEP_ORDER.indexOf(cur.step === 'reboot' ? 'wsl' : cur.step);
+    // done but not connecting (처음 설정으로 돌아가기 left it so): ready, 이어서 진행 connects
+    const text = cur.step === 'done' && !running && !finished ? '준비를 마쳤습니다' : LOCAL_STEP_TEXT[cur.step];
+    stepLine.textContent = i < 0 ? '' : `단계 ${i + 1}/${LOCAL_STEP_ORDER.length} · ${text}`;
+  };
+  function passwordForm() {
+    const form = el('form', 'grid');
+    const f1 = field('비밀번호', 'pw1', '', `${LOCAL_MIN_PASSWORD}자 이상`, 'password');
+    const f2 = field('비밀번호 확인', 'pw2', '', '한 번 더 입력하세요', 'password');
+    const [p1, p2] = [f1, f2].map((f) => { const i = f.querySelector('input'); i.autocomplete = 'new-password'; return i; });
+    const hint = el('p', 'result');
+    const row = button('계정 만들기', () => submit());
+    const ok = row.querySelector('button');
+    const check = () => {
+      const msg = p1.value && p1.value.length < LOCAL_MIN_PASSWORD ? `비밀번호는 ${LOCAL_MIN_PASSWORD}자 이상이어야 합니다.`
+        : p2.value && p1.value !== p2.value ? '두 비밀번호가 다릅니다.' : '';
+      hint.textContent = msg;
+      hint.className = 'result' + (msg ? ' error' : '');
+      ok.disabled = !!msg || !p1.value || p1.value !== p2.value;
+    };
+    const submit = () => { check(); if (!ok.disabled) go(p1.value); };
+    form.addEventListener('input', check);
+    form.addEventListener('submit', (e) => { e.preventDefault(); submit(); });
+    form.append(f1, f2);
+    check();
+    setTimeout(() => p1.focus(), 0);
+    return [el('p', null, `Linux 계정 ${cur.user || ''}의 비밀번호를 정하세요.\nLinux 안에서 관리자 권한이 필요할 때 씁니다. work-all은 저장하지 않습니다.`), form, hint, row];
+  }
+  function draw() {
+    drawStep();
+    const parts = [];
+    if (running) parts.push(el('p', 'local-busy', ''), el('p', 'muted', '창을 닫지 말고 기다려 주세요.'));
+    else if (finished) parts.push(el('p', 'result ok', '준비를 마쳤습니다. 연결하는 중입니다…'));
+    else {
+      if (cur.error) {
+        parts.push(el('p', 'result error', cur.error.message || '설치 중 문제가 생겼습니다.'));
+        if (LOCAL_FIX_MORE[cur.error.code]) parts.push(more(LOCAL_FIX_MORE[cur.error.code]));
+        if (cur.error.detail) { const d = more(cur.error.detail); keepText(d.querySelector('p')); parts.push(d); }
+      }
+      if (cur.needs === 'password') parts.push(...passwordForm());
+      else if (cur.needs === 'admin') parts.push(el('p', null, 'Windows에 WSL 기능을 설치합니다.\n관리자 권한을 묻는 창이 뜨면 [예]를 누르세요.'), button('설치 시작', () => go()));
+      else if (cur.needs === 'reboot') parts.push(el('p', null, 'WSL 설치를 마치려면 PC를 다시 시작해야 합니다.\n재부팅한 뒤 work-all을 다시 열면 이어서 진행합니다.'), button('다시 확인', () => go(), null));
+      else parts.push(button(cur.error ? '다시 시도' : cur.step === 'check' ? '시작' : '이어서 진행', () => go()));
+      if (cur.error && cur.step !== 'check') parts.push(button('처음부터 다시', () => restart(), 'link')); // nothing to undo before the first step
+    }
+    body.replaceChildren(...parts);
+    if (running) { const b = body.querySelector('.local-busy'); b.append(el('span', 'spin'), el('span', null, removing ? '지우는 중입니다…' : LOCAL_STEP_TEXT[cur.step] || '')); }
+  }
+  // 처음부터 다시: the work-all Linux (if any) and the setup state go (main.js wa:local-remove), then the steps start over.
+  async function restart() {
+    if (running) return;
+    if (!(await askYes('처음부터 다시 설치할까요?\nwork-all 전용 Linux를 지우고 첫 단계부터 다시 진행합니다. PC의 다른 WSL Linux는 그대로 둡니다.', '처음부터 다시', '취소', { safe: true }))) return;
+    running = removing = true;
+    draw();
+    try {
+      const r = await wa.local.remove(); // done: main reloads the window into the first-run screen
+      cur = r.ok ? await wa.local.status() : { ...cur, error: r.error };
+    } catch (err) {
+      cur = { ...cur, error: { code: 'failed', message: '지우지 못했습니다: ' + errText(err) } };
+    } finally {
+      running = removing = false;
+    }
+    draw();
+  }
+  async function go(password) {
+    if (running) return;
+    running = true;
+    draw();
+    const poll = setInterval(() => {
+      wa.local.status().then((st) => { if (running && st.step !== cur.step) { cur = { ...cur, step: st.step }; draw(); } }).catch(() => {});
+    }, 2000);
+    try {
+      cur = await wa.local.next(password === undefined ? {} : { password });
+    } catch (err) {
+      cur = { ...cur, error: { code: 'failed', message: '설치하지 못했습니다: ' + errText(err) } };
+    } finally {
+      running = false;
+      clearInterval(poll);
+    }
+    finished = cur.step === 'done' && !cur.error;
+    draw();
+  }
+  draw();
+  return { el: box };
+}
+
+async function setupScreen(defaults) {
   $('projects').replaceChildren(row('empty', [el('span', 'name', '설정을 마치면 프로젝트가 나옵니다')]));
+  const local = await wa.local.status().catch(() => null);
+  const canLocal = !!(local && local.available);
+  // A local setup begun before (a restart in between) opens on that choice, where it left off.
+  const begun = canLocal && (local.step !== 'check' || !!local.needs);
   const page = el('div', 'page');
   page.appendChild(el('h1', null, 'work-all 처음 설정'));
   page.appendChild(el('p', 'muted', '사용 방식을 고르세요. 작업 서버에서 프로젝트별로 일하려면 작업 서버 접속 정보를 입력하고, 다른 PC에서 쓰던 work-all 설정 파일(config.json)을 가져올 수도 있습니다.'));
   // Windows user names here look like first.last; the server accounts like first_last.
-  const modeForm = modeChoice('tmux');
+  const modeForm = modeChoice(begun ? 'local' : 'tmux', { local: canLocal });
   page.appendChild(card('사용 방식', modeForm));
+  const localCard = canLocal ? card('내 PC에서 쓰기', localSetupSection(local).el) : null;
+  if (localCard) page.appendChild(localCard);
   const conn = connectionSection({ user: String(defaults.user || '').replace(/\./g, '_'), port: defaults.port }, defaults.keyFile,
     { needTmux: () => modeForm.value() === 'tmux' });
   const connCard = card('서버 접속', conn.el);
@@ -5210,9 +5432,10 @@ function setupScreen(defaults) {
   sshButtons.append(bStart);
   sshNote.append(sshButtons, sshResult);
   const showMode = () => {
-    const ssh = modeForm.value() === 'ssh';
-    connCard.hidden = ssh;
-    sshNote.hidden = !ssh;
+    const m = modeForm.value();
+    connCard.hidden = m !== 'tmux';
+    sshNote.hidden = m !== 'ssh';
+    if (localCard) localCard.hidden = m !== 'local';
   };
   modeForm.addEventListener('change', showMode);
   showMode();
@@ -5250,7 +5473,7 @@ function setupScreen(defaults) {
       conn.say('가져오지 못했습니다: ' + errText(err), 'error');
     } finally { conn.busy(false); }
   });
-  page.querySelector('input[name=host]').focus();
+  if (!connCard.hidden) page.querySelector('input[name=host]').focus();
 }
 
 // --- first run of an internal build (lib/edition.js): no server address, no ways of working to pick --------
@@ -5974,13 +6197,20 @@ async function openSettings(focus) {
   // The connection: 사용 방식, 서버 접속 and the server paths. A change here reconnects, so it waits for
   // 다시 연결 in the bar at the bottom (shown once something in them changed).
   const modeForm = modeChoice((s.ui || {}).mode);
-  page.appendChild(card('사용 방식', modeForm));
+  // Local mode: the work-all Linux on this PC instead of 사용 방식 and 서버 접속 (and the other server-only cards).
+  const localMode = isLocalMode();
+  const localOff = []; // cards local mode never shows
+  const modeCard = card('사용 방식', modeForm);
+  page.appendChild(modeCard);
+  if (localMode) { localOff.push(modeCard); page.appendChild(localLinuxCard(p)); }
   const conn = connectionSection({ ...p.ssh, hasPassword: s.hasPassword }, s.keyFile, { needTmux: () => modeForm.value() === 'tmux' });
   // The work server's cards are for the tmux mode only: hidden for the SSH-session user (their values still go
   // with the save, so they come back when the mode is switched), shown as soon as 서버 tmux 세션 is picked.
   const serverCards = [];
   const serverCard = (c) => { serverCards.push(c); return c; };
-  page.appendChild(serverCard(card('서버 접속', conn.el)));
+  const connCard = serverCard(card('서버 접속', conn.el));
+  page.appendChild(connCard);
+  if (localMode) localOff.push(connCard);
 
   const paths = el('form', 'grid');
   paths.append(
@@ -5991,6 +6221,7 @@ async function openSettings(focus) {
   const advanced = el('details', 'advanced');
   advanced.append(el('summary', null, '서버 경로'), el('p', 'muted', '관리자가 알려 준 경우에만 바꿉니다.'), paths);
   const advancedCard = serverCard(card('고급', advanced)); // placed near the end of the page, below
+  if (localMode) localOff.push(advancedCard);
 
   const tabs = p.tabs || {};
   const opts = el('form', 'checks');
@@ -6021,6 +6252,7 @@ async function openSettings(focus) {
       + '답변 중이거나 질문·권한 확인 중에는 하지 않습니다. 같은 대화는 15분에 한 번만, 지금 보고 있는 창은 건너뜁니다.'))));
   const memCard = memGuardSettingsCard(s.ui && s.ui.memGuard); // renderer/memguard.js
   page.appendChild(serverCard(memCard.el));
+  if (localHidden('memory-guard')) localOff.push(memCard.el);
   if (mode === 'tmux' && PHONE_READY) { // renderer/phone.js: 폰 연결, and under it Tailscale 준비
     page.appendChild(serverCard(phoneSettingsCard()));
     page.appendChild(serverCard(tailscaleGuideCard()));
@@ -6087,7 +6319,7 @@ async function openSettings(focus) {
   const agent = agentCard(() => leave());
   page.appendChild(serverCard(agent.el));
   page.appendChild(advancedCard);
-  const admin = adminCard(p.ssh.host);
+  const admin = adminCard((p.ssh || {}).host);
   let isAdmin = false;
   page.appendChild(admin.el);
 
@@ -6118,18 +6350,20 @@ async function openSettings(focus) {
       : chanSel.value === 'server' ? '작업 서버에 올린 최신 버전을 받습니다.' : 'GitHub의 정식 버전을 받습니다.';
     updAdvanced.hidden = !server || chanSel.value !== 'server'; // the release path is the work server's
     admin.el.hidden = !server || !isAdmin;
+    chanField.style.display = localHidden('server-update-channel') ? 'none' : ''; // local mode: GitHub only (update.channelOf)
+    for (const c of localOff) c.hidden = true;
   };
   chanSel.addEventListener('change', () => { chosen = chanSel.value; showMode(); });
   showMode();
   showPage(page, 'settings');
-  if (mode === 'tmux') {
-    agent.load();
+  if (mode === 'tmux') agent.load();
+  if (mode === 'tmux' && !localHidden('accounts')) {
     wa.accountsList().then((r) => {
       if (!r.admin) return;
       isAdmin = true;
       admin.show(r.accounts);
       showMode();
-      wa.accountRequests().then((q) => { if (q.admin) admin.showRequests(q.requests); }).catch(() => {}).finally(() => { if (focus === 'accounts') toAccounts(); });
+      (localHidden('account-requests') ? Promise.resolve({}) : wa.accountRequests()).then((q) => { if (q.admin) admin.showRequests(q.requests); }).catch(() => {}).finally(() => { if (focus === 'accounts') toAccounts(); });
     }).catch(() => {});
   }
 
@@ -6352,6 +6586,7 @@ async function openFiles() {
 
   // Server folders: ~/outbox, ~/inbox and the shared folder (every account in the workshare group).
   const AREA_LABEL = { outbox: `~/${folderNames.outbox}`, inbox: `~/${folderNames.inbox}`, shared: `공유 폴더 ${folderNames.shared || '/srv/share'}` };
+  if (localHidden('shared-folder')) delete AREA_LABEL.shared; // local mode: no team server, no shared folder
   let area = load('wa.filesArea', 'outbox');
   if (!AREA_LABEL[area]) area = 'outbox';
   const areaTabs = el('div', 'tabs');
@@ -7431,7 +7666,7 @@ function setupNotes() {
   const tabs = load('wa.subTabs', load('wa.notesOpen', false) ? ['notes'] : []);
   const active = load('wa.subActive', null);
   const wasOpen = load('wa.notesOpen', false);
-  Promise.all(tabs.filter((t) => openers[t] && (t !== 'local' || tools.includes(t)) && (mode === 'tmux' || !['chat', 'files', 'docs', 'tmuxhelp', 'teamusage', 'memguard', 'assistant', 'alerts'].includes(t)))
+  Promise.all(tabs.filter((t) => openers[t] && (t !== 'local' || tools.includes(t)) && (mode === 'tmux' || !['chat', 'files', 'docs', 'tmuxhelp', 'teamusage', 'memguard', 'assistant', 'alerts'].includes(t)) && !toolLocalHidden(t))
     .map((t) => openers[t]())).then(() => {
     if (active && sub.open.has(active)) activateSub(active);
     if (!wasOpen && subShown()) showSubPanel(false);
@@ -8509,7 +8744,7 @@ async function openDocs(initialFile) {
   const proj = current && current.kind === 'window' ? projectOf(current.session) : null;
   const places = [
     ...(proj && proj.main ? [[proj.main, `프로젝트 · ${proj.name}`]] : []),
-    ['~/outbox', '~/outbox'], ['~/inbox', '~/inbox'], [folderNames.shared || '/srv/share', '공유 폴더'], ['~/project', '~/project 전체'],
+    ['~/outbox', '~/outbox'], ['~/inbox', '~/inbox'], ...(localHidden('shared-folder') ? [] : [[folderNames.shared || '/srv/share', '공유 폴더']]), ['~/project', '~/project 전체'],
   ];
   const view = docsView({
     places,

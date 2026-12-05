@@ -47,6 +47,35 @@ function areaDir(profile, area) {
   return area === 'shared' ? shellQuote(f.shared) : '~/' + (area === 'inbox' ? f.inbox : f.outbox);
 }
 
+// The path prefixes the terminal may offer to receive from, as [prefix, area]: ~/<folder>/ and /home/<user>/<folder>/
+// for the two folders under the home, <shared>/ for the shared one (not in local mode: the PC's own Linux has no
+// team shared folder).
+function areaPrefixes(profile, user) {
+  const f = folders(profile);
+  const out = [];
+  for (const [area, dir] of [['outbox', f.outbox], ['inbox', f.inbox]]) {
+    out.push([`~/${dir}/`, area]);
+    if (user && remote.isSafeName(user)) out.push([`/home/${user}/${dir}/`, area]);
+  }
+  if (!remote.isLocal(profile)) out.push([`${f.shared}/`, 'shared']);
+  return out;
+}
+
+// A path printed in the terminal -> { area, name } when it is a file directly in an area folder, else null.
+// Exact prefix, no '/' or '..' or control characters in the name, at most 4096 characters.
+function areaFileOf(profile, user, p) {
+  if (typeof p !== 'string' || p.length > 4096) return null;
+  let prefixes;
+  try { prefixes = areaPrefixes(profile, user); } catch { return null; }
+  for (const [prefix, area] of prefixes) {
+    if (!p.startsWith(prefix)) continue;
+    const name = p.slice(prefix.length);
+    if (!name || name === '.' || name === '..' || name.includes('/') || /[\x00-\x1f]/.test(name)) return null;
+    return { area, name };
+  }
+  return null;
+}
+
 // --- tar writer ------------------------------------------------------------------------------------
 
 function octal(b, off, width, value) {
@@ -174,7 +203,8 @@ async function plan(paths, profile, signal) {
 // --- transfers -------------------------------------------------------------------------------------
 
 function sshSpawn(sshPath, profile, command, stdin) {
-  const p = spawn(sshPath, [...remote.sshArgs(profile, { tty: false }), command],
+  const L = remote.launch(sshPath, profile, { tty: false });
+  const p = spawn(L.file, [...L.args, command],
     { stdio: [stdin ? 'pipe' : 'ignore', 'pipe', 'pipe'], windowsHide: true });
   p.stderr.setEncoding('utf8');
   return p;
@@ -390,6 +420,33 @@ function localName(name) {
   return n || '_';
 }
 
+// Whether a received file may be opened with its default app: not a type Windows (or a Mac) would run or install.
+// name is the local name; case and trailing dots/spaces (which Windows drops) do not matter.
+const RUNNABLE = new Set(['exe', 'bat', 'cmd', 'com', 'lnk', 'ps1', 'psm1', 'vbs', 'vbe', 'js', 'jse', 'wsf', 'wsh', 'hta', 'msi', 'msp', 'scr', 'cpl', 'jar', 'url', 'reg', 'pif', 'appref-ms']);
+function opensDirectly(name) {
+  const n = String(name).replace(/[. ]+$/, '').toLowerCase();
+  const i = n.lastIndexOf('.');
+  return i < 0 || !RUNNABLE.has(n.slice(i + 1));
+}
+
+// Where a server file goes in the receive folder, without ever overwriting a different file: the first of
+// name, name (2).ext, ... that is free (-> fresh: true) or already holds this very file (same size, mtime within
+// 2 s: downloadOne sets the server's mtime -> fresh: false). names: the folder's entries; statOf(name) ->
+// { size, mtimeMs } | null. The folder is taken as case-insensitive, as Windows' is.
+function pickLocal(entry, names, statOf) {
+  const base = localName(entry.name);
+  const lower = new Map(names.map((n) => [n.toLowerCase(), n]));
+  for (let n = 1; ; n++) {
+    const c = n === 1 ? base : nth(base, n);
+    const have = lower.get(c.toLowerCase());
+    if (!have) return { name: c, fresh: true };
+    const st = statOf(have);
+    if (st && st.size === entry.size && Math.abs(st.mtimeMs - entry.mtime) <= 2000) return { name: have, fresh: false };
+    if (n > 1000) throw new Error('too many copies');
+  }
+}
+const nth = (name, n) => { const ext = path.extname(name); return `${name.slice(0, name.length - ext.length)} (${n})${ext}`; };
+
 // Streams one file of an area into a temp file next to dest, checks the size, then renames it to dest.
 async function downloadOne(sshPath, profile, file, dest, { onBytes, signal, area = 'outbox' } = {}) {
   if (aborted(signal)) throw canceled();
@@ -425,4 +482,4 @@ async function downloadOne(sshPath, profile, file, dest, { onBytes, signal, area
   }
 }
 
-module.exports = { IMAGE_EXT, DEFAULTS, SHARED_DEFAULT, AREAS, areaDir, shellQuote, folders, tarHeader, plan, upload, listOutbox, deleteOutbox, freeName, freePath, clipName, localName, downloadOne };
+module.exports = { IMAGE_EXT, DEFAULTS, SHARED_DEFAULT, AREAS, areaDir, shellQuote, folders, tarHeader, plan, upload, listOutbox, deleteOutbox, freeName, areaPrefixes, areaFileOf, pickLocal, opensDirectly, freePath, clipName, localName, downloadOne };

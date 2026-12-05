@@ -124,6 +124,7 @@ test('commands: the agent line, the session id and the folder are checked; nothi
   assert.deepStrictEqual(ac.promptFrame('한글'), Buffer.from('6\n한글'), 'the length is in bytes');
   execFileSync('sh', ['-n', '-c', ac.runCommand('/home/u/project/p', 'claude', '7e6b9375-f0af-4825-aba3-6dc80ac1d02b')]);
   assert.strictEqual(ac.connectionId({ ssh: { user: 'u', host: 'h' } }), 'u@h:22');
+  assert.strictEqual(ac.connectionId({ kind: 'local', wsl: { distro: 'work-all', user: 'leejh' } }), 'leejh@local');
 });
 
 test('conversations: one file per connection and project, checked, capped in size and count', (t) => {
@@ -304,4 +305,26 @@ test('a saved conversation that cannot be read is an error, not an empty one', (
   t.after(() => rmTree(dir));
   fs.writeFileSync(ac.convFile(dir, 'u@h:22', 'p'), '{"conn":"u@h:22","key":"p","conv":{"claude":');
   assert.throws(() => ac.readConv(dir, 'u@h:22', 'p'), SyntaxError);
+});
+
+// A local profile: AgentRuns spawns what its launch() gives (the hub's wsl.exe line), not ssh.
+test('AgentRuns uses its launch option: the run goes through fake-wsl for a local profile', async (t) => {
+  const home = serverHome(t, '#!/bin/sh\npwd > "$HOME/cwd"\ncat > "$HOME/stdin"\ncat "$HOME/lines.jsonl"\n');
+  fs.writeFileSync(path.join(home, 'lines.jsonl'), CLAUDE_LINES.map((o) => JSON.stringify(o)).join('\n') + '\n');
+  fs.mkdirSync(path.join(home, 'tmp'), { recursive: true });
+  const env = { ...process.env, WA_TEST_HOME: home, PATH: '/usr/bin:/bin', TMPDIR: path.join(home, 'tmp') };
+  const local = { kind: 'local', wsl: { distro: 'work-all', user: 'tester' } };
+  const fakeWsl = path.join(__dirname, 'fake-wsl');
+  const spawned = [];
+  const run = (cmd, args, o) => { spawned.push(cmd); return spawn(cmd, args, { ...o, env }); };
+  const runs = new ac.AgentRuns({ spawn: run, sshPath: '/nonexistent/ssh', launch: () => remote.launch('/nonexistent/ssh', local, { tty: false, wslPath: fakeWsl }) });
+  const proj = path.join(home, 'project', 'p1');
+  const done = ended(runs, 'p1');
+  runs.start('p1', proj, 'claude', null, 'hello');
+  const r = await done;
+  assert.deepStrictEqual(spawned, [fakeWsl]);
+  assert.strictEqual(r.info.code, 0);
+  assert.strictEqual(r.info.started, true);
+  assert.strictEqual(fs.readFileSync(path.join(home, 'stdin'), 'utf8'), 'hello');
+  assert.strictEqual(fs.readFileSync(path.join(home, 'cwd'), 'utf8').trim(), fs.realpathSync(proj));
 });

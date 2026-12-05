@@ -5,6 +5,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const remote = require('./remote');
 
 function launcherPath() {
   if (process.env.WORK_ALL_DATA) return path.join(process.env.WORK_ALL_DATA, 'config.json');
@@ -39,7 +40,7 @@ function loadProfile(argv, ownPath) {
     if (!fs.existsSync(f)) return false;
     if (explicit) return true;
     const c = readConfig(f);
-    return Array.isArray(c.profiles) && c.profiles.some((x) => x && x.ssh);
+    return Array.isArray(c.profiles) && c.profiles.some((x) => x && (x.ssh || remote.isLocal(x)));
   };
   const file = list.find(usable);
   if (!file) {

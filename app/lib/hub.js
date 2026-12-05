@@ -49,14 +49,16 @@ const isTmuxId = (id) => id === 'tmux' || /^tmux-\d{1,3}$/.test(String(id));
 class Hub extends EventEmitter {
   // server: false for the SSH-session user, whose profile is only the update account (maybe not given yet):
   // nothing here runs on it, so it is not checked.
-  constructor(profile, { sshPath = 'ssh', pollMs = 3000, localShell, autoCompact, compactDelayMs = 2000, server = true } = {}) {
+  constructor(profile, { sshPath = 'ssh', wslPath = process.env.WA_WSL || platform.wslPath, pollMs = 3000, localShell, autoCompact, compactDelayMs = 2000, server = true } = {}) {
     super();
     this.profile = profile;
     this.sshPath = sshPath;
+    this.wslPath = wslPath;
     this.pollMs = pollMs;
     this.localShell = localShell || platform.localShell;
     this.localShellArgs = localShell ? [] : platform.localShellArgs; // a Mac's zsh as a login shell (PATH)
-    this.control = new ControlChannel(sshPath, server ? remote.sshArgs(profile, { tty: false }) : []);
+    const L = server ? remote.launch(sshPath, profile, { tty: false, wslPath }) : { file: sshPath, args: [] };
+    this.control = new ControlChannel(L.file, L.args);
     this.panes = [];          // parseProbe: sessions with their windows
     this.dirs = [];           // parseProjects: folders under ~/project and their repo
     this.root = null;         // ~/project, resolved (parseProjectRoot)
@@ -138,7 +140,7 @@ class Hub extends EventEmitter {
     // Follow moves made inside tmux (prefix s, prefix n, kill-session) as well. list-clients, not
     // display-message -c: that one reads the most recently active client's window, whichever -c names.
     if ([...this.clients.values()].some((c) => c.tty)) script += "tmux list-clients -F 'WA_CUR=#{client_tty}=#{session_name}:#{window_index}' 2>/dev/null\n";
-    if (scan) script += remote.projectsScript();
+    if (scan) script += remote.projectsScript(remote.isLocal(this.profile) ? { links: '/mnt/' } : {}); // local: Windows folder links
     const r = await this.control.run(script, this.firstPoll ? FIRST_POLL_MS : 15000);
     this.firstPoll = false;
     this.panes = remote.parseProbe(r.out);
@@ -321,13 +323,16 @@ class Hub extends EventEmitter {
     return false;
   }
 
+  // The program and arguments that reach the work server (ssh, or wsl.exe for a local profile); the caller adds the command.
+  launch(tty) { return remote.launch(this.sshPath, this.profile, { tty, wslPath: this.wslPath }); }
+
   watchNotify() {
     if (this.closed) return;
     // ssh -T gives no SIGHUP on disconnect: tail would live on until the next write. cat ends on
     // stdin EOF (ssh gone) and takes tail with it.
     const cmd = "sh -c 'tail -n 0 -F ~/.claude/notify.log 2>/dev/null & p=$!; cat >/dev/null; kill $p'";
-    const p = spawn(this.sshPath, [...remote.sshArgs(this.profile, { tty: false }), cmd],
-      { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+    const L = this.launch(false);
+    const p = spawn(L.file, [...L.args, cmd], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
     this.notifyProc = p;
     let buf = '';
     p.stdin.on('error', () => {});
@@ -425,13 +430,15 @@ class Hub extends EventEmitter {
       // The first client attaches through the work script like attach.cmd; the others go straight to a
       // grouped session showing their window.
       const cmd = id === 'tmux' ? remote.attachCommand(this.profile, c.session, cid) : remote.attachGroupCommand(c.session, c.window, cid);
-      file = this.sshPath; args = [...remote.sshArgs(this.profile, { tty: true }), cmd];
+      const L = this.launch(true);
+      file = L.file; args = [...L.args, cmd];
       c.id = cid;
       c.tty = null;
       c.ready = null;
       this.clientTty(id).catch(() => {}); // start looking now; selectWindow reports a failure
     } else if (id === 'btop') {
-      file = this.sshPath; args = [...remote.sshArgs(this.profile, { tty: true }), remote.btopCommand(this.profile.paths && this.profile.paths.btop)];
+      const L = this.launch(true);
+      file = L.file; args = [...L.args, remote.btopCommand(this.profile.paths && this.profile.paths.btop)];
     } else {
       throw new Error('unknown terminal ' + id);
     }

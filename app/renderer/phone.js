@@ -2,7 +2,7 @@
 // the app, the paired phones with 삭제, 앱 설치 QR (a download link for an Android phone without the app), 아이폰 설치 QR
 // (the itms-services link, main.js wa:phone-ios-qr), and under it the Tailscale 준비 guide (main.js wa:tailscale-*,
 // lib/tailscale.js). Work-server (tmux) mode only.
-/* global keepText, wa, el, card, more, flash, errText, askYes, qrcode */
+/* global keepText, wa, el, card, more, flash, errText, askYes, qrcode, localHidden */
 'use strict';
 
 // 설정 shows the card (main.js never starts the link unless it was switched on there). false hides it again.
@@ -50,7 +50,8 @@ function phoneSettingsCard() {
     bInstall.disabled = !s.on || !s.apk;
     bInstall.title = s.on && !s.apk ? 'PC가 아직 앱 설치 파일을 받지 못했습니다' : '';
     bIos.disabled = !s.on;
-    bIos.hidden = !!s.iosApp && s.iosApp.error === 'windows';
+    bIos.hidden = (!!s.iosApp && s.iosApp.error === 'windows') || localHidden('phone-apk-cache');
+    bInstall.hidden = localHidden('phone-apk-cache'); // local mode: no team server's /srv to cache the apps from
     state.textContent = !s.enabled ? '꺼져 있습니다.'
       : s.on ? `열려 있습니다 · Tailscale ${s.address}:${s.port} · 지금 연결된 폰 ${s.connected.length}대`
         : PHONE_ERRORS[s.error] || (s.error ? `열지 못했습니다: ${s.error}` : '여는 중입니다…');

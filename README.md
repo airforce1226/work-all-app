@@ -4,9 +4,9 @@
 
 [한국어](README.ko.md)
 
-work-all is a desktop app for Windows and macOS for running many Claude Code and Codex sessions on a Linux work server instead of your laptop. Each agent runs in tmux on the server; one app on the PC shows them all and lets you answer them. Close the laptop and the agents keep working. When one finishes or asks a question, you get a notification.
+work-all is a desktop app for Windows and macOS for running many Claude Code and Codex sessions on a Linux work server instead of your laptop. Each agent runs in tmux on the server; one app on the PC shows them all and lets you answer them. Close the laptop and the agents keep working. When one finishes or asks a question, you get a notification. On Windows you can also run it on your own PC with no server at all (local mode).
 
-**Download**: [Windows (work-all-Setup.exe)](https://github.com/airforce1226/work-all-releases/releases/latest/download/work-all-Setup.exe) · [macOS, Apple Silicon (work-all-mac.dmg)](https://github.com/airforce1226/work-all-releases/releases/latest/download/work-all-mac.dmg) · [all release files](https://github.com/airforce1226/work-all-releases/releases/latest). You need to set up a work server first (step 1 below).
+**Download**: [Windows (work-all-Setup.exe)](https://github.com/airforce1226/work-all-releases/releases/latest/download/work-all-Setup.exe) · [macOS, Apple Silicon (work-all-mac.dmg)](https://github.com/airforce1226/work-all-releases/releases/latest/download/work-all-mac.dmg) · [all release files](https://github.com/airforce1226/work-all-releases/releases/latest). You can start on your own Windows PC with no server, or set up a work server (see "Two ways to start").
 
 ## Who it is for
 
@@ -28,7 +28,7 @@ work-all is a desktop app for Windows and macOS for running many Claude Code and
 
 ## How it differs from running agents on your PC
 
-One thing first: the Claude and Codex models run in each vendor's cloud either way. What your computer runs is the agent program and the work the agent starts: builds, tests, package installs, containers. work-all moves that part to a work server. The PC keeps only the screen and an SSH connection.
+One thing first: the Claude and Codex models run in each vendor's cloud either way. What your computer runs is the agent program and the work the agent starts: builds, tests, package installs, containers. With a work server, work-all moves that part to the server and the PC keeps only the screen and an SSH connection. In local mode the agents run in a Linux inside WSL on your PC, so this table's server column does not apply.
 
 | | Directly on your PC | work-all with a work server |
 |---|---|---|
@@ -39,7 +39,7 @@ One thing first: the Claude and Codex models run in each vendor's cloud either w
 | Knowing when it is done | You keep checking the window | A notification and a status mark when it finishes or asks |
 | Using it as a team | Everyone has their own setup | One server with an account per person, created by an admin in the app |
 | Where the code lives | Each person's PC | The work server |
-| What you need | A PC | A Linux server with sudo, and an address the PC can reach over SSH |
+| What you need | A PC | A Linux server with sudo, and an address the PC can reach over SSH (local mode needs no server) |
 
 ### Measured on a real server
 
@@ -53,16 +53,24 @@ Session counts and memory vary with the day's work. These numbers do not include
 
 ## When it does not fit
 
-- You need a Linux server you can use. Without one, the app can still manage saved SSH sessions, but most of what it offers comes from the work server.
+- With no server, only Windows can run it, on your own PC (local mode). Local mode needs Windows 10 22H2 or 11, and agents stop when the PC sleeps or shuts down. On a Mac you need a Linux work server for now.
 - On a Mac, Apple Silicon (M1 or later) is required; Intel Macs are not supported. A few Windows-only extras are missing on the Mac: opening a remote desktop in the separate Windows Remote Desktop window (the remote desktop tab inside the app works), importing MobaXterm sessions, and installing Tailscale from the app.
-- The PC needs a working SSH connection to the server at all times.
+- With a work server, the PC needs a working SSH connection to the server at all times.
 
 The screens and features are described in detail in [app/README.md](app/README.md).
+
+## Two ways to start
+
+- **On this PC (no server).** Windows only. work-all sets up its own Linux inside WSL 2 on your PC and runs the agents there. You need nothing else. It is the quickest way to try it.
+- **On a work server.** A Linux server runs the agents, so they keep working when your PC is off. Choose this for long tasks and for teams.
+
+You pick one on the first-run screen. The rest of this page covers the work server; local mode is described under "Using it on this PC" below.
 
 ## Requirements
 
 - Work server: Ubuntu 22.04, 24.04 or 26.04, Debian 12 or 13, or RHEL, Rocky Linux or AlmaLinux 9; sudo rights; an address the PC can reach over SSH (port 22).
-- PC: Windows 10 or 11 with the OpenSSH client. Recent Windows versions include it; if yours does not, turn it on under Settings > Apps > Optional features.
+- Local mode (Windows only): Windows 10 22H2 (build 19045 or later) or Windows 11, 64-bit Intel or AMD, with virtualization turned on in the BIOS or UEFI, and about 1 GB of free disk space. No server and no SSH are needed.
+- PC for a work server: Windows 10 or 11 with the OpenSSH client. Recent Windows versions include it; if yours does not, turn it on under Settings > Apps > Optional features.
 - Mac: macOS 12 or later on Apple Silicon. The built-in ssh is all it needs.
 
 ## 1. Set up the work server (admin, once)
@@ -93,6 +101,25 @@ The installer is not code-signed, so Windows SmartScreen may warn you. Click `Mo
 3. Click `Save and connect` to open the main window.
 
 Once connected with the admin account, create team members' accounts under Settings > Accounts and give each person the server address and their initial password. They then follow steps 2 and 3.
+
+## Using it on this PC (local mode)
+
+On the first-run screen, choose `Use on this PC (no server)`. You need no server and no SSH.
+
+1. work-all checks WSL (Windows Subsystem for Linux). If it is missing, Windows asks once for administrator permission (UAC). Choose `Yes`. You may need to restart the PC once. After the restart, open work-all again and it continues where it stopped.
+2. work-all installs Ubuntu 24.04 as its own distro, `work-all`, under `%LOCALAPPDATA%\work-all\wsl`. It never touches your other WSL distros.
+3. You choose a Linux password, entered twice (at least 8 characters). Then work-all installs the work environment and opens the main window.
+
+If you have no `%USERPROFILE%\.wslconfig` setting for it, work-all adds a memory-return setting there so WSL gives unused memory back to Windows. Existing values are never changed.
+
+How it works day to day:
+
+- Agents keep running after you close the app, for as long as their sessions exist. They stop when the PC sleeps or shuts down, because the work is on this PC. For work that must outlive your PC, use a work server.
+- Projects live in the Linux home (`~/project`) by default. Right-click a project for `Open in File Explorer` (and `Open in VS Code` if VS Code is installed). The new-project dialog has `Add a Windows folder` to use a PC folder as a project; git, npm and builds are several times slower there.
+- The agents can read your PC's files, as Claude Code does when you run it on Windows. Run them only on work you trust them with.
+- Not shown in local mode, because they need a server: account management and account requests, team usage, the login and command log, team chat and the shared folder, the choice of update channel, the Server memory guard and the phone app cache.
+- Settings has a `Local Linux` card. `Stop local agents` closes every agent and shell window and keeps your files; it frees the PC memory they used. `Back to first-time setup` keeps the Linux and its projects, so you can connect a work server instead or carry on with `Use on this PC`. `Remove local Linux` deletes the work-all Linux and everything in it, after you confirm.
+- Local mode is in the public build for Windows only. A Mac version is planned.
 
 ## Language
 

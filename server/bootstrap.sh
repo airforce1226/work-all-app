@@ -3,6 +3,7 @@
 # (app/tools/server-bundle.sh: work-all-server/) or from server/ of the repository:
 #   sudo bash bootstrap.sh --admin <account> [--shared-login <email>]... [--allow-password-login]
 #                          [--replace-tmux-conf] [--force]
+#   sudo bash bootstrap.sh --local <user> [--replace-tmux-conf] [--force]     one person's own machine (a WSL distro)
 #   bash bootstrap.sh --check     read-only: what is in place (root sees more); exit 1 when something is missing
 #   bash bootstrap.sh --help
 # Steps: 1 checks (root, OS), 2 packages (apt or dnf; btop optional, from EPEL on RHEL), 3 groups workshare,
@@ -14,6 +15,11 @@
 # (shared AI logins from --shared-login; without it the ones already configured stay), 10 SSH password login
 # (new accounts log in first with their initial password; --allow-password-login turns it on in sshd_config.d
 # for the groups wa-user and wa-admin only), 11 SELinux labels, 12 summary.
+# --local <user> (the app's local mode: a dedicated WSL 2 distro on the person's own PC, run as root, systemd
+# off): <user> must already exist. Runs steps 1 checks, 2 packages, 4 /srv/work-all only (no /srv/share), 5, 6 and
+# 7 (the notify hook and the status line of <user>, installed as that user), 12. No groups, admin account,
+# install-admin, install-usage, SSH or SELinux steps; --admin, --shared-login and --allow-password-login are
+# refused (exit 2). --check --local <user> reports only those pieces.
 # Safe to run again: what is in place is skipped, and a newer bundle updates the tools, the agent template,
 # the hooks, tmux.conf and work; the accounts' homes and data are never touched. An older bundle than the one
 # installed (/srv/work-all/VERSION) is refused unless --force. A failure names its step, the command, its exit
@@ -54,6 +60,7 @@ usage() {
   cat <<EOF
 사용법:
   sudo bash $SELF --admin <계정> [옵션]   빈 서버를 work-all 작업 서버로 준비합니다(다시 실행하면 업데이트)
+  sudo bash $SELF --local <계정> [옵션]   내 PC 하나를 작업 서버로 준비합니다(WSL 배포판용: 계정·그룹·공유 폴더·SSH 없이)
   bash $SELF --check                     바꾸지 않고 무엇이 있는지만 봅니다(root면 더 많이 봅니다)
 
 옵션:
@@ -61,6 +68,8 @@ usage() {
   --shared-login <이메일>    사용량 현황에서 모두가 보는 공용 AI 로그인(여러 번 쓸 수 있음)
   --allow-password-login     SSH 비밀번호 로그인이 꺼져 있으면 work-all 계정(wa-user, wa-admin)에만 켭니다
                              (새 계정은 처음에 관리자가 받은 처음 비밀번호로 로그인)
+  --local <계정>             내 PC 전용(로컬 모드). 이미 있는 리눅스 계정 하나에 알림 훅과 상태 줄을 넣습니다.
+                             --admin, --shared-login, --allow-password-login과는 함께 쓰지 않습니다
   --replace-tmux-conf        직접 만든 /etc/tmux.conf와 /usr/local/bin/work도 바꿉니다(.bak-<시각>으로 백업)
   --force                    지원하지 않는 OS에서도 진행하고(패키지 설치는 건너뜀), 설치된 것보다 오래된 묶음도 설치합니다
 지원 OS: Ubuntu 22.04·24.04·26.04, Debian 12·13, RHEL·Rocky Linux·AlmaLinux 9
@@ -68,7 +77,7 @@ EOF
 }
 die_usage() { echo "!! $1" >&2; echo "도움말: bash $SELF --help" >&2; exit 2; }
 
-ADMIN='' ALLOW_PW='' REPLACE='' FORCE='' CHECK=''
+ADMIN='' ALLOW_PW='' REPLACE='' FORCE='' CHECK='' LOCAL=''
 SHARED=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -76,6 +85,8 @@ while [ $# -gt 0 ]; do
     --admin=*) ADMIN=${1#*=}; shift ;;
     --shared-login) [ $# -ge 2 ] || die_usage "--shared-login 뒤에 이메일을 쓰세요"; SHARED+=("$2"); shift 2 ;;
     --shared-login=*) SHARED+=("${1#*=}"); shift ;;
+    --local) [ $# -ge 2 ] || die_usage "--local 뒤에 계정 이름을 쓰세요"; LOCAL=$2; shift 2 ;;
+    --local=*) LOCAL=${1#*=}; shift ;;
     --allow-password-login) ALLOW_PW=1; shift ;;
     --replace-tmux-conf) REPLACE=1; shift ;;
     --force) FORCE=1; shift ;;
@@ -84,7 +95,13 @@ while [ $# -gt 0 ]; do
     *) die_usage "모르는 옵션입니다: $1" ;;
   esac
 done
-if [ -z "$CHECK" ]; then
+if [ -n "$LOCAL" ] || [[ " ${ORIG_ARGS[*]} " == *" --local "* ]]; then
+  [ -z "$ADMIN" ] || die_usage "--local(내 PC 전용)은 --admin과 함께 쓸 수 없습니다. 계정 관리는 서버용입니다"
+  [ ${#SHARED[@]} -eq 0 ] || die_usage "--local(내 PC 전용)은 --shared-login과 함께 쓸 수 없습니다. 공용 AI 로그인은 서버용입니다"
+  [ -z "$ALLOW_PW" ] || die_usage "--local(내 PC 전용)은 --allow-password-login과 함께 쓸 수 없습니다. SSH는 쓰지 않습니다"
+  [[ "$LOCAL" =~ $LOOSE_RE ]] || die_usage "계정 이름으로 쓸 수 없습니다: $LOCAL (영문 소문자로 시작, 소문자·숫자·_·- 32자까지)"
+  [[ "$RESERVED" != *" $LOCAL "* ]] || die_usage "--local 계정으로 쓸 수 없는 이름입니다: $LOCAL (root나 그룹 이름 말고 사람 계정을 쓰세요)"
+elif [ -z "$CHECK" ]; then
   [ -n "$ADMIN" ] || die_usage "--admin <계정>이 필요합니다(계정 관리를 맡을 관리자 계정)"
   [[ "$ADMIN" =~ $LOOSE_RE ]] || die_usage "계정 이름으로 쓸 수 없습니다: $ADMIN (영문 소문자로 시작, 소문자·숫자·_·- 32자까지)"
   [[ "$RESERVED" != *" $ADMIN "* ]] || die_usage "관리자 계정으로 쓸 수 없는 이름입니다: $ADMIN (root나 그룹 이름 말고 사람 계정을 쓰세요)"
@@ -102,6 +119,16 @@ if [ -n "$DRY" ]; then
   MY_EUID=${WA_BOOTSTRAP_EUID:-0}
 else
   export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+fi
+if [ -n "$LOCAL" ] && [ -z "$CHECK" ]; then
+  getent passwd "$LOCAL" >/dev/null || die_usage "리눅스 계정 $LOCAL이 없습니다. --local은 이미 있는 계정에 설정하므로 먼저 계정을 만드세요(adduser $LOCAL)"
+fi
+# The home of the --local account (dry mode and --check: under WA_ROOT).
+LOCAL_HOME=''
+if [ -n "$LOCAL" ]; then
+  if [ -n "$DRY$CHECK" ]; then LOCAL_HOME=$R/home/$LOCAL
+  else LOCAL_HOME=$(getent passwd "$LOCAL" | cut -d: -f6); fi
+  [ -n "$LOCAL_HOME" ] || LOCAL_HOME=/home/$LOCAL
 fi
 WA=$R/srv/work-all
 SHARE=$R/srv/share
@@ -272,7 +299,7 @@ check() {
     printf '%s  %s: %s\n' "$1" "$2" "$3"
     [ "$1" != 없음 ] || missing=$((missing + 1))
   }
-  echo "work-all 서버 점검(바꾸는 것 없음)"
+  echo "work-all 서버 점검(바꾸는 것 없음)${LOCAL:+ - 내 PC 전용(--local $LOCAL)}"
   if [ -r "$OS_RELEASE" ]; then
     v="$(osr ID) $(osr VERSION_ID)"
     case "$v" in
@@ -288,10 +315,14 @@ check() {
     elif [ -f "$here/${f##*/}" ] && ! cmp -s "$here/${f##*/}" "$R$f"; then item 있음 "$f" "work-all 것, 이 번들과 다름(다시 실행하면 바뀜)"
     else item 있음 "$f" "work-all 것"; fi
   done
-  for g in workshare wa-user wa-admin; do
+  [ -z "$LOCAL" ] || for f in toast-log.py statusline.py; do
+    if [ -f "$LOCAL_HOME/.claude/hooks/$f" ]; then item 있음 "$LOCAL의 $f" "~/.claude/hooks/$f"; else item 없음 "$LOCAL의 $f" "$LOCAL_HOME/.claude/hooks/$f가 없습니다"; fi
+  done
+  [ -n "$LOCAL" ] || for g in workshare wa-user wa-admin; do
     if getent group "$g" >/dev/null 2>&1; then item 있음 "그룹 $g" "$(getent group "$g" | cut -d: -f4)"; else item 없음 "그룹 $g" "없습니다"; fi
   done
-  if [ -d "$SHARE" ]; then
+  if [ -n "$LOCAL" ]; then :
+  elif [ -d "$SHARE" ]; then
     read -r m o g < <(meta "$SHARE")
     if [ "$m" = 3770 ] && [ "$g" = workshare ]; then item 있음 /srv/share "$o:$g $m"; else item 경고 /srv/share "$o:$g $m (기본은 root:workshare 3770)"; fi
   else item 없음 /srv/share "없습니다"; fi
@@ -300,6 +331,8 @@ check() {
   for f in "${HOOK_FILES[@]}"; do [ -f "$WA/hook/$f" ] || v+=" $f"; done
   if [ -z "$v" ]; then item 있음 "알림 훅" "/srv/work-all/hook"; else item 없음 "알림 훅" "빠짐:$v"; fi
   if [ -f "$WA/VERSION" ]; then item 있음 VERSION "$(tr '\n' ' ' < "$WA/VERSION")"; else item 없음 VERSION "/srv/work-all/VERSION이 없습니다"; fi
+  if [ -n "$LOCAL" ]; then :   # no accounts, timers, SSH or SELinux in the local profile
+  else
   if [ -x "$R/usr/local/sbin/wa-account" ]; then item 있음 wa-account "/usr/local/sbin/wa-account"; else item 없음 wa-account "없습니다"; fi
   if [ -e "$R/etc/sudoers.d/wa-account" ]; then item 있음 sudoers "/etc/sudoers.d/wa-account"
   elif [ ! -x "$R/etc/sudoers.d" ] || [ ! -r "$R/etc/sudoers.d" ]; then item 경고 sudoers "root로 실행해야 확인할 수 있습니다"
@@ -323,9 +356,11 @@ check() {
     if [ "${v:-0}" -gt 0 ]; then item 경고 SELinux "최근 거부 ${v}건: sudo ausearch -m avc -ts recent 로 보세요(다시 실행하면 라벨을 고칩니다)"
     else item 있음 SELinux "최근 거부 없음"; fi
   fi
+  fi
   echo
   if [ "$missing" -eq 0 ]; then echo "필요한 것이 모두 있습니다."; return 0; fi
-  echo "빠진 것 ${missing}개: sudo bash $SELF --admin <관리자 계정> 으로 채웁니다."
+  if [ -n "$LOCAL" ]; then echo "빠진 것 ${missing}개: sudo bash $SELF --local $LOCAL 로 채웁니다."
+  else echo "빠진 것 ${missing}개: sudo bash $SELF --admin <관리자 계정> 으로 채웁니다."; fi
   return 1
 }
 
@@ -403,9 +438,11 @@ if [ -z "$FAMILY" ]; then
   [ -n "$FORCE" ] || fail "" "" "지원하지 않는 OS입니다: $OS_NAME. 지원: Ubuntu 22.04·24.04·26.04, Debian 12·13, RHEL·Rocky Linux·AlmaLinux 9. 그래도 진행하려면 --force를 붙이세요(패키지 설치는 건너뜀)."
   warn "지원하지 않는 OS($OS_NAME)지만 --force로 진행합니다"
 fi
-[ -n "$HAVE_SYSTEMD" ] || warn "systemd가 돌지 않습니다(컨테이너 등). 타이머(sweep, 사용량 수집)는 설치하지 않습니다"
+[ -n "$HAVE_SYSTEMD" ] || [ -n "$LOCAL" ] || warn "systemd가 돌지 않습니다(컨테이너 등). 타이머(sweep, 사용량 수집)는 설치하지 않습니다"
 # The admin: an existing person (uid 1000-59999, a login shell), or a new name by wa-account's rule.
-if pwline=$(getent passwd "$ADMIN"); then
+if [ -n "$LOCAL" ]; then
+  note "이 PC의 계정: $LOCAL (내 PC 전용 설정: 계정·그룹·공유 폴더·SSH는 건드리지 않습니다)"
+elif pwline=$(getent passwd "$ADMIN"); then
   a_uid=$(cut -d: -f3 <<< "$pwline") a_shell=$(cut -d: -f7 <<< "$pwline")
   if ! [[ "$a_uid" =~ ^[0-9]+$ ]] || [ "$a_uid" -lt 1000 ] || [ "$a_uid" -ge 60000 ] || [ -z "$a_shell" ] \
     || [[ "$a_shell" == */nologin || "$a_shell" == */false ]]; then
@@ -462,14 +499,17 @@ else
 fi
 
 # --- 3 ---
+if [ -z "$LOCAL" ]; then
 step 3 그룹
 for g in workshare wa-user wa-admin; do
   if getent group "$g" >/dev/null; then skip "그룹 $g"; else run groupadd -f "$g"; fi
 done
+fi
 
 # --- 4 ---
 step 4 폴더
-if [ -d "$SHARE" ]; then
+if [ -n "$LOCAL" ]; then :   # no shared folder for one person
+elif [ -d "$SHARE" ]; then
   read -r m o g < <(meta "$SHARE")
   if [ "$m" = 3770 ] && [ "$o" = root ] && [ "$g" = workshare ]; then skip "$SHARE (root:workshare 3770)"
   else warn "$SHARE가 이미 있어 권한($o:$g $m)을 그대로 둡니다. 기본으로 바꾸려면: sudo chown root:workshare /srv/share && sudo chmod 3770 /srv/share"; fi
@@ -548,6 +588,20 @@ else
   else warn "VERSION 파일이 없어(번들이 아니라 저장소에서 실행) $WA/VERSION은 쓰지 않습니다"; fi
 fi
 
+if [ -n "$LOCAL" ]; then
+# --- 7 (local) ---
+# The notify hook and the status line of the account, installed as that account from the copy in /srv/work-all/hook
+# (the root-only bundle copy is not readable by it).
+step 7 "알림 훅과 상태 줄"
+hook_dir=$WA/hook
+if [ -z "$DRY" ] && [ ! -f "$hook_dir/install-notify-hook.sh" ]; then
+  fail "" "" "$hook_dir/install-notify-hook.sh가 없습니다. 앞 단계(agent·훅)가 끝나지 않았습니다. 같은 명령을 다시 실행하세요."
+fi
+[ -n "$DRY" ] || command -v runuser >/dev/null || fail "" "" "runuser 명령이 없어 $LOCAL 계정으로 훅을 설치하지 못합니다(util-linux 패키지)."
+# The same work folders as wa-account's home_setup (idempotent).
+run runuser -u "$LOCAL" -- sh -c 'umask 027 && cd "$1" && mkdir -p project outbox inbox screenshots && chmod 0750 project outbox inbox screenshots' sh "$LOCAL_HOME"
+run runuser -u "$LOCAL" -- env HOME="$LOCAL_HOME" bash "$hook_dir/install-notify-hook.sh"
+else
 # --- 7 ---
 step 7 "관리자 계정"
 ask_password() {
@@ -669,6 +723,7 @@ if command -v selinuxenabled >/dev/null && selinuxenabled; then
   # Only the folder itself: what is in /srv/share is the people's files.
   run restorecon "$SHARE"
 else skip "SELinux가 꺼져 있거나 없습니다"; fi
+fi   # not --local
 
 # --- 12 ---
 step 12 요약
@@ -679,9 +734,16 @@ host=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
 echo
 for ((i = 1; i < N; i++)); do
   case "${RES_ST[i]:-}" in done) s=완료 ;; skip) s=건너뜀 ;; warn) s=경고 ;; *) s=- ;; esac
+  [ -n "${RES_NAME[i]:-}" ] || continue
   printf '  %s  [%d/%d] %s\n' "$s" "$i" "$N" "${RES_NAME[i]:-}"
   [ -z "${RES_NOTE[i]:-}" ] || printf '          %s\n' "${RES_NOTE[i]}"
 done
+if [ -n "$LOCAL" ]; then
+  echo
+  echo "내 PC 전용(로컬) 설정을 마쳤습니다. 계정: $LOCAL (알림 훅과 상태 줄은 $LOCAL 홈에 들어갔습니다)"
+  echo "다시 실행하면 새 번들로 업데이트합니다(계정과 데이터는 건드리지 않음). 기록: $LOG"
+  exit 0
+fi
 cat <<EOF
 
 다음 할 일

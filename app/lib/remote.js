@@ -42,6 +42,32 @@ function sshArgs(profile, { tty }) {
   return args;
 }
 
+function isLocal(profile) {
+  return !!profile && profile.kind === 'local';
+}
+
+// What the screen calls the work server, its account, and both as one key: a local profile has no ssh block.
+function hostLabel(profile) {
+  if (isLocal(profile)) return '내 PC (WSL)';
+  return String(((profile && profile.ssh) || {}).host || '');
+}
+function userOf(profile) {
+  if (isLocal(profile)) return String((profile.wsl || {}).user || '');
+  return String(((profile && profile.ssh) || {}).user || '');
+}
+const accountOf = (profile) => `${userOf(profile)}@${isLocal(profile) ? 'local' : hostLabel(profile)}`;
+
+// The program and arguments that reach the work server: ssh for a remote profile, wsl.exe for a local one (the
+// work-all WSL distro: by its System32 path on Windows, never a PATH lookup; WA_WSL for tests). The caller appends
+// exactly one command string (the control channel appends 'sh').
+function launch(sshPath, profile, { tty, wslPath } = {}) {
+  if (!isLocal(profile)) return { file: sshPath, args: sshArgs(profile, { tty }) };
+  const wsl = profile.wsl || {};
+  if (typeof wsl.distro !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(wsl.distro)) throw new Error('wsl.distro is not a valid name');
+  if (!isSafeName(wsl.user) || wsl.user.startsWith('-')) throw new Error('wsl.user has characters outside the safe set');
+  return { file: wslPath || process.env.WA_WSL || require('./platform').current.wslPath, args: ['-d', wsl.distro, '-u', wsl.user, '--cd', '~', '-e', 'bash', '-lc'] };
+}
+
 // Every pane on the server, one line each: P<TAB>session<TAB>window index<TAB>window name<TAB>command<TAB>active (1 for
 // the window's active pane)<TAB>pane id<TAB>path.
 // withWorkAll runs `work all` first when the server has no sessions yet.
@@ -88,10 +114,17 @@ const GIT_TEST = '{ [ -e "$d/.git" ] || [ -L "$d/.git" ] || { [ -f "$d/HEAD" ] &
 // the folder is git, GIT_TEST; 0 for a plain folder), after R<TAB>~/project itself (resolved).
 // A worktree's .git file points into <main>/.git/worktrees/, or <bare repo>/worktrees/; a folder without git, or
 // with a .git file pointing elsewhere (--separate-git-dir), is its own project.
-function projectsScript() {
+// links (local mode: '/mnt/'): a symlink right under ~/project whose folder resolves under that prefix (Windows 폴더
+// 추가) stays under its link path, ~/project/<link>, with an L<TAB>path line, so a Windows path of any characters
+// still lists by its link's safe name. Without it (server mode) the script is the same as before.
+function projectsScript({ links = null } = {}) {
   // pwd -P: pane paths are resolved, so a symlinked ~/project or a relative gitdir must be too.
+  const loop = links && /^\/[A-Za-z0-9._/-]+\/$/.test(links)
+    ? 'for d in "$HOME/project"/*/; do l=${d%/}; t=$(cd "$d" && pwd -P) || continue\n' +
+      `  case "$t" in ${links}*) if [ -L "$l" ]; then d=$r/\${l##*/}; printf 'L\\t%s\\n' "$d"; else d=$t; fi;; *) d=$t;; esac\n`
+    : 'for d in "$HOME/project"/*/; do d=$(cd "$d" && pwd -P) || continue\n';
   return "r=$(cd \"$HOME/project\" 2>/dev/null && pwd -P) && printf 'R\\t%s\\n' \"$r\"\n" +
-    'for d in "$HOME/project"/*/; do d=$(cd "$d" && pwd -P) || continue\n' +
+    loop +
     '  if [ -d "$d/.git" ]; then m=$d\n' +
     "  elif [ -f \"$d/.git\" ]; then g=$(sed -n 's/^gitdir: //p' \"$d/.git\"); m=${g%/.git/worktrees/*}\n" +
     '    [ "$m" = "$g" ] && m=${g%/worktrees/*}\n' +
@@ -107,11 +140,14 @@ function projectsScript() {
 
 function parseProjects(text) {
   const out = [];
+  const links = new Set(); // L lines (projectsScript links): these folders are symlinks into Windows
   for (const raw of String(text).split('\n')) {
     const p = raw.replace(/\r$/, '').split('\t');
+    if (p[0] === 'L' && p.length === 2 && isSafeName(p[1])) links.add(p[1]);
     if (p[0] !== 'D' || p.length !== 5 || !isSafeName(p[1]) || !isSafeName(p[2]) || !/^[01]$/.test(p[4])) continue;
     out.push({ dir: p[1], main: p[2], origin: p[3], git: p[4] === '1' });
   }
+  for (const d of out) if (links.has(d.dir)) d.link = true;
   return out;
 }
 
@@ -165,6 +201,7 @@ function buildTree(sessions, dirs, root) {
       byMain.set(d.main, pr);
     }
     if (d.git) pr.git = true;
+    if (d.link && d.dir === d.main) pr.link = true; // Windows 폴더 추가: 삭제… (it moves folders) never offered
     if (d.dir !== d.main) {
       const b = base(d.dir);
       const label = [pr.name + '-wt-', base(d.main) + '-wt-'].reduce((l, pre) => (l === b && b.startsWith(pre) ? b.slice(pre.length) : l), b);
@@ -178,7 +215,7 @@ function buildTree(sessions, dirs, root) {
     pr.windows = s.windows.map((w) => ({ ...w, paths: [...w.paths] })); // callers may change the copy
   }
   for (const pr of projects) {
-    pr.deletable = !!(root && pr.main && !pr.git && !pr.worktrees.length && isFolderName(base(pr.main)) && pr.main === `${root}/${base(pr.main)}`);
+    pr.deletable = !!(root && pr.main && !pr.link && !pr.git && !pr.worktrees.length && isFolderName(base(pr.main)) && pr.main === `${root}/${base(pr.main)}`);
     pr.worktrees.sort((a, b) => a.label.localeCompare(b.label));
     for (const wt of pr.worktrees) {
       const w = pr.windows.find((x) => x.paths.some((p) => p === wt.dir || p.startsWith(wt.dir + '/')));
@@ -567,7 +604,7 @@ module.exports = {
   groupSuffix,
   sshConfigPath,
   renameWindowScript, killWindowScript,
-  isSafeName, isSafeHost, sshArgs, probeScript, parseProbe, projectsScript, parseProjects, parseProjectRoot, buildTree,
+  isSafeName, isSafeHost, sshArgs, isLocal, hostLabel, userOf, accountOf, launch, probeScript, parseProbe, projectsScript, parseProjects, parseProjectRoot, buildTree,
   checkTarget, attachCommand, findClientScript, switchCommand, paneInfoCommand, paneLayoutCommand, parsePaneLayout, splitPaneScript, killPaneCommand, selectPaneCommand, paneName, paneNameCommand, decodePaneName, isGroup, realSession, groupName, attachGroupCommand, groupSwitchScript, groupCleanupScript, selectWindowCommand, newWindowScript, agentWindowScript, runHereScript, AGENT_COMMANDS,
   DEFAULT_DIRS, isConfigDir, configEnv,
   isProjectName, newProjectScript, isFolderName, deleteProjectScript, killSessionScript, renameSessionScript,

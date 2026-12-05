@@ -452,3 +452,16 @@ test('shortcut names follow the OS, and a Mac is told by navigator.platform', ()
   assert.strictEqual(isMacPlatform('Linux x86_64'), false);
   assert.strictEqual(isMacPlatform(undefined), false);
 });
+
+test('local mode hides exactly the server-only features, and nothing while not in local mode', () => {
+  const { LOCAL_HIDDEN, localHidden, setLocalMode } = require('../renderer/common');
+  const keys = ['accounts', 'account-requests', 'team-usage', 'audit-log', 'team-chat', 'shared-folder', 'server-update-channel', 'memory-guard', 'phone-apk-cache'];
+  assert.deepStrictEqual([...LOCAL_HIDDEN].sort(), [...keys].sort());
+  try {
+    setLocalMode(false);
+    for (const k of keys) assert.strictEqual(localHidden(k), false, `${k} outside local mode`);
+    setLocalMode(true);
+    for (const k of keys) assert.strictEqual(localHidden(k), true, k);
+    assert.throws(() => localHidden('files'), /unknown/, 'a key outside the list is a typo, not a feature');
+  } finally { setLocalMode(false); }
+});

@@ -581,3 +581,78 @@ test('runHereScript on a real pane: types at a prompt, refuses a program, a nest
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('isLocal is true only for a local profile', () => {
+  assert.strictEqual(r.isLocal({ kind: 'local' }), true);
+  assert.strictEqual(r.isLocal(profile), false);
+  assert.strictEqual(r.isLocal(null), false);
+  assert.strictEqual(r.isLocal(undefined), false);
+});
+
+test('launch uses ssh for a remote profile and wsl.exe for a local one', () => {
+  const remoteP = { ssh: { host: 'h', user: 'u' } };
+  assert.deepStrictEqual(r.launch('/x/ssh', remoteP, { tty: true }), { file: '/x/ssh', args: r.sshArgs(remoteP, { tty: true }) });
+  const local = { kind: 'local', wsl: { distro: 'work-all', user: 'kim' } };
+  assert.deepStrictEqual(r.launch('/x/ssh', local, { tty: false, wslPath: 'W' }),
+    { file: 'W', args: ['-d', 'work-all', '-u', 'kim', '--cd', '~', '-e', 'bash', '-lc'] });
+  assert.strictEqual(r.launch('/x/ssh', local, { tty: false }).file, process.env.WA_WSL || require('../lib/platform').current.wslPath, 'the System32 path on Windows, never a PATH lookup');
+  assert.throws(() => r.launch('/x/ssh', { kind: 'local', wsl: { distro: 'a b', user: 'kim' } }, { tty: false }), /wsl\.distro is not a valid name/);
+  assert.throws(() => r.launch('/x/ssh', { kind: 'local', wsl: { distro: 'work-all', user: '-x' } }, { tty: false }), /wsl\.user has characters outside the safe set/);
+});
+
+test('fake-wsl runs the appended command under the test home and refuses other shapes', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-fakewsl-'));
+  try {
+    const fake = path.join(__dirname, 'fake-wsl');
+    const env = { ...process.env, WA_TEST_HOME: home };
+    const local = { kind: 'local', wsl: { distro: 'work-all', user: 'kim' } };
+    const { file, args } = r.launch('ssh', local, { tty: false, wslPath: fake });
+    const out = execFileSync(file, [...args, "printf '%s' \"a'b $HOME\""], { env, encoding: 'utf8' });
+    assert.strictEqual(out, "a'b " + home);
+    assert.throws(() => execFileSync(fake, ['-T', 'u@h', 'true'], { env, stdio: 'pipe' }), (e) => e.status === 255);
+  } finally { rmTree(home); }
+});
+
+test('hostLabel, userOf, accountOf: a local profile has no ssh block', () => {
+  const remoteP = { ssh: { host: 'srv', user: 'kim', port: 22 } };
+  const local = { kind: 'local', wsl: { distro: 'work-all', user: 'leejh' } };
+  assert.strictEqual(r.hostLabel(remoteP), 'srv');
+  assert.strictEqual(r.hostLabel(local), '내 PC (WSL)');
+  assert.strictEqual(r.hostLabel({}), '');
+  assert.strictEqual(r.userOf(remoteP), 'kim');
+  assert.strictEqual(r.userOf(local), 'leejh');
+  assert.strictEqual(r.userOf(null), '');
+  assert.strictEqual(r.accountOf(remoteP), 'kim@srv');
+  assert.strictEqual(r.accountOf(local), 'leejh@local');
+});
+
+test('projectsScript links (local mode): a ~/project symlink into the prefix lists under its link path, a Hangul/space target included; server mode resolves it as before', () => {
+  const { spawnSync } = require('child_process');
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'wa-links-')));
+  try {
+    const mnt = path.join(home, 'mnt');
+    const target = path.join(mnt, 'c', '홍길동', "OneDrive - 회사 it's");
+    fs.mkdirSync(path.join(target, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(home, 'project', 'plain'), { recursive: true });
+    fs.mkdirSync(path.join(home, 'elsewhere'));
+    fs.symlinkSync(target, path.join(home, 'project', 'proj'));
+    fs.symlinkSync(path.join(home, 'elsewhere'), path.join(home, 'project', 'other'));
+    const scan = (opts) => spawnSync('sh', ['-c', r.projectsScript(opts)], { encoding: 'utf8', env: { ...process.env, HOME: home } }).stdout;
+    const local = scan({ links: `${mnt}/` });
+    const dirs = r.parseProjects(local);
+    const root = r.parseProjectRoot(local);
+    const proj = dirs.find((d) => d.dir === `${home}/project/proj`);
+    assert.deepStrictEqual(proj, { dir: `${home}/project/proj`, main: `${home}/project/proj`, origin: '', git: true, link: true });
+    assert.ok(dirs.some((d) => d.dir === `${home}/elsewhere` && !d.link), 'a link outside the prefix resolves as before');
+    const tree = r.buildTree([], dirs, root);
+    const row = tree.find((x) => x.key === 'proj');
+    assert.deepStrictEqual([row.session, row.main, row.link, row.deletable], ['proj', `${home}/project/proj`, true, false]);
+    assert.strictEqual(tree.find((x) => x.key === 'plain').deletable, true);
+    // server mode: the script is the old one; the Windows path resolves and is not listed (its characters)
+    assert.strictEqual(r.projectsScript(), r.projectsScript({}));
+    assert.doesNotMatch(r.projectsScript(), /printf 'L/);
+    const server = r.parseProjects(scan());
+    assert.ok(!server.some((d) => d.link || d.dir.endsWith('/proj') || d.dir.includes('회사')));
+    assert.ok(server.some((d) => d.dir === `${home}/elsewhere`));
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});

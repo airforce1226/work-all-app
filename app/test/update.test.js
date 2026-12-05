@@ -420,3 +420,11 @@ test('a Mac updates from <folder>/darwin-arm64 on the work server and manifest-d
     await gh.close();
   }
 });
+
+test('channelOf: a local profile (the work-all WSL distro) always updates from GitHub', (t) => {
+  t.after(() => update.useDefaultChannel(undefined));
+  const local = { kind: 'local', wsl: { distro: 'work-all', user: 'leejh' }, update: { channel: 'server' } };
+  assert.strictEqual(update.channelOf(local, 'tmux'), 'github');
+  update.useDefaultChannel('server');
+  assert.strictEqual(update.channelOf({ ...local, update: undefined }, 'tmux'), 'github', 'an internal build\'s default too');
+});

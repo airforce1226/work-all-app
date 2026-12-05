@@ -6,9 +6,11 @@ const remote = require('./remote');
 const KINDS = ['claude', 'codex'];
 const idOk = (s) => typeof s === 'string' && /^[A-Za-z0-9_-]{1,40}$/.test(s);
 
+// local: the profile is local mode's (the work-all WSL distro), reached through the hub's wsl.exe line, not ssh.
 function mainServer(profile) {
   const s = profile.ssh || {};
-  return { id: 'main', name: `${profile.name || 'main'} (기본)`, host: s.host, port: s.port || 22, user: s.user, identityFile: s.identityFile || '', builtIn: true };
+  return { id: 'main', name: `${profile.name || 'main'} (기본)`, host: s.host, port: s.port || 22, user: s.user, identityFile: s.identityFile || '', builtIn: true,
+    local: remote.isLocal(profile) };
 }
 
 // The profile shape lib/remote.sshArgs wants, for a registered server.
@@ -93,4 +95,31 @@ function toStore(prev, valid, removed = []) {
   return { servers: valid.servers, agents: valid.agents, removedDefaults: defIds.filter((id) => gone.has(id) && !valid.agents.some((a) => a.id === id)) };
 }
 
-module.exports = { KINDS, mainServer, serverProfile, defaultAgents, configDir, validate, resolve, removedDefaults, toStore };
+// The program and arguments that run a script (on stdin) on a registered server: the main server of a local profile
+// through localLaunch() (the hub's wsl.exe line), every other server over ssh (BatchMode).
+function serverLaunch(srv, profile, { sshPath, localLaunch }) {
+  if (srv && srv.id === 'main' && remote.isLocal(profile)) {
+    const L = localLaunch();
+    return { file: L.file, args: [...L.args, 'sh'] };
+  }
+  return { file: sshPath, args: [...remote.sshArgs(serverProfile(srv), { tty: false }), 'sh'] };
+}
+
+// Runs `script` through a serverLaunch result. -> stdout; rejects with the last stderr line on a non-zero exit.
+function runVia(L, script, timeoutMs = 20000, spawn = require('child_process').spawn) {
+  return new Promise((resolve, reject) => {
+    const p = spawn(L.file, L.args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    let out = '';
+    let err = '';
+    const timer = setTimeout(() => p.kill(), timeoutMs);
+    p.stdout.setEncoding('utf8');
+    p.stdout.on('data', (d) => { out += d; });
+    p.stderr.on('data', (d) => { err = (err + d).slice(-2000); });
+    p.on('error', (e) => { clearTimeout(timer); reject(e); });
+    p.on('close', (code) => { clearTimeout(timer); if (code === 0) resolve(out); else reject(new Error(err.trim().split('\n').pop() || `ssh exited ${code}`)); });
+    p.stdin.on('error', () => {});
+    p.stdin.end(script);
+  });
+}
+
+module.exports = { KINDS, mainServer, serverProfile, defaultAgents, configDir, validate, resolve, removedDefaults, toStore, serverLaunch, runVia };

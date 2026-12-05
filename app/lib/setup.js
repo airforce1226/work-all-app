@@ -120,12 +120,13 @@ function parseTest(code, out, err) {
 
 // -> { ok, error?, detail?, tmux, work, btop, server?, report? }. Never prompts (BatchMode).
 function testConnection(sshPath, profile, timeoutMs = 20000) {
+  let file;
   let args;
-  try { args = [...remote.sshArgs(profile, { tty: false }), 'sh']; } catch (err) {
+  try { const L = remote.launch(sshPath, profile, { tty: false }); file = L.file; args = [...L.args, 'sh']; } catch (err) {
     return Promise.resolve({ ok: false, error: 'invalid', detail: err.message });
   }
   return new Promise((resolve) => {
-    const p = spawn(sshPath, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    const p = spawn(file, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     let out = '';
     let err = '';
     const timer = setTimeout(() => { p.kill(); }, timeoutMs);
