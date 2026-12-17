@@ -31,7 +31,7 @@
       theme: window.WA_THEMES['Campbell Powershell'],
     });
     term.open(el);
-    setupIme(term, el);
+    setupIme(term, el, () => H.trackHiddenCursor, (fresh) => fresh ? H.readPaneCursor?.() : H.cachedPaneCursor);
     H.sent = [];
     let secret = null; // as renderer.js: focus reports of secret.js's own focus moves are dropped
     term.onData((d) => { if (!(secret?.muted() && (d === '\x1b[I' || d === '\x1b[O'))) H.sent.push(d); });

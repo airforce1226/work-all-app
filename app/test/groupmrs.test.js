@@ -16,7 +16,8 @@ function fakeApi({ total = 3, delay = 0 } = {}) {
     created_at: '2026-12-03T00:00:00Z', updated_at: st.updated.get(i) || '2026-12-03T01:00:00Z', sha: st.shas.get(i) || 'a'.repeat(40),
     target_branch: i % 3 === 0 ? 'main' : 'dev', web_url: `https://${HOST}/g/p/-/merge_requests/${100 + i}`,
     ...(i === 1 ? { assignees: [{ name: '담당 하나', username: 'a1' }, { username: 'a2' }, null], detailed_merge_status: 'not_approved' } : {}),
-    ...(i === 2 ? { has_conflicts: true, detailed_merge_status: 'mergeable' } : {}) });
+    ...(i === 2 ? { has_conflicts: true, detailed_merge_status: 'mergeable', labels: ['dependencies', 'Renovate'] } : {}),
+    ...(i === 1 ? { labels: ['bug'], source_branch: 'renovate/by-hand' } : {}) });
   const api = {
     host: HOST,
     async get(path, query) {
@@ -80,7 +81,7 @@ test('the list: rows as the GitLab page shows them, default target known per pro
   assert.strictEqual(v.group, 'g');
   assert.strictEqual(v.connected, true);
   assert.strictEqual(v.items.length, 3);
-  assert.deepStrictEqual(v.items[0], { title: 'wip', draft: true, ref: 'g/p1!100', author: '사람0', assignees: [], mergeStatus: null, created: Date.parse('2026-12-03T00:00:00Z'),
+  assert.deepStrictEqual(v.items[0], { title: 'wip', draft: true, renovate: false, ref: 'g/p1!100', author: '사람0', assignees: [], mergeStatus: null, created: Date.parse('2026-12-03T00:00:00Z'),
     updated: Date.parse('2026-12-03T01:00:00Z'), target: 'main', defaultTarget: true, pipeline: 'success', url: `https://${HOST}/g/p/-/merge_requests/100` });
   assert.deepStrictEqual(v.items.map((r) => [r.target, r.defaultTarget, r.pipeline]), [['main', true, 'success'], ['dev', true, 'failed'], ['dev', false, null]]);
   assert.strictEqual(st.calls.filter((c) => /^\/projects\/\d+$/.test(c)).length, 2, 'each project once');
@@ -396,4 +397,15 @@ test('pipeline: a new connection reads the list first; a connection changed mean
   await g.get();
   await assert.rejects(g.pipeline('g/p!6'), /연결이 바뀌었습니다/);
   assert.strictEqual(g.pipes.size, 0);
+});
+
+test('renovate: only the GitLab label renovate (any case) marks a Renovate MR, never a branch name', async () => {
+  const { st, api } = fakeApi({ total: 3 });
+  st.merged = [mergedMr(7, { labels: ['renovate'] }), mergedMr(8)];
+  st.mergePipes.set(`${'h'.repeat(40)}:main`, pl(17, 'running'));
+  const g = new G.GroupMrs({ api: () => api, group: () => 'g', now: () => Date.parse('2026-12-03T02:00:00Z') });
+  const v = await g.get();
+  assert.deepStrictEqual(v.items.map((r) => r.renovate), [false, false, true]);
+  assert.deepStrictEqual(v.merged.map((r) => [r.ref, r.renovate]), [['g/p1!7', true], ['g/p1!8', false]]);
+  assert.deepStrictEqual([G.renovate([{ name: 'renovate' }]), G.renovate(['renovated']), G.renovate(null), G.renovate([null])], [true, false, false, false]);
 });

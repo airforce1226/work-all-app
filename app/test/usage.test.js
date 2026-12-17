@@ -94,6 +94,11 @@ test('usage counts running claude/codex per config folder and reads OMC auth err
   start(agent, ['30'], 'claude', { CLAUDE_CONFIG_DIR: path.join(home, 'real-l') });
   fs.mkdirSync(path.join(home, 'elsewhere', cdir), { recursive: true });
   start(agent, ['30'], 'claude', { CLAUDE_CONFIG_DIR: path.join(home, 'elsewhere', cdir) });
+  const flowDir = path.join(home, '.work-all', 'ai-flow', '1'.repeat(24), 'claude');
+  const flowLink = `.claude-flow${tag}`;
+  fs.mkdirSync(flowDir, { recursive: true });
+  fs.symlinkSync(flowDir, path.join(home, flowLink));
+  start(agent, ['30'], 'claude', { CLAUDE_CONFIG_DIR: flowDir });
   // Codex through node: node .../bin/codex and its native child are one session; the daemon and a login are none.
   fs.mkdirSync(path.join(home, 'bin'));
   fs.writeFileSync(path.join(home, 'bin', 'codex'), `require('child_process').spawn(${JSON.stringify(agent)}, ['30'], { argv0: '/v/codex/codex', stdio: 'ignore' }); setTimeout(() => {}, 30000);\n`);
@@ -122,6 +127,7 @@ test('usage counts running claude/codex per config folder and reads OMC auth err
   assert.strictEqual(again.running.claude[cdir], 2, 'claude auth and the same-named folder outside home are not counted');
   assert.strictEqual(again.running.claude[ldir], 1, 'by the real path: the symlinked folder');
   assert.strictEqual(again.running.claude['real-l'], undefined);
+  assert.strictEqual(again.running.claude[flowLink], undefined, 'AI Flow processes are not counted even through an account symlink');
   assert.strictEqual(again.running.codex[xdir], 1, 'node and its native child once; no daemon, no login');
   // The oldest running agent's start time per folder, on the server's clock, with the server's now.
   const t0 = again.oldest.claude[cdir];
@@ -140,7 +146,7 @@ test('usage counts running claude/codex per config folder and reads OMC auth err
   assert.strictEqual(usage.statusFor(r, 'claude', '.claude-busy', null).login, null);
 });
 
-test('authScript reads each folder with the fixed commands; parseAuth keeps only the state', () => {
+test('authScript reads each folder with the fixed commands; parseAuth keeps the state and a Claude login\'s e-mail', () => {
   const s = usage.authScript([{ kind: 'claude' }, { kind: 'claude', dir: '.claude-2' }, { kind: 'codex', dir: '.codex' }, { kind: 'codex', dir: '.codex-2' }]);
   assert.match(s, /^\(export PATH=/);
   assert.match(s, /\)\n$/);
@@ -166,8 +172,12 @@ test('authScript reads each folder with the fixed commands; parseAuth keeps only
     'WA_AUTH\tshell\t.x\t0\t', 'WA_AUTH\tclaude\t..\t0\t', 'noise',
   ].join('\n');
   const a = usage.parseAuth(out, now);
-  assert.deepStrictEqual(a['claude\t.claude'], { state: 'ok', expiresAt: Date.parse('2026-11-10T00:35:59.319Z'), plan: 'max', checkedAt: now });
-  assert.ok(!JSON.stringify(a).includes('example.com') && !JSON.stringify(a).includes('Example Org'), 'no e-mail or organization');
+  assert.deepStrictEqual(a['claude\t.claude'], { state: 'ok', expiresAt: Date.parse('2026-11-10T00:35:59.319Z'), plan: 'max', checkedAt: now, email: 'me@example.com' });
+  assert.ok(!JSON.stringify(a).includes('Example Org'), 'no organization');
+  assert.strictEqual(a['claude\t.claude-3'].email, null, 'an expired login names no account');
+  const odd = usage.parseAuth(`WA_AUTH\tclaude\t.claude\t0\t${j({ loggedIn: true, email: 'Me@Example.com\u001b[2J' })}`, now);
+  assert.strictEqual(odd['claude\t.claude'].email, null, 'no e-mail shape: none');
+  assert.strictEqual(usage.parseAuth(`WA_AUTH\tclaude\t.claude\t0\t${j({ loggedIn: true, email: ' Me@Example.com ' })}`, now)['claude\t.claude'].email, 'me@example.com');
   assert.deepStrictEqual(Object.fromEntries(Object.entries(a).map(([k, v]) => [k, v.state])), {
     'claude\t.claude': 'ok', 'claude\t.claude-2': 'login', 'claude\t.claude-3': 'login', 'claude\t.claude-4': 'unknown',
     'claude\t.claude-5': 'login', 'claude\t.claude-6': 'missing', 'codex\t.codex': 'ok', 'codex\t.codex-2': 'login', 'codex\t.codex-3': 'unknown',
@@ -175,6 +185,13 @@ test('authScript reads each folder with the fixed commands; parseAuth keeps only
   }, 'codex: only exit 1 ("Not logged in") asks for a login; a timeout, a missing or old codex do not');
   // The server's clock of the read, when the script gave it (the OMC cache's time is the server's too).
   assert.strictEqual(usage.parseAuth(`WA_AUTH_AT=1792993000\n${out}`, now)['codex\t.codex'].checkedAt, 1792993000000);
+  // Codex: the e-mail auth.json's token names, while codex login status says it is logged in.
+  const cx = usage.parseAuth([`WA_AUTH\tcodex\t.codex\t0\t${j({ email: 'Me@Example.com' })}`,
+    `WA_AUTH\tcodex\t.codex-2\t1\t${j({ email: 'old@example.com' })}`, `WA_AUTH\tcodex\t.codex-3\t0\t${j({ email: 'a b' })}`].join('\n'), now);
+  assert.strictEqual(cx['codex\t.codex'].email, 'me@example.com');
+  assert.strictEqual(cx['codex\t.codex-2'].email, null, 'a logged-out codex names no account');
+  assert.strictEqual(cx['codex\t.codex-3'].email, null);
+  assert.match(s, /c=\$\?; j=\$\(timeout 5 python3 -c '[^']*' "\$HOME\/\.codex-2\/auth\.json" 2>\/dev\/null\)/);
   assert.match(s, /^\(export PATH=[^\n]*\necho WA_AUTH_AT=\$\(date \+%s\)\n/);
 });
 
@@ -198,6 +215,28 @@ test('authScript on the server: a missing tool, a missing folder and a stub logi
   assert.strictEqual(a['claude\t.claude-3'].state, 'login');
   assert.ok(!fs.existsSync(path.join(home, '.claude-3')), 'the folder was not made');
   assert.strictEqual(a['codex\t.codex'].state, 'missing');
+});
+
+test('authScript on the server: a Codex login names its account from auth.json, the access token when the ID token has none', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-usage-codex-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(home, '.local', 'bin'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.local', 'bin', 'codex'), '#!/bin/sh\n[ "$1 $2" = "login status" ] || exit 9\nexit 0\n', { mode: 0o755 });
+  const jwt = (claims) => `e30.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.sig`;
+  const write = (dir, tokens) => { fs.mkdirSync(path.join(home, dir)); fs.writeFileSync(path.join(home, dir, 'auth.json'), JSON.stringify({ tokens })); };
+  write('.codex', { id_token: jwt({ email: 'Me@Example.com' }), access_token: jwt({}) });
+  write('.codex-2', { id_token: jwt({ sub: 'x' }), access_token: jwt({ 'https://api.openai.com/profile': { email: 'shared@example.com' } }) });
+  write('.codex-3', { id_token: 'not a token' });
+  fs.mkdirSync(path.join(home, '.codex-4'));
+  process.env.WA_TEST_HOME = home;
+  const ch = new ControlChannel(path.join(__dirname, 'fake-ssh'), remote.sshArgs({ ssh: { host: 'localhost', user: 'tester' } }, { tty: false }));
+  t.after(() => ch.close());
+  const kinds = ['.codex', '.codex-2', '.codex-3', '.codex-4'].map((dir) => ({ kind: 'codex', dir }));
+  const out = (await ch.run(`PATH=/usr/bin:/bin\n${usage.authScript(kinds)}`, 20000)).out;
+  const a = usage.parseAuth(out);
+  assert.deepStrictEqual(kinds.map(({ dir }) => [a[`codex\t${dir}`].state, a[`codex\t${dir}`].email]),
+    [['ok', 'me@example.com'], ['ok', 'shared@example.com'], ['ok', null], ['ok', null]]);
+  assert.ok(!out.includes('sig'), 'no token in the output');
 });
 
 test('the file read and the login read joined in one shell: both answer and the shell lives on', async (t) => {

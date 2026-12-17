@@ -1,7 +1,9 @@
-// Auto-update from one of two channels, each holding manifest.json and the app-<build>.tar.gz it names:
-// 정식 ('github', the default) the latest release on GitHub over https; 개발 ('server', tmux users only) the
-// release folders on the work server over the profile's ssh (tools/publish.sh writes them). Only the app
-// code is updated; the Electron runtime stays, so a build for another Electron major version is skipped.
+// Auto-update from one of three channels, each holding manifest.json and the app-<build>.tar.gz it names:
+// 사내 ('site', an internal build's) <siteOrigin>/release on the company site over https (outside the company network,
+// where the site cannot be reached, the same files through AI Flow's relay, signed: see viaRelay); 정식 ('github', a public
+// build's) the latest release on GitHub over https; 개발 ('server', tmux users only) the release folders on the
+// work server over the profile's ssh (tools/publish.sh writes them). Only the app code is updated; the Electron
+// runtime stays, so a build for another Electron major version is skipped.
 'use strict';
 const { spawn, execFile } = require('child_process');
 const crypto = require('crypto');
@@ -20,6 +22,7 @@ const DEFAULT_RELEASES = [DEFAULT_RELEASE, '/srv/share/.work-all-app/release'];
 const GITHUB_RELEASES = 'https://github.com/airforce1226/work-all-releases/releases/latest/download';
 const GITHUB_PAGE = 'https://github.com/airforce1226/work-all-releases/releases/latest';
 const MANIFEST_MAX = 64 * 1024;
+const SIG_MAX = 1024;
 
 // Each OS has its own update files, so a PC never installs a build for another OS (node-pty is native code).
 // Windows ('' tag) keeps the names every installed PC reads; a Mac (tag 'darwin-arm64') reads, on the work
@@ -32,16 +35,33 @@ function checkTag(tag) {
 }
 const manifestName = (tag) => (checkTag(tag) ? `manifest-${tag}.json` : 'manifest.json');
 
+// The company site of an internal build (edition().siteOrigin, set once at start): its /release holds the
+// Windows update files (no query strings, no Mac files). '' in a public build, or for an origin that is not https.
+// The site holds Windows files only, so on another OS (an internal Mac build, thisTag() !== '') there is no site
+// channel: siteOrigin() is '' there and settings offer what they did before the site (개발 / 정식).
+let site = '';
+function useSite(origin) {
+  const o = String(origin || '').replace(/\/+$/, '');
+  site = /^https:\/\/[^/?#\s]+$/.test(o) ? o : '';
+}
+const siteOrigin = () => (thisTag() === '' ? site : '');
+
 // The channel updates come from: 'server' (개발, the release folders on the work server, over ssh) only in the
-// tmux mode, for a profile that picked it or, when it picked none, in a build whose default is 'server' (an
-// internal build: tools/site/update.json); everyone else 'github' (정식).
+// tmux mode, for a profile that picked it or, when it picked none, in a build whose default is 'server'
+// (tools/site/update.json); everyone else 'site' (사내) when the build has a company site, else 'github' (정식).
+// A local profile never uses the work server (it is this PC's WSL distro). On an internal Mac build a 'site'
+// default or pick means the work server, as before the site existed (the site has no Mac files).
+const CHANNELS = ['server', 'site', 'github'];
 let defaultChannel = 'github';
-function useDefaultChannel(c) { defaultChannel = c === 'server' ? 'server' : 'github'; }
+function useDefaultChannel(c) { defaultChannel = CHANNELS.includes(c) ? c : 'github'; }
 function channelOf(profile, mode) {
-  if (remote.isLocal(profile)) return 'github'; // local mode: the work server is this PC's WSL distro
+  const here = siteOrigin();
+  const out = here ? 'site' : 'github';
+  if (remote.isLocal(profile)) return out;
   const c = profile && profile.update && profile.update.channel;
-  const picked = c === 'server' || c === 'github' ? c : defaultChannel;
-  return mode === 'tmux' && picked === 'server' ? 'server' : 'github';
+  let picked = CHANNELS.includes(c) ? c : defaultChannel;
+  if (picked === 'site' && thisTag() !== '') picked = 'server';
+  return mode === 'tmux' && picked === 'server' ? 'server' : out;
 }
 
 // A failure with the stage it happened in ('manifest' | 'download' | 'verify' | 'install'): `message` is the
@@ -177,12 +197,22 @@ function serverSource(sshPath, profile, tag = '') {
 // The 정식 channel over `fetch` (Electron's net.fetch in the app: Chromium's stack follows the system proxy and
 // GitHub's redirect to the asset host). Only https, unless a test allows http. Same shape as serverSource.
 // A download with no bytes for `idleMs` is dropped (a stalled connection must not hold the splash for the
-// whole timeout).
-function githubSource(fetch, { base = GITHUB_RELEASES, allowHttp = false, idleMs = 30000, tag = '' } = {}) {
+// whole timeout). `label` names the host in the messages: 'GitHub', or '사내 서버' for the company site.
+// For AI Flow's relay (viaRelay): `headers` go with every request (its Authorization); `signedBy` (a string: the SPKI
+// PEM of lib/release-key.js, '' when none is set) makes the manifest count only once <manifest>.sig, fetched next to it,
+// checks out against it (manifestSignature) and says "edition": "internal" (a public build's manifest never counts
+// there), a mismatch fetched once more after `sigRetryMs` (a publish that swapped the signature but not yet the
+// manifest); `refusedText` is the message for a 401 or 403, and `refused()` runs on a 401 only (a 403 may be a proxy's or
+// a firewall's); `noRedirect` makes every request fail on a redirect, so the Authorization header never follows one.
+// A manifest failure that never got an HTTP answer (no connection, no answer in time; not the proxy's 407) is marked
+// err.unreachable (and err.timedOut when it was the time limit); an HTTP failure carries err.status.
+function githubSource(fetch, { base = GITHUB_RELEASES, allowHttp = false, idleMs = 30000, tag = '', label = 'GitHub',
+  headers: more = {}, signedBy, refusedText = '', refused = () => {}, noRedirect = false, sigRetryMs = 1000 } = {}) {
   const root = String(base).replace(/\/+$/, '');
-  const headers = { 'Cache-Control': 'no-cache' };
+  const headers = { ...more, 'Cache-Control': 'no-cache' };
+  const init = (signal) => ({ signal, headers, ...(noRedirect ? { redirect: 'error' } : {}) });
   const checkBase = (stage) => {
-    if (typeof fetch !== 'function') throw new UpdateError(stage, '이 실행에서는 GitHub에서 업데이트를 받을 수 없습니다', 'no fetch');
+    if (typeof fetch !== 'function') throw new UpdateError(stage, `이 실행에서는 ${label}에서 업데이트를 받을 수 없습니다`, 'no fetch');
     if (!root.startsWith('https://') && !(allowHttp && root.startsWith('http://'))) throw new UpdateError(stage, '업데이트 주소가 https가 아닙니다', root);
   };
   // Reads the body chunk by chunk; `each` returns (or resolves to) false to stop, the rest is cancelled.
@@ -207,27 +237,63 @@ function githubSource(fetch, { base = GITHUB_RELEASES, allowHttp = false, idleMs
     } finally { signal.removeEventListener('abort', onAbort); }
   };
   const proxyAuth = '프록시 인증이 필요합니다. 프록시 설정을 확인하세요';
-  const httpError = (stage, status, url, text) => new UpdateError(stage, status === 407 ? proxyAuth : text, `HTTP ${status} ${url}`);
+  const httpError = (stage, status, url, text) => {
+    const isRefused = refusedText && (status === 401 || status === 403);
+    if (isRefused && status === 401) refused();
+    const e = new UpdateError(stage, status === 407 ? proxyAuth : isRefused ? `${refusedText} (HTTP ${status})` : text, `HTTP ${status} ${url}`);
+    e.status = status;
+    return e;
+  };
   const isProxyAuth = (err) => /PROXY_AUTH|\b407\b/i.test(fetchDetail(err));
+  // A small file (the manifest, its signature) as bytes, at most `max`. what: 'manifest' | 'sig' (the messages).
+  const readSmall = async (url, max, timeout, timeoutMs, what) => {
+    const unreachable = (err) => {
+      const proxy = isProxyAuth(err);
+      const e = new UpdateError('manifest', proxy ? proxyAuth : timeout.aborted
+        ? `${label}가 ${Math.round(timeoutMs / 1000)}초 안에 답하지 않았습니다. 인터넷·프록시·방화벽을 확인하세요`
+        : `${label}에 연결하지 못했습니다. 인터넷·프록시·방화벽을 확인하세요 (${fetchDetail(err)})`, fetchDetail(err));
+      e.unreachable = !proxy;
+      e.timedOut = !proxy && timeout.aborted;
+      return e;
+    };
+    let res;
+    try { res = await fetch(url, init(timeout)); } catch (err) { throw unreachable(err); }
+    if (what === 'sig' && res.status === 404) throw new UpdateError('manifest', `${label}에서 받은 업데이트에 서명이 없어 설치하지 않습니다`, `HTTP 404 ${url}`);
+    if (res.status === 404) throw new UpdateError('manifest', `${label}에 아직 릴리스가 없습니다. 릴리스가 올라오면 받습니다`, `HTTP 404 ${url}`);
+    if (!res.ok) {
+      throw httpError('manifest', res.status, url, what === 'sig' ? `${label}가 서명 요청에 HTTP ${res.status}로 답했습니다. 잠시 뒤 다시 확인하세요`
+        : `${label}가 manifest 요청에 HTTP ${res.status}로 답했습니다. 잠시 뒤 다시 확인하세요`);
+    }
+    const tooBig = what === 'sig' ? new UpdateError('manifest', `${label}에서 받은 업데이트 서명의 형식이 올바르지 않아 설치하지 않습니다`, 'signature too large')
+      : new UpdateError('manifest', `manifest 형식이 올바르지 않습니다 (${max / 1024} KB보다 큼)`, 'manifest too large');
+    if (Number(res.headers.get('content-length')) > max) throw tooBig;
+    const chunks = [];
+    let n = 0;
+    try { await readBody(res, (d) => { n += d.length; chunks.push(d); return n <= max; }, timeout); } catch (err) { throw unreachable(err); }
+    if (n > max) throw tooBig;
+    return Buffer.concat(chunks);
+  };
   return {
     async manifest(timeoutMs = 20000) {
       checkBase('manifest');
+      const key = signedBy === undefined ? null : releaseKeyOf(signedBy);
       const url = `${root}/${manifestName(tag)}`;
       const timeout = AbortSignal.timeout(timeoutMs);
-      const unreachable = (err) => new UpdateError('manifest', isProxyAuth(err) ? proxyAuth : timeout.aborted
-        ? `GitHub가 ${Math.round(timeoutMs / 1000)}초 안에 답하지 않았습니다. 인터넷·프록시·방화벽을 확인하세요`
-        : `GitHub에 연결하지 못했습니다. 인터넷·프록시·방화벽을 확인하세요 (${fetchDetail(err)})`, fetchDetail(err));
-      let res;
-      try { res = await fetch(url, { signal: timeout, headers }); } catch (err) { throw unreachable(err); }
-      if (res.status === 404) throw new UpdateError('manifest', 'GitHub에 아직 릴리스가 없습니다. 릴리스가 올라오면 받습니다', `HTTP 404 ${url}`);
-      if (!res.ok) throw httpError('manifest', res.status, url, `GitHub가 manifest 요청에 HTTP ${res.status}로 답했습니다. 잠시 뒤 다시 확인하세요`);
-      const tooBig = new UpdateError('manifest', `manifest 형식이 올바르지 않습니다 (${MANIFEST_MAX / 1024} KB보다 큼)`, 'manifest too large');
-      if (Number(res.headers.get('content-length')) > MANIFEST_MAX) throw tooBig;
-      const chunks = [];
-      let n = 0;
-      try { await readBody(res, (d) => { n += d.length; chunks.push(d); return n <= MANIFEST_MAX; }, timeout); } catch (err) { throw unreachable(err); }
-      if (n > MANIFEST_MAX) throw tooBig;
-      try { return parseManifest(Buffer.concat(chunks).toString('utf8'), tag); } catch (err) {
+      let raw = await readSmall(url, MANIFEST_MAX, timeout, timeoutMs, 'manifest');
+      // Checked before the manifest is even parsed: through a relay nothing in it counts unsigned.
+      if (key) {
+        for (let tries = 1; ; tries++) {
+          try { manifestSignature(raw, await readSmall(`${url}.sig`, SIG_MAX, timeout, timeoutMs, 'sig'), key, label); break; } catch (err) {
+            if (err.detail !== 'bad signature' || tries >= 2) throw err;
+            await new Promise((r) => setTimeout(r, sigRetryMs));
+            raw = await readSmall(url, MANIFEST_MAX, timeout, timeoutMs, 'manifest');
+          }
+        }
+        let edition = '';
+        try { edition = JSON.parse(raw.toString('utf8')).edition; } catch { /* parseManifest says it below */ }
+        if (edition !== 'internal') throw new UpdateError('manifest', `${label}에서 받은 업데이트가 사내용 빌드가 아니라 설치하지 않습니다`, 'manifest edition is not internal');
+      }
+      try { return parseManifest(raw.toString('utf8'), tag); } catch (err) {
         throw new UpdateError('manifest', `manifest 형식이 올바르지 않습니다 (${err.message})`, err.message);
       }
     },
@@ -251,7 +317,7 @@ function githubSource(fetch, { base = GITHUB_RELEASES, allowHttp = false, idleMs
       awake();
       try {
         let res;
-        try { res = await fetch(url, { signal: all, headers }); } catch (err) {
+        try { res = await fetch(url, init(all)); } catch (err) {
           if (signal.aborted) return;
           throw fail(err);
         }
@@ -266,9 +332,86 @@ function githubSource(fetch, { base = GITHUB_RELEASES, allowHttp = false, idleMs
   };
 }
 
+// The release public key (lib/release-key.js) as a KeyObject; '' or anything but an Ed25519 SPKI PEM refuses.
+const NO_RELEASE_KEY = '업데이트 서명 키가 설정되지 않았습니다. 회사 밖(AI Flow)으로는 업데이트를 받지 않습니다. 회사 네트워크에서 업데이트하세요';
+function releaseKeyOf(pem) {
+  let key = null;
+  try { if (String(pem || '').includes('BEGIN PUBLIC KEY')) key = crypto.createPublicKey(String(pem)); } catch { key = null; }
+  if (!key || key.asymmetricKeyType !== 'ed25519') throw new UpdateError('manifest', NO_RELEASE_KEY, 'no release public key');
+  return key;
+}
+
+// Checks manifest.json.sig (one line, the padded base64 of the 64-byte Ed25519 signature, tools/sign-manifest.js)
+// against the exact manifest bytes. Throws UpdateError (stage 'manifest') when it is malformed or does not match.
+function manifestSignature(raw, sigFile, key, label = 'AI Flow') {
+  const text = Buffer.from(sigFile).toString('utf8').trim();
+  if (!/^[A-Za-z0-9+/]{86}==$/.test(text)) throw new UpdateError('manifest', `${label}에서 받은 업데이트 서명의 형식이 올바르지 않아 설치하지 않습니다`, 'malformed signature');
+  let ok = false;
+  try { ok = crypto.verify(null, raw, key, Buffer.from(text, 'base64')); } catch { ok = false; }
+  if (!ok) throw new UpdateError('manifest', `${label}에서 받은 업데이트의 서명이 맞지 않아 설치하지 않습니다`, 'bad signature');
+}
+
+// Outside the company network the site cannot be reached, and AI Flow relays its /release files
+// (<aiFlowOrigin>/api/v1/code-agents/work-all/release/<name>) for a Bearer AI Flow credential. `relay()` (main.js) ->
+// [{ origin, token, refused? }] (or one of them, or null): this PC's credentials in order, the device link first; one
+// the relay refuses (401/403) is followed by the next; refused() runs on a 401. Only a site manifest that never got an HTTP
+// answer (err.unreachable) tries the relay; a site that answered (404, 503, a proxy's 407) is believed, and with
+// relayAfterTimeout false (the start-up check) neither is a site that ran out of time. On the
+// relay the manifest must carry a signature by the release key (`releaseKey`, lib/release-key.js unless a test names
+// one), and the tarball comes from the relay too, with the same size and SHA-256 checks.
+const RELAY_PATH = '/api/v1/code-agents/work-all/release';
+const RELAY_LABEL = 'AI Flow';
+const RELAY_REFUSED = 'AI Flow 로그인이 만료됐거나 받아들여지지 않았습니다. 설정 › 업데이트에서 AI Flow 로그인을 누르세요';
+function viaRelay(direct, relay, { fetch, allowHttp, idleMs, tag, releaseKey, relayAfterTimeout = true, sigRetryMs }) {
+  let active = direct;
+  const usable = (r) => {
+    const origin = r && typeof r === 'object' ? String(r.origin || '').replace(/\/+$/, '') : '';
+    return !!(r && r.token && (/^https:\/\/[^/?#\s]+$/.test(origin) || (allowHttp && /^http:\/\/[^/?#\s]+$/.test(origin))));
+  };
+  return {
+    async manifest(timeoutMs) {
+      active = direct;
+      try { return await direct.manifest(timeoutMs); } catch (err) {
+        if (!err.unreachable || (err.timedOut && !relayAfterTimeout)) throw err;
+        let list = [];
+        try { const r = await relay(); list = (Array.isArray(r) ? r : [r]).filter(usable); } catch { list = []; }
+        if (!list.length) throw err;
+        let last = null;
+        for (const r of list) {
+          const via = githubSource(fetch, { base: String(r.origin).replace(/\/+$/, '') + RELAY_PATH, allowHttp, idleMs, tag, label: RELAY_LABEL,
+            headers: { Authorization: `Bearer ${r.token}` }, signedBy: String(releaseKey || ''), refusedText: RELAY_REFUSED, noRedirect: true, sigRetryMs,
+            refused: typeof r.refused === 'function' ? r.refused : undefined });
+          try {
+            const m = await via.manifest(timeoutMs);
+            active = via;
+            return m;
+          } catch (e) {
+            last = e;
+            if (e.status !== 401 && e.status !== 403) break; // only a refused credential tries the next one
+          }
+        }
+        throw new UpdateError('manifest', `${SITE_LABEL}에 연결하지 못해 AI Flow로 받으려 했지만 받지 못했습니다. ${last.message}`,
+          `site: ${err.detail}; relay: ${last.detail}`);
+      }
+    },
+    download(m, onData, signal) { return active.download(m, onData, signal); },
+  };
+}
+
 // opts.tag: this OS's update files (thisTag() unless a test names one).
-function source({ channel, fetch, githubBase, allowHttp, idleMs, sshPath, profile, tag = thisTag() }) {
-  return channel === 'server' ? serverSource(sshPath, profile, tag) : githubSource(fetch, { base: githubBase, allowHttp, idleMs, tag });
+// The site channel reads <siteOrigin>/release like a GitHub release; without a site it fails, never falls to GitHub.
+// opts.relay (main.js): AI Flow's relay for a site that cannot be reached (viaRelay).
+const SITE_LABEL = '사내 서버';
+function source({ channel, fetch, githubBase, allowHttp, idleMs, sshPath, profile, tag = thisTag(), relay, releaseKey, relayAfterTimeout, sigRetryMs }) {
+  if (channel === 'server') return serverSource(sshPath, profile, tag);
+  if (channel === 'site') {
+    if (!site) throw new UpdateError('manifest', `이 빌드에는 ${SITE_LABEL} 주소가 없습니다`, 'no siteOrigin');
+    const direct = githubSource(fetch, { base: `${site}/release`, allowHttp, idleMs, tag, label: SITE_LABEL });
+    if (typeof relay !== 'function' || tag !== '') return direct;
+    return viaRelay(direct, relay, { fetch, allowHttp, idleMs, tag, relayAfterTimeout, sigRetryMs,
+      releaseKey: releaseKey === undefined ? require('./release-key').RELEASE_PUBLIC_KEY : releaseKey });
+  }
+  return githubSource(fetch, { base: githubBase, allowHttp, idleMs, tag });
 }
 
 // Streams a download into `dest` through `start(onData, signal)`: stops once more bytes arrive than the
@@ -352,7 +495,8 @@ async function install(tarball, build, tarExe, dir = versions.versionsDir(), { k
 
 // Why build `m` is not installed here, or null when it is: 'none' (not newer), 'bad' (it failed to start on this
 // PC before: installing it again would loop download and restart), 'runtime' (another Electron major).
-// The runtime message says where the new installer is: the GitHub release page, or the work server's admin.
+// The runtime message says where the new installer is: the GitHub release page, the company site's download, or
+// the work server's admin.
 function verdict(m, currentBuild, electronVersion, channel = 'github') {
   if (m.build <= currentBuild) return { state: 'none' };
   if (versions.isBad(m.build)) {
@@ -360,7 +504,8 @@ function verdict(m, currentBuild, electronVersion, channel = 'github') {
   }
   if (m.electron && electronVersion && m.electron !== versions.major(electronVersion)) {
     return { state: 'runtime', build: m.build, error: `build ${m.build}은 Electron ${m.electron}용이라 지금 설치본(Electron ${versions.major(electronVersion)})에서는 업데이트할 수 없습니다. `
-      + (channel === 'server' ? '작업 서버 관리자에게 새 설치 파일을 받아 설치하세요' : `${GITHUB_PAGE}에서 새 설치 프로그램을 받아 설치하세요`) };
+      + (channel === 'server' ? '작업 서버 관리자에게 새 설치 파일을 받아 설치하세요'
+        : `${channel === 'site' && site ? `${site}/download/work-all-Setup.exe` : GITHUB_PAGE}에서 새 설치 프로그램을 받아 설치하세요`) };
   }
   return null;
 }
@@ -451,5 +596,5 @@ function autoShouldInstall({ available, ready, cancelled, givenUp, tried, now, r
   return !(tried && tried.build === available && now - tried.at < retryMs);
 }
 
-module.exports = { AUTO_IDLE_MS, AUTO_RETRY_MS, autoApply, autoShouldInstall, GITHUB_RELEASES, GITHUB_PAGE, UpdateError, channelOf, useDefaultChannel, prune, DEFAULT_RELEASE, DEFAULT_RELEASES, releaseDir, releaseDirs,
+module.exports = { AUTO_IDLE_MS, AUTO_RETRY_MS, autoApply, autoShouldInstall, GITHUB_RELEASES, GITHUB_PAGE, RELAY_PATH, UpdateError, channelOf, manifestSignature, releaseKeyOf, useDefaultChannel, useSite, siteOrigin, prune, DEFAULT_RELEASE, DEFAULT_RELEASES, releaseDir, releaseDirs,
   manifestName, manifestsCommand, pickManifest, parseManifest, fetchManifest, verdict, latest, install, checkAndInstall, sshCat, receive, sha256File };

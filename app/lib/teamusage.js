@@ -182,8 +182,8 @@ const sorter = (ai) => (a, b) => b[metricOf(ai)] - a[metricOf(ai)] || b.msgs - a
 // user (> the AI logins it used). Below both: config folders > models.
 const GROUPS = { login: 'AI 로그인별', user: '서버 계정별' };
 
-// Rows of one AI for a period, grouped by login (default) or by server account: totals, share of the AI's
-// total (cost for Claude, tokens for Codex), personal or shared, then the other level > folders > models.
+// Rows of one AI for a period, with shares measured against each login's total in the login view
+// and against the AI's total in the server account view. Below each row: the other level > folders > models.
 // A login row has users: [{user, folders}]; an account row has logins: [{login, personal, folders}].
 // series: per day and row over the last 30 days (USD for Claude, tokens for Codex), for the chart.
 function summarize(data, ai, period, now = Date.now(), group = 'login') {
@@ -217,17 +217,22 @@ function summarize(data, ai, period, now = Date.now(), group = 'login') {
   const total = zero();
   for (const r of rowsMap.values()) for (const k of Object.keys(total)) total[k] += r[k];
   const key = metricOf(ai);
-  const share = (x) => (total[key] > 0 ? (x[key] / total[key]) * 100 : 0);
+  const percentOf = (x, base, field) => (base[field] > 0 ? (x[field] / base[field]) * 100 : 0);
   const by = sorter(ai);
-  const rows = [...rowsMap.values()].map(({ kids, ...r }) => ({
-    ...r, share: share(r),
-    // part: the share of this row's own total, e.g. how much of one Max login each account used (by
-    // requests when the row has none of the metric, e.g. only unpriced models).
-    [byUser ? 'logins' : 'users']: [...kids.values()].map((k) => ({
-      ...k, share: share(k), part: r[key] > 0 ? (k[key] / r[key]) * 100 : r.msgs > 0 ? (k.msgs / r.msgs) * 100 : 0,
-      folders: [...k.folders.values()].map((f) => ({ ...f, share: share(f), models: [...f.models.values()].sort(by) })).sort(by),
-    })).sort(by),
-  })).sort(by);
+  const rows = [...rowsMap.values()].map(({ kids, ...r }) => {
+    // Use requests for shares within a row when its metric is zero, e.g. for unpriced Claude models.
+    const partKey = r[key] > 0 ? key : 'msgs';
+    const shareBase = byUser ? total : r;
+    const shareKey = byUser ? key : partKey;
+    const share = (x) => percentOf(x, shareBase, shareKey);
+    return {
+      ...r, share: share(r),
+      [byUser ? 'logins' : 'users']: [...kids.values()].map((k) => ({
+        ...k, share: share(k), part: percentOf(k, r, partKey),
+        folders: [...k.folders.values()].map((f) => ({ ...f, share: share(f), models: [...f.models.values()].sort(by) })).sort(by),
+      })).sort(by),
+    };
+  }).sort(by);
   return { ai, label: PERIODS[period], period, group, metric: key, rows, total, series: series(data, ai, now, byUser) };
 }
 

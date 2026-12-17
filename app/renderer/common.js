@@ -49,6 +49,25 @@ function load(key, fallback) {
 
 const errText = (err) => String(err.message || err).replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
 
+// Follow the agent's stable pane id, including panes moved to another window. An ended pane or an
+// indexed window that is gone must never fall back to a different active window.
+function notificationTarget(tree, notice) {
+  const projects = tree || [];
+  const kind = notice.app === 'Claude' ? 'claude' : notice.app === 'Codex' ? 'codex' : null;
+  if (notice.pane != null) {
+    if (!/^%\d+$/.test(notice.pane)) return null;
+    const targets = projects.flatMap((p) => (p.windows || []).filter((w) => (w.agents || [])
+      .some((a) => a.pane === notice.pane && (!kind || a.kind === kind)))
+      .map((w) => ({ session: p.session, window: w.index, pane: notice.pane })));
+    return targets.length === 1 ? targets[0] : null;
+  }
+  const p = projects.find((p) => p.session === notice.session);
+  if (!p) return null;
+  const w = notice.window != null ? p.windows.find((w) => w.index === notice.window)
+    : p.windows.find((w) => kind && (w[kind] || (w.agents || []).some((a) => a.kind === kind))) || p.windows[0];
+  return w ? { session: p.session, window: w.index, pane: null } : null;
+}
+
 const fmtSize = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : n >= 1024 ? `${Math.round(n / 1024)} KB` : `${n} B`);
 
 const fmtTime = (ms) => { const d = new Date(ms); const two = (x) => String(x).padStart(2, '0'); return `${d.getMonth() + 1}/${d.getDate()} ${two(d.getHours())}:${two(d.getMinutes())}`; };
@@ -341,6 +360,7 @@ const winState = (w) => (w && w.waiting ? 'wait' : askingOf(w) ? 'attn' : finish
 // A window running several agents (split panes): a sidebar row each, as on the phone, numbered per kind ('Claude 1',
 // 'Claude 2', 'Codex 1'; num), labelled by the name the person gave the pane where there is one (이 AI 이름 바꾸기). state, the dot: 'attn' while that pane is the one asking (awaiting.pane) or shows a menu (paneAsks), 'done' when its
 // turn just ended there, 'claude' while its session record says it works (busy, a background shell), else 'open'.
+// active: the window's active tmux pane (activePane) is this one.
 // [] for a window with one agent or none: its own row says it all.
 function agentPaneRows(w) {
   const agents = (w && w.agents) || [];
@@ -352,8 +372,27 @@ function agentPaneRows(w) {
     const mine = !!aw && aw.pane === a.pane;
     const state = (mine && aw.event !== 'stop') || paneAsks(a) ? 'attn' : mine ? 'done' : a.status === 'busy' || a.status === 'shell' ? 'claude' : 'open';
     const num = `${kind} ${++n[kind]}`; // counted for every pane, so the unnamed ones keep their numbers
-    return { pane: a.pane, label: a.name || num, num, state, title: agentTitles([a])[0] };
+    return { pane: a.pane, label: a.name || num, num, state, title: agentTitles([a])[0], active: !!w.activePane && w.activePane === a.pane };
   });
+}
+// The key a window's folded AI pane list (sidebar, 접기) is kept under: its tmux id, else session:index.
+function paneFoldKey(session, w) { return (w && w.id) || `${session}:${w && w.index}`; }
+// Windows whose pane list is folded (folded: a Set of paneFoldKey) and whose active pane moved to another AI pane
+// between two trees while the window is on screen (shown(session, index)): their keys, so the list opens at the pane
+// the person just clicked in the terminal. A window seen for the first time, or a move to a plain shell pane, opens nothing.
+function foldedPaneMoves(before, after, folded, shown) {
+  if (!folded || !folded.size) return [];
+  const was = new Map();
+  for (const p of before || []) for (const w of p.windows || []) was.set(paneFoldKey(p.session, w), w.activePane);
+  const out = [];
+  for (const p of after || []) for (const w of p.windows || []) {
+    const k = paneFoldKey(p.session, w);
+    const old = was.get(k);
+    if (!folded.has(k) || !old || !w.activePane || old === w.activePane) continue;
+    if (!agentPaneRows(w).some((x) => x.pane === w.activePane) || !shown(p.session, w.index)) continue;
+    out.push(k);
+  }
+  return out;
 }
 // The 사용량 card to mark for the pane the user is looking at: the registered agent (an entry of the registry,
 // { id, kind, server, dir }) on the main server whose kind and config folder are those of the agent in the
@@ -362,24 +401,92 @@ function agentPaneRows(w) {
 function paneAgentCard(tab, w, registry, server) {
   if (!tab || tab.kind !== 'window' || !w || !w.activePane) return null;
   const a = (w.agents || []).find((x) => x.pane === w.activePane);
-  if (!a || !a.folder) return null;
+  if (!a || a.provider === 'ai-flow' || !a.folder) return null;
   const hit = (registry || []).find((g) => g.server === server && g.kind === a.kind && (g.dir || '.' + g.kind) === a.folder);
   return hit ? hit.id : null;
+}
+
+// The model of the agent in the active pane of tab's window (w, the tree window) as the 사용량 card shows it, or
+// null: a Claude's id read short (claude-opus-5-5 -> Opus 5.5, claude-sonnet-4-5-20250929 -> Sonnet 4.5), any other
+// (Codex's gpt-6.1-sol) as it is.
+function paneModel(tab, w) {
+  if (!tab || tab.kind !== 'window' || !w || !w.activePane) return null;
+  const a = (w.agents || []).find((x) => x.pane === w.activePane);
+  return a && a.model ? modelLabel(a.model) : null;
+}
+function modelLabel(id) {
+  const m = /^claude-(opus|sonnet|haiku|fable)-(\d{1,2})(?:-(\d{1,2}))?(?:-\d{8})?(\[1m\])?$/i.exec(String(id));
+  if (!m) return String(id);
+  return `${m[1][0].toUpperCase()}${m[1].slice(1).toLowerCase()} ${m[2]}${m[3] ? '.' + m[3] : ''}${m[4] ? ' (1M)' : ''}`;
+}
+
+// A won amount for the AI Flow cost line: whole won only, since the digits after the point only get in the way;
+// above 0 but under 1 won reads '1원 미만' (i18n.js translates it), not ₩0.
+function wonAmount(krw, lang = 'ko-KR') {
+  if (krw > 0 && krw < 1) return '1원 미만';
+  return new Intl.NumberFormat(lang, { style: 'currency', currency: 'KRW', maximumFractionDigits: 0, signDisplay: 'negative' }).format(krw);
+}
+
+// Whether an agent started with AI Flow works anywhere (its session record says busy, or a background shell runs):
+// while one does, 사용량 reads the AI Flow cost every second.
+const aiFlowWorking = (projects) => (projects || []).some((p) => (p.windows || []).some((w) =>
+  (w.agents || []).some((a) => a.provider === 'ai-flow' && (a.status === 'busy' || a.status === 'shell'))));
+// The amount the cost line shows t (0..1) into its count from one amount up to the next: fast at first, slowing
+// down as it reaches the new amount, as a meter does.
+const countedAmount = (from, to, t) => (t >= 1 ? to : t <= 0 ? from : from + (to - from) * (1 - (1 - t) ** 3));
+
+function aiFlowUsageRows(projects, tab) {
+  const rows = new Map();
+  for (const p of projects) for (const w of p.windows) for (const a of w.agents || []) {
+    if (a.provider !== 'ai-flow') continue;
+    const model = a.model || '';
+    const key = `${a.kind}:${model}`;
+    const row = rows.get(key) || { kind: a.kind, model, name: model ? modelLabel(model) : '', count: 0, current: false };
+    if (a.modelName) row.name = a.modelName;
+    row.count++;
+    if (tab?.kind === 'window' && tab.session === p.session && tab.window === w.index && w.activePane === a.pane) row.current = true;
+    rows.set(key, row);
+  }
+  return [...rows.values()].sort((a, b) => Number(b.current) - Number(a.current) || a.name.localeCompare(b.name));
+}
+
+// 사용량's AI Flow cards: one per tool that AI Flow offers (kinds, from its approved models) or that runs on it
+// anywhere, with how many run, their models (aiFlowUsageRows) and whether the focused pane runs it (current).
+function aiFlowCards(projects, tab, kinds = []) {
+  const rows = aiFlowUsageRows(projects, tab);
+  return ['claude', 'codex'].filter((k) => kinds.includes(k) || rows.some((r) => r.kind === k)).map((kind) => {
+    const models = rows.filter((r) => r.kind === kind);
+    return { kind, count: models.reduce((n, r) => n + r.count, 0), models, current: models.some((r) => r.current) };
+  });
+}
+
+// What a click on the AI Flow card of tool `kind` does in the focused cell's window, as cardAction for a
+// subscription card: 'start' (the active pane is no agent: it starts there, after the server's shell check),
+// 'same' (that pane runs this tool on AI Flow), 'other' (it runs another agent) or null (no tmux window chosen).
+function aiFlowCardAction(tab, w, kind) {
+  if (!tab || tab.kind !== 'window' || !w) return null;
+  const a = (w.agents || []).find((x) => x.pane === w.activePane);
+  if (a) return a.provider === 'ai-flow' && a.kind === kind ? 'same' : 'other';
+  if (!(w.agents && w.agents.length) && (w.claude || w.codex)) return 'other';
+  return 'start';
 }
 
 // What a click on a 사용량 card of the main server does in the focused cell's window: 'start' (its active pane
 // is not an agent, so the card's agent starts there; the server checks for a shell prompt first), 'switch'
 // (Agent 전환: a Claude card while that pane runs Claude on another account), 'noswitch' (Codex on another
-// account: it cannot be switched), 'other' (the pane runs the other kind), 'same' (the pane's agent uses this
+// account: it cannot be switched), 'handoff' (a Codex card while that pane runs Claude: the conversation moves to
+// that Codex), 'other' (the pane runs Codex and the card is Claude's), 'same' (the pane's agent uses this
 // card's account: markedId) or null (no tmux window chosen). Before the windows' logins are read (no agents
 // yet) a window with one kind running counts as that kind.
 function cardAction(tab, w, ag, markedId) {
   if (!tab || tab.kind !== 'window' || !w || !ag || ag.server !== 'main') return null;
-  if (markedId && markedId === ag.id) return 'same';
   const a = (w.agents || []).find((x) => x.pane === w.activePane);
+  if (a?.provider === 'ai-flow') return 'ai-flow';
+  if (markedId && markedId === ag.id) return 'same';
   let kind = a ? a.kind : null;
   if (!a && !(w.agents && w.agents.length) && (w.claude || w.codex)) kind = w.claude ? 'claude' : 'codex';
   if (!kind) return 'start';
+  if (kind === 'claude' && ag.kind === 'codex') return 'handoff';
   if (kind !== ag.kind) return 'other';
   return kind === 'claude' ? 'switch' : 'noswitch';
 }
@@ -559,9 +666,43 @@ function sesTabMove(order, kind, target, after) {
   return out;
 }
 
+// 사용량's AI Flow card while AI Flow is not linked (renderer.js aiFlowLinkFromUsage). A failed link is told by the
+// message wa:ai-flow-connect failed with, lib/ai-flow.js's own words: a refused device (401/403) needs the code agent
+// approval; denied is AI Flow's answer for a code that ran out or a person whose approval is gone; the code's time
+// running out here is what a person without the approval sees, as AI Flow refuses only the browser page (403 사용
+// 승인이 필요합니다) and keeps the device pending.
+function aiFlowLinkFailure(message) {
+  const m = String(message || '');
+  if (/취소했습니다/.test(m)) return 'cancel';
+  if (/승인하지 않았습니다/.test(m)) return 'denied'; // before approval: its message also says 이용 권한을 확인하세요
+  if (/이용 권한을 확인|코드 에이전트 사용 승인이 필요/.test(m)) return 'approval';
+  if (/연결 시간이 지났습니다/.test(m)) return 'expired';
+  if (/연결할 수 없습니다/.test(m)) return 'network';
+  return 'other';
+}
+// link: { state: 'idle' } | { state: 'waiting', code } (code '' until the browser opened) | { state: 'failed', message }
+// -> { text, hint?, actions } ; actions in order: connect | retry (link again) | cancel | apply (the AI Flow page to
+// ask for the approval).
+const AI_FLOW_APPLY_HINT = "브라우저에 '사용 승인이 필요합니다'가 나오면 신청하고 관리자 승인을 받은 뒤 다시 연결하세요.";
+function aiFlowLinkView(link) {
+  if (link?.state === 'waiting') {
+    if (!link.code) return { text: '브라우저에서 승인 화면을 여는 중입니다…', actions: ['cancel'] };
+    return { text: `브라우저에 보이는 코드가 ${link.code}인지 확인하고 승인하세요`, hint: AI_FLOW_APPLY_HINT, actions: ['cancel', 'apply'] };
+  }
+  if (link?.state !== 'failed') return { text: '연결하면 회사 AI로 작업을 시킬 수 있습니다.', actions: ['connect'] };
+  switch (aiFlowLinkFailure(link.message)) {
+    case 'cancel': return { text: '연결하면 회사 AI로 작업을 시킬 수 있습니다.', actions: ['connect'] };
+    case 'approval': return { text: 'AI Flow에서 코드 에이전트 사용 승인이 필요합니다. 신청하고 관리자 승인을 받은 뒤 다시 연결하세요.', actions: ['apply', 'retry'] };
+    case 'denied': return { text: '연결이 승인되지 않았습니다. 다시 연결하세요.', hint: AI_FLOW_APPLY_HINT, actions: ['retry', 'apply'] };
+    case 'expired': return { text: '연결 코드가 만료되었습니다. 다시 연결하세요.', hint: AI_FLOW_APPLY_HINT, actions: ['retry', 'apply'] };
+    case 'network': return { text: 'AI Flow에 연결할 수 없습니다. 네트워크를 확인하세요.', actions: ['retry'] };
+    default: return { text: String(link.message || 'AI Flow에 연결하지 못했습니다.'), actions: ['retry'] };
+  }
+}
+
 // Local mode (the work-all WSL distro on this PC, no shared server): the features that need a team server are not
 // shown, and main.js refuses them too ('로컬 모드에서는 쓰지 않는 기능입니다'). renderer.js sets the mode from wa:init.
-const LOCAL_HIDDEN = new Set(['accounts', 'account-requests', 'team-usage', 'audit-log', 'team-chat', 'shared-folder',
+const LOCAL_HIDDEN = new Set(['accounts', 'account-requests', 'team-usage', 'audit-log', 'shared-folder',
   'server-update-channel', 'memory-guard', 'phone-apk-cache']);
 let waLocalMode = false;
 function setLocalMode(on) { waLocalMode = !!on; }
@@ -572,4 +713,4 @@ function localHidden(key) {
   return waLocalMode;
 }
 
-if (typeof module !== 'undefined') module.exports = { keepText, weekday, isMacPlatform, appMod, keyLabel, SES_TABS, sesTabOrder, sesTabMove, ACCOUNT_RE, accountName, LIST_COLORS, listColor, setListColor, resetClock, isAppMouse, holdsPress, dragStarts, paneAt, paneSpans, spansText, rowsShift, virtualSpans, virtualText, pressInit, compositionAt, cursorRest, restPlace, restUpdate, charCells, cellChars, paneTail, echoAhead, echoAt, echoPending, compositionCells, secretPrompt, secretKey, agentTitles, paneAsks, askingOf, askOf, winState, agentPaneRows, paneAgentCard, cardAction, hintClashes, agentHint, LOCAL_HIDDEN, setLocalMode, isLocalMode, localHidden };
+if (typeof module !== 'undefined') module.exports = { notificationTarget, keepText, weekday, isMacPlatform, appMod, keyLabel, SES_TABS, sesTabOrder, sesTabMove, ACCOUNT_RE, accountName, LIST_COLORS, listColor, setListColor, resetClock, isAppMouse, holdsPress, dragStarts, paneAt, paneSpans, spansText, rowsShift, virtualSpans, virtualText, pressInit, compositionAt, cursorRest, restPlace, restUpdate, charCells, cellChars, paneTail, echoAhead, echoAt, echoPending, compositionCells, secretPrompt, secretKey, agentTitles, paneAsks, askingOf, askOf, winState, agentPaneRows, paneFoldKey, foldedPaneMoves, paneAgentCard, paneModel, modelLabel, wonAmount, aiFlowWorking, countedAmount, aiFlowUsageRows, aiFlowCards, aiFlowCardAction, aiFlowLinkFailure, aiFlowLinkView, errText, cardAction, hintClashes, agentHint, LOCAL_HIDDEN, setLocalMode, isLocalMode, localHidden };

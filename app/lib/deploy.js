@@ -387,7 +387,8 @@ function inDockerGroup(out) {
   return m ? m[1].trim().split(/\s+/).includes('docker') : null;
 }
 
-function deployVisible({ mode, docker, token, connected }) {
+function deployVisible({ mode, docker, token, connected, local }) {
+  if (local) return false; // this PC's WSL (local mode): no work-server account to deploy with
   return mode === 'ssh' || !!token || !!connected || docker === true;
 }
 

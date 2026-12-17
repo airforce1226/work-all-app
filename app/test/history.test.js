@@ -1,4 +1,4 @@
-// lib/history.js: the phone's conversation from Claude Code's transcript. Its python is run here on a fake transcript.
+// lib/history.js: the phone's conversation from Claude and Codex transcripts. Its Python runs on synthetic records.
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert');
@@ -96,8 +96,92 @@ test('answer: a bad pane is none; script and parse', () => {
   assert.match(s, /main\('([A-Za-z0-9+/=]+)'\)/);
   const req = JSON.parse(Buffer.from(/main\('([A-Za-z0-9+/=]+)'\)/.exec(s)[1], 'base64').toString());
   assert.deepStrictEqual(req, { pane: '%3', before: 120 });
+  assert.deepStrictEqual(JSON.parse(Buffer.from(/main\('([^']+)'\)/.exec(H.script({ pane: '%3', kind: 'codex' }))[1], 'base64').toString()), { pane: '%3', kind: 'codex' });
   assert.deepStrictEqual(JSON.parse(Buffer.from(/main\('([^']+)'\)/.exec(H.script({ pane: '%3', sid: 'abc', size: 9 }))[1], 'base64').toString()), { pane: '%3', sid: 'abc', size: 9 });
   assert.deepStrictEqual(H.parse('noise\nWA_HIST {"none":true}\n'), { none: true });
   assert.throws(() => H.parse('WA_HIST {"error":"OSError: x"}'), /대화 기록을 읽지 못했습니다/);
   assert.throws(() => H.parse('bash: error'), /알아보지 못했습니다/);
+});
+
+const codex = (payload, type = 'response_item') => ({ type, timestamp: at, payload });
+const output = (text, phase = 'final_answer') => codex({ type: 'message', role: 'assistant', phase, content: [{ type: 'output_text', text }] });
+const input = (text) => codex({ type: 'message', role: 'user', content: [{ type: 'input_text', text }],
+  internal_chat_message_metadata_passthrough: { content_item_kinds: ['user.text'] } });
+
+test('Codex history keeps current and legacy prompt and response text without exposing extra context', () => {
+  const f = write('codex.jsonl', [
+    codex({ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'legacy duplicate' }] }),
+    codex({ type: 'user_message', message: 'legacy typed question' }, 'event_msg'),
+    codex({ type: 'agent_message', message: 'duplicate answer' }, 'event_msg'),
+    output('legacy answer', null),
+    codex({ type: 'message', role: 'user', content: [
+      { type: 'input_text', text: 'private AGENTS.md' },
+      { type: 'input_text', text: '<environment_context>context</environment_context>' },
+      { type: 'input_text', text: '현재 질문입니다' },
+      { type: 'input_image', image_url: 'data:image/png;base64,noise' },
+    ], internal_chat_message_metadata_passthrough: { content_item_kinds: ['agents_md.instructions', 'environments.environment_context', 'user.text', 'user.image'] } }),
+    codex({ type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'context' }] }),
+    input('<subagent_notification>message from another agent</subagent_notification>'),
+    output('살펴보겠습니다', 'commentary'),
+    codex({ type: 'function_call', arguments: 'shell command' }),
+    codex({ type: 'function_call_output', output: 'secret process output' }),
+    codex({ type: 'reasoning', summary: 'internal reasoning' }),
+    codex({ type: 'compacted', message: 'history summary' }),
+    output('tool-specific progress', 'tool'),
+    output('확인했습니다'),
+    '{"type":"response_item","payload":{"type":"message","role":"assistant"',
+  ]);
+  const [msgs, more] = py('page', f, null, 'codex');
+  assert.deepStrictEqual(msgs.map((m) => [m.role, m.text]), [
+    ['me', 'legacy typed question'], ['ai', 'legacy answer'], ['me', '현재 질문입니다'],
+    ['ai', '살펴보겠습니다'], ['ai', '확인했습니다'],
+  ]);
+  assert.strictEqual(msgs[0].at, Date.parse(at));
+  assert.strictEqual(more, false);
+});
+
+test('Codex history paginates by byte offsets through tool records and multibyte text', () => {
+  const entries = [];
+  for (let i = 0; i < 23; i++) {
+    entries.push(input(`질문 ${i}`));
+    entries.push(codex({ type: 'function_call_output', output: 'x'.repeat(16000) }));
+    entries.push(output(`답변 ${i}`));
+  }
+  const f = write('codex-pages.jsonl', entries);
+  const [latest, more] = py('page', f, null, 'codex');
+  assert.deepStrictEqual([latest.length, latest[0].text, more], [40, '질문 3', true]);
+  const [older, moreOlder] = py('page', f, latest[0].i, 'codex');
+  assert.deepStrictEqual([older.length, older.at(-1).text, moreOlder], [6, '답변 2', false]);
+});
+
+test('Codex history binds a shared app-server task to the selected pane only with independent screen evidence', () => {
+  const sessions = path.join(tmp, 'sessions');
+  fs.mkdirSync(sessions);
+  const sid1 = '01a00000-0000-7000-8000-000000000001';
+  const sid2 = '01a00000-0000-7000-8000-000000000002';
+  const sid3 = '01a00000-0000-7000-8000-000000000003';
+  const firstPrompt = 'Check the permissions in the mobile application settings.';
+  const distinctiveAnswer = 'Reviewed the project panel and updated the visible access indicator.';
+  const rollout = (dir, id, rows, source = 'vscode') => write(path.relative(tmp, path.join(dir, `rollout-2026-12-02T13-00-00-${id}.jsonl`)), [
+    codex({ id, source, thread_source: 'user' }, 'session_meta'), ...rows,
+  ]);
+  const first = rollout(sessions, sid1, [input(firstPrompt), output(distinctiveAnswer)]);
+  const second = rollout(sessions, sid2, [input('Another question in the same working directory.'), output(distinctiveAnswer)]);
+  const third = rollout(sessions, sid3, [input(firstPrompt), output(distinctiveAnswer)]);
+  const exact = [first, sid1];
+  const pairs = [[first, 'first name'], [second, 'second name']];
+  const text = `› ${firstPrompt}\n• ${distinctiveAnswer}`;
+  assert.deepStrictEqual(py('match_app_server', pairs, sessions, text), exact);
+  assert.deepStrictEqual(py('match_app_server', [pairs[0]], sessions, `• ${distinctiveAnswer}`, true), exact);
+  assert.strictEqual(py('match_app_server', [pairs[0]], sessions, 'No response visible', true), null);
+  assert.strictEqual(py('match_app_server', pairs, sessions, `• ${distinctiveAnswer}\n───────────────\n› ${firstPrompt}\n───────────────`), null, 'an unsent draft does not count');
+  assert.strictEqual(py('match_app_server', [...pairs, [third, 'another name']], sessions, text), null, 'two matching rollouts are ambiguous');
+
+  const subagent = rollout(sessions, '01a00000-0000-7000-8000-000000000004', [input(firstPrompt), output(distinctiveAnswer)], { subagent: 'spawned' });
+  const outside = rollout(tmp, '01a00000-0000-7000-8000-000000000005', [input(firstPrompt), output(distinctiveAnswer)]);
+  assert.strictEqual(py('codex_rollout', subagent, sessions), null);
+  assert.strictEqual(py('codex_rollout', outside, sessions), null);
+  const link = path.join(sessions, path.basename(outside));
+  fs.symlinkSync(outside, link);
+  assert.strictEqual(py('codex_rollout', link, sessions), null);
 });

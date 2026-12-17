@@ -99,6 +99,88 @@ test('channelOf: an internal build defaults to the work server; a pick and the S
   assert.strictEqual(update.channelOf(on(undefined), 'tmux'), 'github', 'an unknown default: GitHub');
 });
 
+test('channelOf: an internal build with the company site updates from it; a tmux pick of the work server stays', (t) => {
+  t.after(() => { update.useSite(''); update.useDefaultChannel(undefined); });
+  const on = (channel) => ({ ssh: { host: '192.0.2.10', user: 'kim' }, update: { channel } });
+  const local = { kind: 'local', wsl: { user: 'kim' }, update: { channel: 'server' } };
+  update.useSite('https://example.test');
+  update.useDefaultChannel('site');
+  assert.strictEqual(update.channelOf(on(undefined), 'tmux'), 'site', 'no pick: the site');
+  assert.strictEqual(update.channelOf({ ssh: {} }, 'tmux'), 'site', 'a profile from a build before the channels');
+  assert.strictEqual(update.channelOf(on('site'), 'tmux'), 'site');
+  assert.strictEqual(update.channelOf(on('github'), 'tmux'), 'site', 'an older pick of 정식: the site, not GitHub');
+  assert.strictEqual(update.channelOf(on('server'), 'tmux'), 'server', 'a team member who picked 개발');
+  assert.strictEqual(update.channelOf(on('server'), 'ssh'), 'site', 'the SSH-session mode never uses the work server');
+  assert.strictEqual(update.channelOf(on(undefined), 'ssh'), 'site');
+  assert.strictEqual(update.channelOf(local, 'tmux'), 'site', 'a local profile: the site');
+  assert.strictEqual(update.channelOf(null, 'tmux'), 'site');
+  update.useDefaultChannel('server');
+  assert.strictEqual(update.channelOf(on(undefined), 'tmux'), 'server', 'a build default of server still holds for tmux');
+  assert.strictEqual(update.channelOf(on(undefined), 'ssh'), 'site');
+
+  update.useSite('');
+  update.useDefaultChannel('site');
+  assert.strictEqual(update.channelOf(on(undefined), 'tmux'), 'github', 'no site: GitHub as before');
+  assert.strictEqual(update.channelOf(local, 'tmux'), 'github', 'no site: a local profile uses GitHub');
+  assert.strictEqual(update.channelOf(on('server'), 'tmux'), 'server');
+  update.useSite('http://example.test');
+  assert.strictEqual(update.channelOf(on(undefined), 'tmux'), 'github', 'a site that is not https is not used');
+  update.useSite('https://example.test/');
+  assert.strictEqual(update.siteOrigin(), 'https://example.test', 'the origin without a trailing slash');
+});
+
+test('channelOf: an internal Mac build has no site channel; a site default or pick means the work server, as before', (t) => {
+  const plat = require('../lib/platform').current;
+  const tag = plat.updateTag;
+  t.after(() => { plat.updateTag = tag; update.useSite(''); update.useDefaultChannel(undefined); });
+  const on = (channel) => ({ ssh: { host: '192.0.2.10', user: 'kim' }, update: { channel } });
+  plat.updateTag = 'darwin-arm64';
+  update.useSite('https://example.test');
+  update.useDefaultChannel('site');
+  assert.strictEqual(update.siteOrigin(), '', 'settings offer 개발 / 정식 as before');
+  assert.strictEqual(update.channelOf(on(undefined), 'tmux'), 'server', 'no pick: the work server, as before');
+  assert.strictEqual(update.channelOf({ ssh: {} }, 'tmux'), 'server');
+  assert.strictEqual(update.channelOf(on('site'), 'tmux'), 'server', 'a site pick carried over: the work server');
+  assert.strictEqual(update.channelOf(on('server'), 'tmux'), 'server');
+  assert.strictEqual(update.channelOf(on('github'), 'tmux'), 'github', 'a pick of 정식 stays');
+  assert.strictEqual(update.channelOf(on(undefined), 'ssh'), 'github', 'the SSH-session mode: GitHub, as before');
+  plat.updateTag = '';
+  assert.strictEqual(update.channelOf(on(undefined), 'tmux'), 'site', 'the Windows build of the same site: the site');
+  assert.strictEqual(update.siteOrigin(), 'https://example.test');
+});
+
+test('site channel: reads <origin>/release/manifest.json; its failures name 사내 서버', async (t) => {
+  t.after(() => update.useSite(''));
+  update.useSite('https://example.test');
+  const urls = [];
+  const m = { build: 20261215120000, file: 'app-20261215120000.tar.gz', sha256: 'a'.repeat(64), size: 10, electron: '38' };
+  const ok = async (url) => { urls.push(url); return new Response(JSON.stringify(m), { status: 200 }); };
+  assert.deepStrictEqual(await update.latest({ channel: 'site', fetch: ok, tag: '' }), m);
+  assert.deepStrictEqual(urls, ['https://example.test/release/manifest.json'], 'no query string');
+
+  const down = async () => { throw new TypeError('fetch failed', { cause: { code: 'ECONNREFUSED' } }); };
+  await assert.rejects(update.latest({ channel: 'site', fetch: down, tag: '' }),
+    (e) => e.stage === 'manifest' && /^사내 서버에 연결하지 못했습니다/.test(e.message) && !/GitHub/.test(e.message));
+  const none = async () => new Response('Not Found', { status: 404 });
+  await assert.rejects(update.latest({ channel: 'site', fetch: none, tag: '' }), (e) => /^사내 서버에 아직 릴리스가 없습니다/.test(e.message));
+  const busy = async () => new Response('x', { status: 503 });
+  await assert.rejects(update.latest({ channel: 'site', fetch: busy, tag: '' }), (e) => /^사내 서버가 manifest 요청에 HTTP 503/.test(e.message));
+  await assert.rejects(update.latest({ channel: 'github', fetch: down, tag: '' }), (e) => /^GitHub에 연결하지 못했습니다/.test(e.message), 'GitHub keeps its name');
+
+  update.useSite('');
+  await assert.rejects(update.latest({ channel: 'site', fetch: ok, tag: '' }), (e) => e.stage === 'manifest' && /사내 서버/.test(e.message),
+    'a site channel without a site fails instead of going to GitHub');
+});
+
+test('verdict: a build for another Electron from the site says to get the installer from the company site', (t) => {
+  t.after(() => update.useSite(''));
+  update.useSite('https://example.test');
+  const v = update.verdict({ build: 30, electron: '99' }, 10, '38.8.6', 'site');
+  assert.strictEqual(v.state, 'runtime');
+  assert.match(v.error, /https:\/\/example\.test/);
+  assert.doesNotMatch(v.error, /github/i);
+});
+
 test('checkAndInstall downloads, verifies, installs and keeps two builds', async () => {
   const home = path.join(root, 'home');
   fs.mkdirSync(home);
@@ -427,4 +509,201 @@ test('channelOf: a local profile (the work-all WSL distro) always updates from G
   assert.strictEqual(update.channelOf(local, 'tmux'), 'github');
   update.useDefaultChannel('server');
   assert.strictEqual(update.channelOf({ ...local, update: undefined }, 'tmux'), 'github', 'an internal build\'s default too');
+});
+
+// --- outside the company network: the site through AI Flow's relay, signed (viaRelay) ----------------------------
+const signingKeys = () => {
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('ed25519');
+  return { privateKey, pem: publicKey.export({ type: 'spki', format: 'pem' }) };
+};
+const sigOf = (bytes, key) => crypto.sign(null, Buffer.from(bytes), key).toString('base64') + '\n';
+
+test('manifestSignature: the Ed25519 signature over the exact manifest bytes, nothing else', () => {
+  const { privateKey, pem } = signingKeys();
+  const key = update.releaseKeyOf(pem);
+  const raw = Buffer.from('{ "build": 20 }\n');
+  assert.doesNotThrow(() => update.manifestSignature(raw, Buffer.from(sigOf(raw, privateKey)), key));
+  assert.throws(() => update.manifestSignature(Buffer.from('{ "build": 21 }\n'), Buffer.from(sigOf(raw, privateKey)), key),
+    (e) => e.stage === 'manifest' && /서명이 맞지 않아 설치하지 않습니다/.test(e.message), 'one changed byte');
+  assert.throws(() => update.manifestSignature(raw, Buffer.from(sigOf(raw, signingKeys().privateKey)), key), /서명이 맞지 않아/, 'another key');
+  for (const bad of ['', 'not base64', sigOf(raw, privateKey).replace(/==\n$/, '\n'), Buffer.alloc(65).toString('base64')]) {
+    assert.throws(() => update.manifestSignature(raw, Buffer.from(bad), key), /서명의 형식이 올바르지 않아/, JSON.stringify(bad));
+  }
+  for (const none of ['', 'x', crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' }).publicKey.export({ type: 'spki', format: 'pem' })]) {
+    assert.throws(() => update.releaseKeyOf(none), (e) => e.stage === 'manifest' && /^업데이트 서명 키가 설정되지 않았습니다/.test(e.message));
+  }
+  // The committed key is a usable Ed25519 public key, so relay updates are not refused for want of one.
+  assert.doesNotThrow(() => update.releaseKeyOf(require('../lib/release-key').RELEASE_PUBLIC_KEY));
+});
+
+// The site (https://site.test, unreachable unless `siteUp`) and AI Flow (https://flow.test) as one fetch.
+function outsideNet({ files = {}, siteUp = false, relayStatus = 200 } = {}) {
+  const calls = [];
+  const fetch = async (url, init = {}) => {
+    calls.push({ url, auth: (init.headers || {}).Authorization || '', redirect: init.redirect });
+    if (url.startsWith('https://site.test/')) {
+      if (!siteUp) throw new TypeError('fetch failed', { cause: { code: 'ENOTFOUND' } });
+      return new Response('x', { status: 503 });
+    }
+    const prefix = `https://flow.test${update.RELAY_PATH}/`;
+    if (!url.startsWith(prefix)) throw new Error(`unexpected ${url}`);
+    if (relayStatus !== 200) return new Response('{}', { status: relayStatus });
+    const f = files[url.slice(prefix.length)];
+    return f === undefined ? new Response('Not Found', { status: 404 }) : new Response(f, { status: 200 });
+  };
+  return { fetch, calls };
+}
+
+test('site channel: an unreachable site falls back to AI Flow\'s relay with the Bearer credential, signed, then installs', async (t) => {
+  t.after(() => update.useSite(''));
+  update.useSite('https://site.test');
+  const { privateKey, pem } = signingKeys();
+  const { data, manifest } = release(30);
+  const text = JSON.stringify({ ...manifest, edition: 'internal' });
+  const files = { 'manifest.json': text, 'manifest.json.sig': sigOf(text, privateKey), 'app-30.tar.gz': data };
+  const net = outsideNet({ files });
+  const vdir = path.join(root, 'relay-versions');
+  process.env.WA_VERSIONS_DIR = vdir;
+  const relay = () => ({ origin: 'https://flow.test', token: 'aps_workall_signin_abc' });
+  const opts = { tag: '', channel: 'site', fetch: net.fetch, relay, releaseKey: pem, currentBuild: 10, electronVersion: '38.8.6', tarExe: 'tar',
+    tmpDir: path.join(root, 'relay-tmp') };
+  try {
+    assert.deepStrictEqual(await update.checkAndInstall(opts), { state: 'installed', build: 30 });
+    const base = `https://flow.test${update.RELAY_PATH}`;
+    assert.deepStrictEqual(net.calls.map((c) => c.url), ['https://site.test/release/manifest.json', `${base}/manifest.json`, `${base}/manifest.json.sig`, `${base}/app-30.tar.gz`]);
+    assert.strictEqual(net.calls[0].auth, '', 'the site never gets the AI Flow credential');
+    assert.ok(net.calls.slice(1).every((c) => c.auth === 'Bearer aps_workall_signin_abc'), 'every relay request carries the Bearer');
+    assert.ok(net.calls.slice(1).every((c) => c.redirect === 'error'), 'and never follows a redirect');
+    assert.strictEqual(net.calls[0].redirect, undefined, 'the site path is unchanged');
+    assert.deepStrictEqual(versions.readJson(path.join(vdir, 'current.json')), { build: 30 });
+  } finally { delete process.env.WA_VERSIONS_DIR; }
+});
+
+test('site channel: the relay refuses a manifest whose signature is missing, wrong or not checkable', async (t) => {
+  t.after(() => update.useSite(''));
+  update.useSite('https://site.test');
+  const { privateKey, pem } = signingKeys();
+  const text = JSON.stringify({ build: 31, file: 'app-31.tar.gz', sha256: 'a'.repeat(64), size: 10, electron: '38', edition: 'internal' });
+  const relay = () => ({ origin: 'https://flow.test', token: 't' });
+  const latest = (files, releaseKey = pem) => update.latest({ tag: '', channel: 'site', fetch: outsideNet({ files }).fetch, relay, releaseKey, sigRetryMs: 0 });
+  const fails = (re) => (e) => e.stage === 'manifest' && /^사내 서버에 연결하지 못해 AI Flow로 받으려 했지만 받지 못했습니다/.test(e.message) && re.test(e.message);
+  assert.strictEqual((await latest({ 'manifest.json': text, 'manifest.json.sig': sigOf(text, privateKey) })).build, 31);
+  await assert.rejects(latest({ 'manifest.json': text }), fails(/AI Flow에서 받은 업데이트에 서명이 없어/));
+  await assert.rejects(latest({ 'manifest.json': text.replace('31', '32').replace('31', '32'), 'manifest.json.sig': sigOf(text, privateKey) }), fails(/서명이 맞지 않아/));
+  await assert.rejects(latest({ 'manifest.json': text, 'manifest.json.sig': 'x'.repeat(2000) }), fails(/서명의 형식이 올바르지 않아/));
+  const publicOne = JSON.stringify({ build: 31, file: 'app-31.tar.gz', sha256: 'a'.repeat(64), size: 10, electron: '38' });
+  await assert.rejects(latest({ 'manifest.json': publicOne, 'manifest.json.sig': sigOf(publicOne, privateKey) }), fails(/사내용 빌드가 아니라 설치하지 않습니다/),
+    'a signed manifest without "edition": "internal" (a public build) is refused on the relay');
+  const net = outsideNet({ files: { 'manifest.json': text, 'manifest.json.sig': sigOf(text, privateKey) } });
+  await assert.rejects(update.latest({ tag: '', channel: 'site', fetch: net.fetch, relay, releaseKey: '' }), fails(/업데이트 서명 키가 설정되지 않았습니다/));
+  assert.deepStrictEqual(net.calls.map((c) => c.url), ['https://site.test/release/manifest.json'], 'no key: AI Flow is not even asked');
+});
+
+test('site channel: only a site that never answered goes to the relay, and only with a credential', async (t) => {
+  t.after(() => update.useSite(''));
+  update.useSite('https://site.test');
+  const { privateKey, pem } = signingKeys();
+  const text = JSON.stringify({ build: 33, file: 'app-33.tar.gz', sha256: 'a'.repeat(64), size: 10, electron: '38', edition: 'internal' });
+  const files = { 'manifest.json': text, 'manifest.json.sig': sigOf(text, privateKey) };
+  const relay = () => ({ origin: 'https://flow.test', token: 't' });
+  const answered = outsideNet({ files, siteUp: true });
+  await assert.rejects(update.latest({ tag: '', channel: 'site', fetch: answered.fetch, relay, releaseKey: pem }), /: 사내 서버가 manifest 요청에 HTTP 503/);
+  assert.strictEqual(answered.calls.length, 1, 'an HTTP answer from the site is believed');
+  const proxy = async () => { throw new TypeError('fetch failed', { cause: { message: 'net::ERR_PROXY_AUTH_REQUESTED' } }); };
+  await assert.rejects(update.latest({ tag: '', channel: 'site', fetch: proxy, relay, releaseKey: pem }), /: 프록시 인증이 필요합니다/, 'the proxy asking for a login is not an outside network');
+  for (const none of [() => null, () => ({ origin: 'https://flow.test', token: '' }), () => ({ origin: 'http://flow.test', token: 't' }), () => { throw new Error('x'); }]) {
+    const net = outsideNet({ files });
+    await assert.rejects(update.latest({ tag: '', channel: 'site', fetch: net.fetch, relay: none, releaseKey: pem }), /: 사내 서버에 연결하지 못했습니다/);
+    assert.strictEqual(net.calls.length, 1);
+  }
+  const net = outsideNet({ files });
+  await assert.rejects(update.latest({ tag: '', channel: 'site', fetch: net.fetch, releaseKey: pem }), /: 사내 서버에 연결하지 못했습니다/, 'no relay given: the site as before');
+  assert.strictEqual(net.calls.length, 1);
+});
+
+test('site channel: a 401 or 403 from the relay says to sign in to AI Flow again; only a 401 drops the credential', async (t) => {
+  t.after(() => update.useSite(''));
+  update.useSite('https://site.test');
+  const { pem } = signingKeys();
+  for (const status of [401, 403]) {
+    let dropped = 0;
+    const relay = () => ({ origin: 'https://flow.test', token: 't', refused: () => { dropped++; } });
+    await assert.rejects(update.latest({ tag: '', channel: 'site', fetch: outsideNet({ relayStatus: status }).fetch, relay, releaseKey: pem }),
+      (e) => new RegExp(`설정 › 업데이트에서 AI Flow 로그인을 누르세요 \\(HTTP ${status}\\)`).test(e.message) && e.detail.includes(`relay: HTTP ${status}`));
+    assert.strictEqual(dropped, status === 401 ? 1 : 0, 'a 403 may be a proxy\'s or a firewall\'s: the token stays');
+  }
+  let dropped = 0;
+  const relay = () => ({ origin: 'https://flow.test', token: 't', refused: () => { dropped++; } });
+  await assert.rejects(update.latest({ tag: '', channel: 'site', fetch: outsideNet({ relayStatus: 502 }).fetch, relay, releaseKey: pem }), /AI Flow가 manifest 요청에 HTTP 502/);
+  assert.strictEqual(dropped, 0, 'another failure keeps the credential');
+});
+
+test('site channel: a refused device credential is tried once more with the stored sign-in token', async (t) => {
+  t.after(() => update.useSite(''));
+  update.useSite('https://site.test');
+  const { privateKey, pem } = signingKeys();
+  const text = JSON.stringify({ build: 34, file: 'app-34.tar.gz', sha256: 'a'.repeat(64), size: 10, electron: '38', edition: 'internal' });
+  const files = { 'manifest.json': text, 'manifest.json.sig': sigOf(text, privateKey) };
+  const net = outsideNet({ files });
+  const fetch = async (url, init) => (/Bearer aps_agent_device_/.test((init.headers || {}).Authorization || '') ? (net.calls.push({ url, auth: init.headers.Authorization }), new Response('{}', { status: 403 })) : net.fetch(url, init));
+  let dropped = 0;
+  const relay = () => [{ origin: 'https://flow.test', token: 'aps_agent_device_1' }, { origin: 'https://flow.test', token: 'aps_workall_signin_2', refused: () => { dropped++; } }];
+  assert.strictEqual((await update.latest({ tag: '', channel: 'site', fetch, relay, releaseKey: pem })).build, 34);
+  assert.deepStrictEqual(net.calls.slice(1).map((c) => c.auth), ['Bearer aps_agent_device_1', 'Bearer aps_workall_signin_2', 'Bearer aps_workall_signin_2']);
+  assert.strictEqual(dropped, 0);
+  // Both refused: reported once, pointing to 설정 › 업데이트; a failure other than 401/403 does not try the next one.
+  const both = outsideNet({ relayStatus: 401 });
+  await assert.rejects(update.latest({ tag: '', channel: 'site', fetch: both.fetch, relay, releaseKey: pem }), /설정 › 업데이트에서 AI Flow 로그인/);
+  assert.strictEqual(both.calls.length, 3, 'the site, then each credential once');
+  assert.strictEqual(dropped, 1, 'only the sign-in token is dropped');
+  const down = outsideNet({ relayStatus: 502 });
+  await assert.rejects(update.latest({ tag: '', channel: 'site', fetch: down.fetch, relay, releaseKey: pem }), /HTTP 502/);
+  assert.strictEqual(down.calls.length, 2);
+});
+
+test('site channel: the start-up check leaves a site that ran out of time to the background check (relayAfterTimeout)', async (t) => {
+  t.after(() => update.useSite(''));
+  update.useSite('https://site.test');
+  const { privateKey, pem } = signingKeys();
+  const text = JSON.stringify({ build: 35, file: 'app-35.tar.gz', sha256: 'a'.repeat(64), size: 10, electron: '38', edition: 'internal' });
+  const files = { 'manifest.json': text, 'manifest.json.sig': sigOf(text, privateKey) };
+  const relay = () => ({ origin: 'https://flow.test', token: 't' });
+  // A site request that never answers. A real one holds its socket open, which keeps the process alive until the
+  // timeout aborts it; AbortSignal.timeout's own timer does not (unref'd), so on Node 22 a bare pending promise let
+  // the event loop empty and the test runner cancelled the test (CI only: Node 24 here kept it alive). The interval
+  // stands in for the socket.
+  const hang = (inner) => async (url, init) => (url.startsWith('https://site.test/')
+    ? new Promise((_, reject) => {
+      const socket = setInterval(() => {}, 1000);
+      init.signal.addEventListener('abort', () => { clearInterval(socket); reject(init.signal.reason); }, { once: true });
+    }) : inner(url, init));
+  const slow = outsideNet({ files });
+  await assert.rejects(update.latest({ tag: '', channel: 'site', fetch: hang(slow.fetch), relay, releaseKey: pem, manifestTimeoutMs: 30, relayAfterTimeout: false }),
+    /사내 서버가 0초 안에 답하지 않았습니다/);
+  assert.strictEqual(slow.calls.length, 0, 'no relay at start-up after a timeout');
+  assert.strictEqual((await update.latest({ tag: '', channel: 'site', fetch: hang(slow.fetch), relay, releaseKey: pem, manifestTimeoutMs: 30 })).build, 35, 'the background check does');
+  const gone = outsideNet({ files });
+  assert.strictEqual((await update.latest({ tag: '', channel: 'site', fetch: gone.fetch, relay, releaseKey: pem, relayAfterTimeout: false })).build, 35,
+    'a site that cannot be reached at all goes to the relay at start-up too');
+});
+
+test('site channel: a signature that does not match is fetched once more with its manifest (a publish under way)', async (t) => {
+  t.after(() => update.useSite(''));
+  update.useSite('https://site.test');
+  const { privateKey, pem } = signingKeys();
+  const old = JSON.stringify({ build: 36, file: 'app-36.tar.gz', sha256: 'a'.repeat(64), size: 10, electron: '38', edition: 'internal' });
+  const next = JSON.stringify({ build: 37, file: 'app-37.tar.gz', sha256: 'b'.repeat(64), size: 10, electron: '38', edition: 'internal' });
+  const files = { 'manifest.json': old, 'manifest.json.sig': sigOf(next, privateKey) }; // the new sig is there, the manifest not yet
+  const net = outsideNet({ files });
+  const fetch = async (url, init) => {
+    const res = await net.fetch(url, init);
+    if (url.endsWith('/manifest.json.sig')) files['manifest.json'] = next; // the publish goes on meanwhile
+    return res;
+  };
+  const relay = () => ({ origin: 'https://flow.test', token: 't' });
+  assert.strictEqual((await update.latest({ tag: '', channel: 'site', fetch, relay, releaseKey: pem, sigRetryMs: 0 })).build, 37);
+  assert.deepStrictEqual(net.calls.slice(1).map((c) => c.url.split('/').pop()), ['manifest.json', 'manifest.json.sig', 'manifest.json', 'manifest.json.sig']);
+  const stuck = outsideNet({ files: { 'manifest.json': old, 'manifest.json.sig': sigOf(next, privateKey) } });
+  await assert.rejects(update.latest({ tag: '', channel: 'site', fetch: stuck.fetch, relay, releaseKey: pem, sigRetryMs: 0 }), /서명이 맞지 않아/);
+  assert.strictEqual(stuck.calls.length, 5, 'the site, then two tries of manifest and signature');
 });

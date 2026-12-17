@@ -2,7 +2,7 @@
 // read only. The server's read (every 5 minutes) gives the git items; agents waiting long for an answer come from the
 // sidebar tree, so they follow it at once. The 도구 row counts the warnings. Nothing is done from here but going to
 // the folder or window.
-/* global keepText, wa, el, errText, flash, askYes, showPage, pageCloser, sub, activateSub, render, more, tree, projLabel, selectWindow, openWorktree */
+/* global isLocalMode, keepText, wa, el, errText, flash, askYes, showPage, pageCloser, sub, activateSub, render, more, tree, projLabel, selectWindow, openWorktree */
 'use strict';
 
 // A prompt for an agent in the screen language (renderer/i18n.js waTr; as is in tests).
@@ -189,7 +189,7 @@ function assistantRenderPage() {
   if (!body) return;
   const v = assistantLast;
   const parts = [];
-  if (!v || (!v.at && !v.error)) parts.push(el('div', 'muted as-status', v && v.connected === false ? '작업 서버에 연결되면 읽습니다.' : '작업 폴더를 읽는 중입니다…'));
+  if (!v || (!v.at && !v.error)) parts.push(el('div', 'muted as-status', v && v.connected === false ? (isLocalMode() ? 'work-all Linux가 켜지면 읽습니다.' : '작업 서버에 연결되면 읽습니다.') : '작업 폴더를 읽는 중입니다…'));
   else {
     parts.push(el('div', 'muted as-status', v.at ? `${assistantClock(v.at)} 확인 · 작업 폴더 ${v.checkouts}개 · 5분마다 다시 읽습니다`
       + (v.partial ? ' · 시간이 걸려 일부만 읽음' : '') + (v.error ? `\n마지막 읽기 실패: ${v.error}` : '') : `읽지 못했습니다: ${v.error}`));
@@ -225,7 +225,8 @@ function assistantRenderPage() {
       parts.push(r);
     }
   }
-  parts.push(more('5분마다 작업 서버의 내 프로젝트 폴더를 읽고, 하다 만 것으로 보이는 일을 모읍니다.\n'
+  parts.push(more((isLocalMode() ? '5분마다 이 PC의 work-all Linux에 있는 내 프로젝트 폴더를 읽고, 하다 만 것으로 보이는 일을 모읍니다.\n'
+    : '5분마다 작업 서버의 내 프로젝트 폴더를 읽고, 하다 만 것으로 보이는 일을 모읍니다.\n')
     + 'push하지 않은 커밋(12시간 넘게), 하루 넘게 그대로인 커밋 안 한 변경(새 파일은 빼고), 머지된 브랜치의 작업 폴더, 30분 넘게 답을 기다리는 AI를 봅니다.\n'
     + '새 항목이 생기면 한 번 알림을 띄웁니다. 항목에 마우스를 올리면 자세한 설명이 나옵니다.\n'
     + '맡기기를 누르면 지시를 확인한 뒤 AI에게 넘깁니다. 비서가 직접 고치지는 않습니다.\n'

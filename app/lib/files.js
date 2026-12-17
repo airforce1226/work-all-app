@@ -76,6 +76,27 @@ function areaFileOf(profile, user, p) {
   return null;
 }
 
+// The file of an area listing a clicked path names: the same name, or else the longest listed file name with an
+// extension that the clicked name starts with, when what follows it starts with neither a letter (한글 aside), a digit
+// nor '.', '_', '-' and holds no '.'.
+// Claude writes a Korean particle right after a path ("…/a.md에 썼습니다"), and a path broken at the edge may take
+// the next row's first word along; a name cut short is never guessed, nor one a longer listed name starts with.
+// -> the entry or null
+function listedFile(list, name) {
+  const same = list.find((f) => f.name === name);
+  if (same) return same;
+  // A longer listed name starting with it: the clicked name may be that one cut short.
+  if (list.some((f) => !f.dir && f.name.length > name.length && f.name.startsWith(name))) return null;
+  let best = null;
+  for (const f of list) {
+    if (f.dir || f.name.length >= name.length || !name.startsWith(f.name) || !/\.[A-Za-z0-9]{1,8}$/.test(f.name)) continue;
+    if (/[\p{L}\p{N}._-]/u.test(name[f.name.length]) && !/[\uac00-\ud7a3\u3131-\u318e]/.test(name[f.name.length])) continue;
+    if (name.slice(f.name.length).includes('.')) continue; // another file name (보고서.md최종.md), not a particle
+    if (!best || f.name.length > best.name.length) best = f;
+  }
+  return best;
+}
+
 // --- tar writer ------------------------------------------------------------------------------------
 
 function octal(b, off, width, value) {
@@ -354,7 +375,7 @@ async function upload(sshPath, profile, paths, { onProgress, signal, planned, ta
 }
 
 // Entries directly in an area (~/outbox, ~/inbox or the shared folder), newest first, without dot
-// entries (the app's own .work-all-chat and .work-all-app in the shared folder):
+// entries (the app's own .work-all-app in the shared folder, an old .work-all-chat):
 // [{ name, size, mtime (ms), owner, dir }]. Folders (uploads to ~/inbox) are listed but not fetched.
 // NUL-separated, so a file name with a newline cannot fake a row.
 async function listOutbox(sshPath, profile, area = 'outbox') {
@@ -368,6 +389,16 @@ async function listOutbox(sshPath, profile, area = 'outbox') {
     list.push({ name: m[5], size: m[4] === 'd' ? 0 : Number(m[2]), mtime: Math.round(Number(m[1]) * 1000), owner: m[3], dir: m[4] === 'd' });
   }
   return list.sort((a, b) => b.mtime - a.mtime);
+}
+
+// Which of these absolute server paths are still files under the server's home folder (the image folder, where upload
+// puts images, lies in it), one ssh for all: a list of booleans in the same order. A path outside the home is false.
+async function filesExist(sshPath, profile, paths) {
+  if (!paths.length) return [];
+  const p = sshSpawn(sshPath, profile,
+    `for f in ${paths.map(shellQuote).join(' ')}; do case "$f" in "$HOME"/*) [ -f "$f" ] && { echo Y; continue; } ;; esac; echo N; done`);
+  const out = (await finished(p)).split('\n').filter(Boolean);
+  return paths.map((_, i) => out[i] === 'Y');
 }
 
 // Deletes the named files directly in an area. Only files in the current listing are accepted, each
@@ -482,4 +513,4 @@ async function downloadOne(sshPath, profile, file, dest, { onBytes, signal, area
   }
 }
 
-module.exports = { IMAGE_EXT, DEFAULTS, SHARED_DEFAULT, AREAS, areaDir, shellQuote, folders, tarHeader, plan, upload, listOutbox, deleteOutbox, freeName, areaPrefixes, areaFileOf, pickLocal, opensDirectly, freePath, clipName, localName, downloadOne };
+module.exports = { IMAGE_EXT, DEFAULTS, SHARED_DEFAULT, AREAS, areaDir, shellQuote, folders, tarHeader, plan, upload, listOutbox, filesExist, deleteOutbox, freeName, areaPrefixes, areaFileOf, listedFile, pickLocal, opensDirectly, freePath, clipName, localName, downloadOne };

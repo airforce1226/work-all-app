@@ -7,6 +7,11 @@
 # a phone installs what this folder holds. code = the run's number, which is the APK's versionCode
 # (android/app/build.gradle.kts). Each file goes through a temp name and rename; the newest three APKs stay.
 #   publish-apk.sh [--dry-run] [<run id>]   --dry-run downloads and checks, and writes nothing to /srv.
+#   publish-apk.sh [--dry-run] --dir <folder> <run id>
+#     takes app-release.apk and output-metadata.json from <folder> instead of the artifact: the self-hosted runner's
+#     android/app/build/outputs/apk/release of that run, for when GitHub's artifact storage quota refuses the upload.
+#     The run must still be a successful android.yml run, its versionCode must be the run's number, and the signer
+#     check is the same.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 REPO=airforce1226/work-all
@@ -14,15 +19,24 @@ DEST=/srv/work-all/android
 # SHA-256 of the app's signing certificate (the APK Signature Scheme v2 block's first certificate).
 SIGNER=BD:82:62:4B:9E:61:DE:49:FE:2A:70:A0:CA:29:01:DC:AC:03:98:1D:E9:B9:A1:A8:58:EA:B0:2F:75:99:9E:7C
 
+usage() { echo "usage: $0 [--dry-run] [<run id>] | [--dry-run] --dir <folder> <run id>" >&2; exit 2; }
 dry=0
 run=
-for a in "$@"; do
-  case "$a" in
+dir=
+while [ $# -gt 0 ]; do
+  case "$1" in
     --dry-run) dry=1 ;;
-    [0-9]*) [[ "$a" =~ ^[0-9]+$ ]] || { echo "bad run id: $a" >&2; exit 2; }; run=$a ;;
-    *) echo "usage: $0 [--dry-run] [<run id>]" >&2; exit 2 ;;
+    --dir) [ $# -ge 2 ] || usage; dir=$2; shift ;;
+    [0-9]*) [[ "$1" =~ ^[0-9]+$ ]] || { echo "bad run id: $1" >&2; exit 2; }; run=$1 ;;
+    *) usage ;;
   esac
+  shift
 done
+if [ -n "$dir" ]; then
+  [ -n "$run" ] || { echo "--dir needs the run id that built it" >&2; exit 2; }
+  [ -f "$dir/app-release.apk" ] && [ -f "$dir/output-metadata.json" ] || { echo "$dir has no app-release.apk and output-metadata.json" >&2; exit 1; }
+  dir=$(cd "$dir" && pwd)
+fi
 
 TOKEN=$(grep '^GITHUB_TOKEN=' ~/.claude-secrets.env 2>/dev/null | cut -d= -f2- || true)
 [ -n "$TOKEN" ] || { echo "no GITHUB_TOKEN in ~/.claude-secrets.env" >&2; exit 1; }
@@ -52,13 +66,29 @@ sha=$(field head_sha < "$tmp/run.json")
 [ "$(field conclusion < "$tmp/run.json")" = success ] || { echo "run $run did not succeed" >&2; exit 1; }
 [[ "$code" =~ ^[0-9]+$ && "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "run $run: bad run_number or head_sha" >&2; exit 1; }
 
-url=$(api "https://api.github.com/repos/$REPO/actions/runs/$run/artifacts" | python3 -I -c '
+mkdir "$tmp/dl"
+if [ -n "$dir" ]; then
+  # The folder's APK, zipped as the artifact would be; its versionCode must be this run's number.
+  python3 -I - "$dir" "$tmp/dl/apk.zip" "$code" <<'PY'
+import json, sys, zipfile
+src, out, code = sys.argv[1], sys.argv[2], int(sys.argv[3])
+m = json.load(open(src + '/output-metadata.json'))
+e = m.get('elements') or [{}]
+if m.get('applicationId') != 'kr.workall.app' or len(e) != 1 or e[0].get('outputFile') != 'app-release.apk':
+    sys.exit('output-metadata.json is not the app\'s single release APK')
+if e[0].get('versionCode') != code:
+    sys.exit('versionCode %s is not run number %s' % (e[0].get('versionCode'), code))
+with zipfile.ZipFile(out, 'w') as z:
+    z.write(src + '/app-release.apk', 'app-release.apk')
+PY
+else
+  url=$(api "https://api.github.com/repos/$REPO/actions/runs/$run/artifacts" | python3 -I -c '
 import json, sys
 a = [x for x in json.load(sys.stdin)["artifacts"] if x["name"] == "work-all-apk" and not x["expired"]]
 print(a[0]["archive_download_url"] if a else "")')
-[ -n "$url" ] || { echo "run $run has no work-all-apk artifact (expired?)" >&2; exit 1; }
-mkdir "$tmp/dl"
-api -o "$tmp/dl/apk.zip" "$url"
+  [ -n "$url" ] || { echo "run $run has no work-all-apk artifact (expired?)" >&2; exit 1; }
+  api -o "$tmp/dl/apk.zip" "$url"
+fi
 
 # Takes app-release.apk out of the zip and checks who signed it; prints "<sha256> <size>".
 read -r hash size < <(python3 -I - "$tmp/dl/apk.zip" "$tmp/app.apk" "$SIGNER" <<'PY'

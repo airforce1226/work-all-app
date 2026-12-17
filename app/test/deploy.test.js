@@ -215,6 +215,9 @@ test('배포 현황 shows for group docker or a saved token; unknown groups hide
   // Connected in this run without saving the token: the page just used must not lose its row.
   assert.strictEqual(d.deployVisible({ mode: 'tmux', docker: false, token: false, connected: true }), true);
   assert.strictEqual(d.deployVisible({ mode: 'tmux', docker: null, token: false, connected: false }), false);
+  // A local profile (this PC's WSL) has no work-server account to deploy with: hidden whatever else says.
+  assert.strictEqual(d.deployVisible({ mode: 'tmux', docker: true, token: true, connected: true, local: true }), false);
+  assert.strictEqual(d.deployVisible({ mode: 'tmux', docker: true, token: false, local: false }), true);
 });
 
 test('the saved GitLab token is per work-server account; the old PC-wide one goes only to a docker member or the SSH-session user', () => {

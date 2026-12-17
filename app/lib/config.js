@@ -68,18 +68,35 @@ function newProfile({ name, host, port, user, identityFile, work, btop }) {
     ssh: { host: String(host || '').trim(), user: String(user || '').trim(), port: Number(port) || 22, identityFile: String(identityFile || '').trim() },
     // btop: none by default, so it is looked up on PATH and in /snap/bin (remote.js btopCommand).
     paths: { work: work == null ? '/usr/local/bin/work' : work, btop: btop == null ? '' : btop },
-    tabs: { btop: true, local: true, tmux: true },
+    tabs: { btop: false, local: true, tmux: true }, // 서버 모니터링 off until turned on (user, 2026-12-16)
     colors: { btop: '', shell: '', local: '', tmuxIdle: '', tmuxClaude: '#00FF00' },
     notify: { enabled: true },
     diagnostics: { remoteLog: false },
+    monitorOff: 1, // made with 서버 모니터링 off (monitorOffOnce leaves it alone)
   };
 }
 
-// The 도구 list's terminals a profile turns on: btop and local unless switched off. Other ids (tabs.tmux, an
-// old tabs.shell from when the list had an ssh tool) are ignored.
+// The 도구 list's terminals a profile turns on: btop only when switched on (off by default, user 2026-12-16; a
+// profile saved with btop: true keeps it), local unless switched off. Other ids (tabs.tmux, an old tabs.shell from
+// when the list had an ssh tool) are ignored.
 function enabledTools(profile) {
   const tabs = (profile && profile.tabs) || {};
-  return ['btop', 'local'].filter((k) => tabs[k] !== false);
+  return ['btop', 'local'].filter((k) => (k === 'btop' ? tabs[k] === true : tabs[k] !== false));
+}
+
+// 서버 모니터링 off once for profiles saved while it was on by default (user, 2026-12-16): the 도구 list's btop and
+// the btop window at start. monitorOff: 1 marks a profile done, so turning it on again in 설정 stays on.
+// Changes cfg.profiles in place; -> true when a profile changed (the caller saves the app's own file).
+function monitorOffOnce(cfg) {
+  let changed = false;
+  for (const p of (cfg && Array.isArray(cfg.profiles) ? cfg.profiles : [])) {
+    if (!p || typeof p !== 'object' || p.monitorOff === 1) continue;
+    p.tabs = { ...(p.tabs && typeof p.tabs === 'object' ? p.tabs : {}), btop: false };
+    p.btopAtStart = false;
+    p.monitorOff = 1;
+    changed = true;
+  }
+  return changed;
 }
 
 // Writes the app's own config.json atomically (temp file + rename). extra: { autoUpdate, ui }.
@@ -105,4 +122,4 @@ function importProfiles(file, check = () => {}) {
   return { profiles, defaultProfile: def };
 }
 
-module.exports = { launcherPath, loadProfile, newProfile, enabledTools, saveOwn, importProfiles, SetupNeeded };
+module.exports = { launcherPath, loadProfile, newProfile, enabledTools, monitorOffOnce, saveOwn, importProfiles, SetupNeeded };

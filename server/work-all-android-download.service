@@ -1,0 +1,22 @@
+[Unit]
+Description=work-all Android APK downloads
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+DynamicUser=yes
+SupplementaryGroups=wa-site
+EnvironmentFile=/etc/default/work-all-android-download
+RuntimeDirectory=work-all-android
+RuntimeDirectoryMode=0755
+ExecStart=/usr/bin/python3 /usr/local/libexec/work-all/android-download.py serve --bind ${WA_APK_BIND}
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

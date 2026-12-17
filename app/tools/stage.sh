@@ -45,16 +45,15 @@ fi
 # {"channel":"server"} makes an internal build whose PCs update from the work server until they pick another;
 # without it a build updates from GitHub.
 if [ -f tools/site/update.json ]; then
-  node -e 'const c = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).channel; if (c !== "server" && c !== "github") throw new Error("tools/site/update.json: channel must be server or github")' tools/site/update.json
+  node -e 'const c = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).channel; if (c !== "site" && c !== "server" && c !== "github") throw new Error("tools/site/update.json: channel must be site, server or github")' tools/site/update.json
   cp tools/site/update.json "$STAGE/site/update.json"
   echo "default update channel: $(node -p 'require("./tools/site/update.json").channel')"
 fi
-# The edition (lib/edition.js), not in git either: tools/site/edition.json {"edition":"internal", "server", "gate",
-# "sso"?} makes an internal build (first run: SSO or 관리자에게 계정 요청, the server fixed); without it the build
-# is external (the setup screen asks for a server). It holds the gate's private key: never publish such a build
-# outside the team.
+# The edition (lib/edition.js), not in git either: tools/site/edition.json {"edition":"internal", "siteOrigin",
+# "sso"?} makes an internal build (first run: SSO or 관리자에게 계정 요청; the work server comes from the site, not the build); without it the
+# build is external (the setup screen asks for a server). build-win.sh checks such a build for the server's address.
 if [ -f tools/site/edition.json ]; then
-  node -e 'const e = require("./lib/edition").parse(require("fs").readFileSync(process.argv[1], "utf8")); console.log(`edition: ${e.edition}${e.server ? " (" + e.server.host + ", sso " + (e.sso ? "on" : "off") + ")" : ""}`)' tools/site/edition.json
+  node -e 'const e = require("./lib/edition").parse(require("fs").readFileSync(process.argv[1], "utf8")); console.log(`edition: ${e.edition}${e.siteOrigin ? " (" + e.siteOrigin + ", sso " + (e.sso ? "on" : "off") + ")" : ""}`)' tools/site/edition.json
   cp tools/site/edition.json "$STAGE/site/edition.json"
   chmod 600 "$STAGE/site/edition.json"
 fi

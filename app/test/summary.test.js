@@ -1,17 +1,23 @@
-// lib/summary.js: 남은 일 요약 of a Claude pane: the prompt, the answer's parsing, the run's output, the cache and the caps.
+// lib/summary.js: the prompt, the answer's parsing, the run's output, the pane cache and the evidence limits.
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert');
+const { spawn } = require('node:child_process');
+const net = require('node:net');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const S = require('../lib/summary');
+const L = require('../lib/summary-local');
 
 const msg = (i, role, text) => ({ i, role, text, at: 0 });
 
 test('recent: the newest kept within the message and character caps, a long message cut, oldest first', () => {
-  const many = Array.from({ length: 100 }, (_, k) => msg(k, k % 2 ? 'ai' : 'me', `m${k}`));
+  const many = Array.from({ length: S.MAX_MESSAGES + 20 }, (_, k) => msg(k, k % 2 ? 'ai' : 'me', `m${k}`));
   const r = S.recent(many);
   assert.strictEqual(r.length, S.MAX_MESSAGES);
-  assert.strictEqual(r[r.length - 1].text, 'm99');
-  assert.strictEqual(r[0].text, `m${100 - S.MAX_MESSAGES}`);
+  assert.strictEqual(r[r.length - 1].text, `m${many.length - 1}`);
+  assert.strictEqual(r[0].text, 'm20');
   const big = Array.from({ length: 20 }, (_, k) => msg(k, 'ai', String(k % 10).repeat(10000)));
   const b = S.recent(big);
   assert.ok(b.every((m) => m.text.length <= S.MAX_ONE + 1));
@@ -33,51 +39,102 @@ test('buildPrompt: the transcript wrapped as data, a closing tag inside cannot e
   assert.ok(long.length < S.MAX_CHARS + 5000, 'capped');
 });
 
-test('parseSummary: the three lists and the status; 없음 and extras dropped; null without the headings', () => {
+test('parseSummary: in-progress and completed are separate, legacy headings still work', () => {
   const r = S.parseSummary([
     '지금 상태: 배포 승인을 기다립니다',
-    '## 한 일', '- 기능을 만들었습니다', '* **시험**을 돌렸습니다',
+    '## 진행 중', '- 결과를 확인하는 중',
+    '## 완료한 일', '- 기능을 만들었습니다', '* **시험**을 돌렸습니다',
     '## 남은 일', '- 없음',
     '### 내가 할 일:', '1. 배포를 승인할지 정하기', '2) 질문에 답하기', '- a', '- b', '- c', '- d',
     '## 기타', '- 무시',
   ].join('\n'));
-  assert.deepStrictEqual(r, { status: '배포 승인을 기다립니다', done: ['기능을 만들었습니다', '시험을 돌렸습니다'], todo: [],
+  assert.deepStrictEqual(r, { status: '배포 승인을 기다립니다', doing: ['결과를 확인하는 중'], done: ['기능을 만들었습니다', '시험을 돌렸습니다'], todo: [],
     mine: ['배포를 승인할지 정하기', '질문에 답하기', 'a', 'b', 'c'] });
   assert.strictEqual(S.parseSummary('그냥 문장'), null);
   assert.strictEqual(S.parseSummary('## 지금 상태\n작업 중\n## 한 일\n- x').status, '작업 중');
 });
 
-test('runScript / parseRun: the prompt goes in base64 on a heredoc, no tools and no session kept; results and failures read', () => {
-  const sc = S.runScript("it's '\n$(rm -rf /)");
-  assert.ok(sc.includes(`<<'WA_B64'`));
-  assert.ok(!sc.includes('rm -rf /)'), 'the prompt is never on the command line');
-  assert.ok(/claude -p --model haiku --tools "" --no-session-persistence \$safe --strict-mcp-config --output-format json/.test(sc));
-  assert.throws(() => S.runScript('x', { model: 'a b' }), /bad model/);
-  const b64 = /<<'WA_B64'\n([\s\S]*?)\nWA_B64/.exec(sc)[1].replace(/\n/g, '');
-  assert.strictEqual(Buffer.from(b64, 'base64').toString('utf8'), "it's '\n$(rm -rf /)");
-  const out = (rc, json, err = '') => `WA_SUM_RC ${rc}\nWA_SUM_OUT\n${json}\n\nWA_SUM_END\nWA_SUM_STDERR\n${err}\n`;
-  assert.strictEqual(S.parseRun(out(0, JSON.stringify({ is_error: false, result: '## 한 일\n- x' }))), '## 한 일\n- x');
-  assert.throws(() => S.parseRun(out(1, JSON.stringify({ is_error: true, result: 'Not logged in' }))), /Not logged in/);
-  assert.throws(() => S.parseRun(out(1, '', 'error: unknown option')), /unknown option/);
-  assert.throws(() => S.parseRun(out(124, '')), /초 안에/);
-  assert.throws(() => S.parseRun('WA_SUM_ERR nobin\n'), /claude 명령/);
-  assert.throws(() => S.parseRun('garbage'), /알아보지/);
+test('summary and refinement share the work server socket and pass only the purpose and prompt', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-model-test-'));
+  const socket = path.join(dir, 'model.sock');
+  const prompt = "Keep Korean 한글 and a quote: '$()'";
+  const requests = [];
+  let response = { text: '사내 모델 확인' };
+  const model = net.createServer((conn) => {
+    let pending = '';
+    conn.setEncoding('utf8');
+    conn.on('data', (chunk) => {
+      pending += chunk;
+      if (pending.endsWith('\n')) {
+        requests.push(JSON.parse(pending));
+        conn.end(JSON.stringify(response) + '\n');
+      }
+    });
+  });
+  t.after(async () => {
+    if (model.listening) await new Promise((resolve) => model.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  await new Promise((resolve, reject) => model.listen(socket, resolve).once('error', reject));
+
+  function run(purpose, destination = socket) {
+    const script = L.runScript(prompt, purpose).replace("'/run/work-all-company-model.sock'", JSON.stringify(destination));
+    assert.ok(!script.includes(prompt));
+    return new Promise((resolve, reject) => {
+      const child = spawn('/bin/sh', { stdio: ['pipe', 'pipe', 'pipe'] });
+      let out = '';
+      let err = '';
+      child.stdout.setEncoding('utf8').on('data', (chunk) => { out += chunk; });
+      child.stderr.setEncoding('utf8').on('data', (chunk) => { err += chunk; });
+      child.on('error', reject);
+      child.on('close', (code) => {
+        if (code === 0 && !err) resolve(out);
+        else reject(new Error(err || 'model command exited ' + code));
+      });
+      child.stdin.end(script);
+    });
+  }
+
+  assert.equal(L.parseRun(await run()), '사내 모델 확인');
+  assert.equal(L.parseRun(await run('refine')), '사내 모델 확인');
+  assert.deepStrictEqual(requests, [{ purpose: 'summary', prompt }, { purpose: 'refine', prompt }]);
+
+  response = { error: 'access' };
+  await assert.rejects(async () => L.parseRun(await run('refine')), /사용 권한/);
+  response = { error: 'auth' };
+  await assert.rejects(async () => L.parseRun(await run('summary')), /인증/);
+  await assert.rejects(async () => L.parseRun(await run('summary', path.join(dir, 'absent.sock'))), /관리자/);
 });
 
-test('readTranscript: the newest page, the one before it while under the cap; same and none as they come', async () => {
+test('readTranscript: bounded older history of the requested agent; same and none as they come', async () => {
   const scripts = [];
   const page2 = { sid: 's', size: 9, messages: [msg(5, 'me', 'b')], more: true };
   const page1 = { sid: 's', size: 9, messages: [msg(1, 'me', 'a')], more: false };
   const req = (script) => JSON.parse(Buffer.from(/main\('([^']+)'\)/.exec(script)[1], 'base64').toString());
   const exec = async (script) => { scripts.push(script); return 'WA_HIST ' + JSON.stringify(req(script).before === 5 ? page1 : page2); };
   const r = await S.readTranscript(exec, '%3', null);
-  assert.deepStrictEqual(r, { sid: 's', size: 9, messages: [msg(1, 'me', 'a'), msg(5, 'me', 'b')] });
+  assert.deepStrictEqual(r, { sid: 's', size: 9, messages: [msg(1, 'me', 'a'), msg(5, 'me', 'b')], more: false });
   assert.strictEqual(scripts.length, 2);
   assert.deepStrictEqual(req(scripts[0]), { pane: '%3' });
   assert.deepStrictEqual(req(scripts[1]), { pane: '%3', before: 5 });
   const same = await S.readTranscript(async (script) => { assert.deepStrictEqual(req(script), { pane: '%3', sid: 's', size: 9 }); return 'WA_HIST {"sid":"s","size":9,"same":true}'; }, '%3', { sid: 's', size: 9 });
   assert.strictEqual(same.same, true);
   assert.deepStrictEqual(await S.readTranscript(async () => 'WA_HIST {"none":true}', '%3', null), { none: true });
+  const codexRequests = [];
+  const codex = await S.readTranscript(async (script) => {
+    const request = req(script);
+    codexRequests.push(request);
+    const i = (request.before || 100) - 1;
+    return 'WA_HIST ' + JSON.stringify({ sid: 'codex', size: 900, messages: [msg(i, 'me', 'older')], more: true });
+  }, '%3', null, 'codex');
+  assert.equal(codexRequests.length, S.MAX_PAGES);
+  assert.ok(codexRequests.every((r) => r.kind === 'codex'));
+  assert.equal(codex.messages.length, S.MAX_PAGES);
+  assert.equal(codex.more, true);
+  const mixed = await S.readTranscript(async (script) => 'WA_HIST ' + JSON.stringify(req(script).before
+    ? { ...page1, sid: 'another-session' } : page2), '%3', null);
+  assert.deepEqual(mixed.messages, page2.messages);
+  assert.equal(mixed.more, true);
 });
 
 const ANSWER = '지금 상태: 일하는 중\n## 한 일\n- 끝낸 일\n## 남은 일\n- 할 일\n## 내가 할 일\n';
@@ -104,13 +161,14 @@ test('Summarizer: a run, then the kept summary while the transcript is unchanged
   let now = 1000;
   const s = new S.Summarizer({ read: f.read, run: f.run, now: () => now });
   const a = await s.summarize('%1');
-  assert.deepStrictEqual(a, { status: '일하는 중', done: ['끝낸 일'], todo: ['할 일'], mine: [], at: 1000, cached: false });
+  const summary = { status: '일하는 중', doing: [], done: ['끝낸 일'], todo: ['할 일'], mine: [], messageCount: 2, lastAt: 0, partial: false, at: 1000 };
+  assert.deepStrictEqual(a, { ...summary, cached: false });
   assert.ok(f.calls.run[0].includes('해 주세요'));
   now = 2000;
   const b = await s.summarize('%1');
   assert.strictEqual(b.cached, true);
   assert.strictEqual(b.at, 1000, 'with the time it was made');
-  assert.deepStrictEqual(f.calls.read[1].kept, { sid: 'sid-%1', size: 10, summary: { status: '일하는 중', done: ['끝낸 일'], todo: ['할 일'], mine: [], at: 1000 } });
+  assert.deepStrictEqual(f.calls.read[1].kept, { sid: 'sid-%1', size: 10, summary });
   assert.strictEqual(f.calls.run.length, 1);
   const c = await s.summarize('%1', { fresh: true });
   assert.strictEqual(c.cached, false);
@@ -140,8 +198,39 @@ test('Summarizer: one run per pane (a second ask joins it), at most two in all; 
   await assert.rejects(empty.summarize('%1'), /요약할 대화가 없습니다/);
 });
 
-test('view: strings and lists only', () => {
+test('long Codex panes keep earlier requests beside the current turn and report partial coverage', async () => {
+  let prompt;
+  const messages = [msg(0, 'me', 'Independent request to verify the old result'), msg(1, 'ai', 'That verification is still pending'),
+    msg(2, 'me', 'Start the current work'), ...Array.from({ length: 30 }, (_, i) => msg(i + 3, 'ai', 'output '.repeat(1000))),
+    { ...msg(34, 'ai', 'Latest update: tests are running'), at: 5000 }];
+  const s = new S.Summarizer({
+    withDoing: true,
+    read: async (p, kept, kind) => {
+      assert.equal(kind, 'codex');
+      return { sid: 'thread', size: 20, messages, more: true };
+    },
+    run: async (p) => {
+      prompt = p;
+      return '## 진행 중\n- Tests are running\n## 남은 일\n- Verify the old result\n## 완료한 일\n## 내가 할 일';
+    },
+  });
+  const r = await s.summarize('%12', { kind: 'codex' });
+  assert.match(prompt, /Independent request to verify the old result/);
+  assert.match(prompt, /That verification is still pending/);
+  assert.match(prompt, /Latest update: tests are running/);
+  assert.match(prompt, /\[Codex\]/);
+  assert.match(prompt, /Mark work complete only when a message confirms the outcome/);
+  assert.ok(prompt.length < S.MAX_CHARS + 5000);
+  assert.equal(r.partial, true);
+  assert.equal(r.lastAt, 5000);
+  assert.ok(r.messageCount > 3 && r.messageCount < messages.length);
+  assert.deepEqual(r.doing, ['Tests are running']);
+});
+
+test('view: only strings, lists and evidence bounds', () => {
   assert.deepStrictEqual(S.view({ none: true, x: 1 }), { none: true });
   assert.deepStrictEqual(S.view({ status: 5, done: ['a', 2], todo: 'x', mine: null, at: '7', cached: 1, extra: 'no' }),
     { status: '5', done: ['a', '2'], todo: [], mine: [], at: 7, cached: true });
+  assert.deepEqual(S.view({ doing: [], messageCount: 100, lastAt: 4321, partial: true }),
+    { status: '', doing: [], done: [], todo: [], mine: [], at: 0, cached: false, messageCount: 100, lastAt: 4321, partial: true });
 });

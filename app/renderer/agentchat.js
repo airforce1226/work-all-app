@@ -7,7 +7,7 @@
 'use strict';
 /* global keepText, el, errText, wa, markdown, DOMPurify, $, tree, current, activeCell, same, cellOf, allCells, pinTabs, stripOf,
    tabHome, WaCellTabs, showNextInCell, render, syncCells, placeholder, mainTabs, tabWin, windowBeforeSsh, selectWindow, selectSesTab,
-   askYes, icon, showMenu, splitDragButton, clickTab, dot, row, expanded, toggle, flash, card, mode */
+   askYes, icon, showMenu, splitDragButton, clickTab, dot, row, expanded, toggle, flash, card, mode, questionRefineAvailable, REFINE_MAX_CHARS */
 
 const WaAgentChat = (() => {
   const AGENTS = ['claude', 'codex'];
@@ -91,7 +91,18 @@ const WaAgentChat = (() => {
     return it;
   }
 
-  return { AGENTS, LABEL, MAX_ITEMS, MAX_BYTES, empty, normalize, doneText, apply, trim, settle, finish };
+  function commandQuery(draft, agent) {
+    const match = /^[ \t]*([/$])([^\s/$]*)$/.exec(draft);
+    return match && (match[1] === '/' || agent === 'codex') ? match[2] : null;
+  }
+
+  function commandDraft(name, draft, agent) {
+    if (commandQuery(draft, agent) !== null) return name + ' ';
+    if (draft === name || draft.startsWith(name + ' ')) return draft;
+    return name + ' ' + draft.trimStart();
+  }
+
+  return { AGENTS, LABEL, MAX_ITEMS, MAX_BYTES, empty, normalize, doneText, apply, trim, settle, finish, commandQuery, commandDraft };
 })();
 if (typeof module !== 'undefined') module.exports = WaAgentChat;
 
@@ -280,6 +291,143 @@ function agentChatLinks(e) {
   if (/^https?:\/\//i.test(href)) wa.openExternal(href);
 }
 
+function setupAgentCommands(key, v, form, buttons) {
+  const trigger = v.commandButton = el('button', null, '명령');
+  trigger.title = '설치된 스킬, 명령, MCP 도구 보기';
+  trigger.setAttribute('aria-expanded', 'false');
+  const panel = el('div', 'ac-commands');
+  panel.hidden = true;
+  const search = el('input', 'ac-command-search');
+  search.type = 'search';
+  search.placeholder = '스킬, 명령, MCP 도구 검색';
+  search.setAttribute('aria-label', search.placeholder);
+  const status = el('p', 'ac-command-status');
+  status.setAttribute('role', 'status');
+  const list = el('div', 'ac-command-list');
+  panel.append(search, status, list);
+  form.appendChild(panel);
+  buttons.appendChild(trigger);
+  let view = null;
+
+  function close() {
+    view = null;
+    panel.hidden = true;
+    trigger.setAttribute('aria-expanded', 'false');
+  }
+  v.closeCommands = close;
+
+  const query = () => WaAgentChat.commandQuery(v.input.value, v.agentSel.value);
+  const first = () => list.querySelector('button');
+
+  function draw() {
+    const { catalog, error, manual } = view;
+    list.replaceChildren();
+    search.hidden = !manual;
+    status.hidden = false;
+    status.textContent = error || '명령 목록을 불러오는 중…';
+    if (!catalog) return;
+    const term = (manual ? search.value.trim().replace(/^[/$]/, '') : query() || '').toLowerCase();
+    const matches = (...values) => values.some((s) => s && s.toLowerCase().includes(term));
+    const header = (text, translate = true) => {
+      const node = el('h4', null, text);
+      if (!translate) node.translate = false;
+      list.appendChild(node);
+    };
+    const row = (name, hint, description, insert) => {
+      const button = el('button', 'ac-command');
+      button.type = 'button';
+      button.translate = false;
+      const label = el('span', 'ac-command-name', name);
+      if (hint) label.appendChild(el('small', null, ' ' + hint));
+      button.appendChild(label);
+      if (description) button.appendChild(el('span', 'ac-command-description', description));
+      button.addEventListener('click', () => {
+        v.input.value = insert();
+        agentChatDraftChanged(key, v);
+        close();
+        v.input.focus();
+        v.input.setSelectionRange(v.input.value.length, v.input.value.length);
+      });
+      list.appendChild(button);
+    };
+    const commands = (catalog.commands || []).filter((c) => matches(c.name, c.description) || (term === 'mcp' && c.mcp));
+    if (commands.length) header('스킬 및 명령');
+    for (const c of commands) {
+      row(c.name, c.hint, c.description, () => WaAgentChat.commandDraft(c.name, v.input.value, v.agentSel.value));
+    }
+    const servers = (catalog.servers || []).map((s) => ({ ...s,
+      tools: s.tools.filter((t) => term === 'mcp' || matches(s.name, t.name, t.description)),
+    })).filter((s) => s.tools.length || term === 'mcp' || matches(s.name));
+    if (servers.length) header('MCP 서버 및 도구');
+    const states = { connected: '연결됨', failed: '연결 실패', 'needs-auth': '인증 필요', pending: '연결 중', disabled: '꺼짐' };
+    for (const s of servers) {
+      const title = el('h4');
+      const name = el('span', null, s.name);
+      name.translate = false;
+      title.appendChild(name);
+      if (states[s.status]) title.appendChild(el('small', null, ' · ' + states[s.status]));
+      list.appendChild(title);
+      for (const tool of s.tools) {
+        row(tool.name, '', tool.description, () => {
+          const draft = query() === null ? v.input.value.trim() : '';
+          return `Use the MCP tool ${JSON.stringify(tool.name)} from server ${JSON.stringify(s.name)} for the following task.\n${draft}`;
+        });
+      }
+    }
+    const missing = catalog.commands === null || catalog.servers === null;
+    status.hidden = !missing && list.hasChildNodes();
+    status.textContent = catalog.commands === null ? '스킬 및 명령을 읽지 못했습니다'
+      : catalog.servers === null ? 'MCP 목록을 읽지 못했습니다' : '일치하는 항목이 없습니다';
+  }
+
+  async function open(manual) {
+    if (agentChatBusy.has(key)) return;
+    if (view) {
+      view.manual = manual;
+      draw();
+      if (manual) search.focus();
+      return;
+    }
+    search.value = '';
+    const request = { manual };
+    view = request;
+    panel.hidden = false;
+    trigger.setAttribute('aria-expanded', 'true');
+    draw();
+    if (manual) search.focus();
+    try {
+      request.catalog = await wa.agentChatCommands(key, v.agentSel.value);
+    } catch (err) {
+      request.error = errText(err);
+    }
+    if (view === request) draw();
+  }
+
+  trigger.addEventListener('click', () => { if (view?.manual) close(); else open(true); });
+  search.addEventListener('input', () => { if (view) draw(); });
+  v.input.addEventListener('input', (e) => {
+    if (e.isComposing) return;
+    if (query() === null) close();
+    else open(false);
+  });
+  form.addEventListener('focusout', (e) => { if (!form.contains(e.relatedTarget)) close(); });
+  form.addEventListener('keydown', (e) => {
+    if (view && !e.isComposing && e.key === 'Escape') {
+      e.preventDefault();
+      close();
+      v.input.focus();
+    }
+  });
+  v.input.addEventListener('keydown', (e) => {
+    if (!view || view.manual || e.isComposing || e.shiftKey || !first()) return;
+    if (e.key === 'ArrowDown') { e.preventDefault(); first().focus(); }
+    if (e.key === 'Tab') { e.preventDefault(); first().click(); }
+  });
+  search.addEventListener('keydown', (e) => {
+    if (!e.isComposing && e.key === 'ArrowDown' && first()) { e.preventDefault(); first().focus(); }
+  });
+}
+
 function agentChatPaneOf(key) {
   if (agentChatPanes.has(key)) return agentChatPanes.get(key);
   const p = agentChatProject(key);
@@ -304,6 +452,22 @@ function agentChatPaneOf(key) {
   v.send = el('button', 'primary', '보내기');
   v.stop = el('button', null, '중지');
   const btns = el('div', 'ac-btns');
+  setupAgentCommands(key, v, form, btns);
+  if (questionRefineAvailable()) {
+    v.refine = el('button', null, '질문 다듬기 (사내 AI)');
+    v.undoRefine = el('button', null, '원래대로');
+    v.refine.addEventListener('click', () => agentChatRefine(key, v));
+    v.undoRefine.addEventListener('click', () => {
+      if (!v.undo || v.input.value !== v.undo.refined) return;
+      v.input.value = v.undo.original;
+      v.undo = null;
+      agentChatRefineButtons(key, v);
+      v.input.focus();
+    });
+    v.input.addEventListener('input', () => agentChatDraftChanged(key, v));
+    v.input.addEventListener('compositionstart', () => { v.refineRequest = null; });
+    btns.append(v.refine, v.undoRefine);
+  }
   btns.append(v.send, v.stop);
   form.append(v.input, btns);
   v.pane.append(head, v.log, form);
@@ -313,6 +477,9 @@ function agentChatPaneOf(key) {
   v.send.addEventListener('click', () => agentChatSend(key));
   v.stop.addEventListener('click', () => agentChatStop(key));
   v.agentSel.addEventListener('change', async () => {
+    v.closeCommands();
+    v.undo = null;
+    v.refineRequest = null;
     await agentChatReady(key);
     agentChatConv(key).agent = v.agentSel.value;
     agentChatSave(key, true);
@@ -325,6 +492,8 @@ function agentChatPaneOf(key) {
     const a = conv.agent;
     if (conv[a].items.length && !await askYes(`${WaAgentChat.LABEL[a]}와 새 대화를 시작할까요?\n지금 대화의 기록은 이 화면에서 지워집니다. 서버의 대화 기록은 남아서 터미널에서 claude --resume / codex resume으로 이어 갈 수 있습니다.`, '새 대화')) return;
     if (agentChatBusy.has(key)) return;
+    v.undo = null;
+    v.refineRequest = null;
     conv[a] = { session: null, items: [] };
     agentChatSave(key, true);
     agentChatRedraw(key);
@@ -382,6 +551,7 @@ function agentChatRedraw(key) {
   if (!v) return;
   const conv = agentChatConv(key);
   const a = conv.agent;
+  if (v.agentSel.value !== a) v.closeCommands();
   v.agentSel.value = a;
   const nodes = [];
   for (const it of conv[a].items) { const n = agentChatItem(it); if (n) { n.waItem = it; nodes.push(n); } }
@@ -406,6 +576,9 @@ function agentChatButtons(key) {
   v.stop.disabled = !b;
   v.agentSel.disabled = !!b;
   v.fresh.disabled = !!b;
+  v.commandButton.disabled = !!b;
+  if (b) v.closeCommands();
+  agentChatRefineButtons(key, v);
   clearInterval(v.timer);
   v.timer = null;
   v.pane.classList.toggle('busy', !!b);
@@ -414,11 +587,56 @@ function agentChatButtons(key) {
   if (b) v.timer = setInterval(tick, 1000);
 }
 
+function agentChatDraftChanged(key, v) {
+  v.undo = null;
+  v.refineRequest = null;
+  agentChatRefineButtons(key, v);
+}
+
+function agentChatRefineButtons(key, v) {
+  if (!v.refine) return;
+  const long = v.input.value.length > REFINE_MAX_CHARS;
+  const busy = !!v.refining || agentChatBusy.has(key);
+  v.refine.disabled = busy || long || !v.input.value.trim();
+  v.refine.title = long ? '질문은 4,000자까지 다듬을 수 있습니다.' : '사내 모델로 초안을 다듬습니다.';
+  v.refine.textContent = v.refining ? '다듬는 중…' : '질문 다듬기 (사내 AI)';
+  v.refine.setAttribute('aria-busy', String(!!v.refining));
+  v.undoRefine.hidden = !v.undo || v.input.value !== v.undo.refined;
+  v.undoRefine.disabled = busy;
+}
+
+async function agentChatRefine(key, v) {
+  if (v.refine.disabled) return;
+  v.closeCommands();
+  const original = v.input.value;
+  const request = {};
+  const agent = v.agentSel.value;
+  v.refineRequest = request;
+  v.refining = true;
+  agentChatRefineButtons(key, v);
+  try {
+    const refined = await wa.refineQuestion(original);
+    if (agentChatPanes.get(key) !== v || v.refineRequest !== request || v.agentSel.value !== agent
+      || v.input.value !== original || agentChatBusy.has(key)) return;
+    v.input.value = refined;
+    v.undo = { original, refined };
+    if (document.activeElement === v.refine) v.input.focus();
+  } catch (err) {
+    if (v.refineRequest === request) flash(errText(err));
+  } finally {
+    v.refineRequest = null;
+    v.refining = false;
+    agentChatRefineButtons(key, v);
+  }
+}
+
 async function agentChatSend(key) {
   const v = agentChatPanes.get(key);
   if (!v || agentChatBusy.has(key)) return;
   const text = v.input.value.trim();
   if (!text) return;
+  v.undo = null;
+  v.refineRequest = null;
   agentChatBusy.set(key, { agent: v.agentSel.value, since: Date.now(), resumed: false }); // no second send meanwhile
   await agentChatReady(key);
   const conv = agentChatConv(key);

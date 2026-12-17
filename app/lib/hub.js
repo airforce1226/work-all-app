@@ -4,6 +4,8 @@
 // through a client of its own, 'tmux-2', 'tmux-3'..., on grouped sessions (lib/remote.js groupName).
 // Events: 'tree' (projects with their tmux windows and worktrees), 'status' ({ ok, error }), 'data' (id, text),
 // 'exit' (id, { code, reconnect }), 'notify' (entry), 'compact' ({ sent, reason?, session, window, project, percent, ... }),
+// 'context-warning' ({ session, window, pane, project, name, sessionId, used }) once a Claude conversation passes
+// CONTEXT_WARN_TOKENS (warnContexts),
 // 'log' (a line for the app log). Each tree window carries `agents`: the logins of its claude/codex (lib/agents.js),
 // per pane, and `activePane`: the id of its active pane (remote.parseProbe), whose agent the 사용량 cards mark;
 // an agent there carries `menu` (true/false) and `menuAt` once its screen was read for a Claude menu (readMenus);
@@ -25,6 +27,8 @@ const accounts = require('./accounts');
 const { ControlChannel } = require('./control');
 const compact = require('./compact');
 const agents = require('./agents');
+const agentModels = require('./agent-models');
+const codex = require('./codex-reply');
 const prompts = require('./prompts');
 const awaiting = require('./awaiting');
 
@@ -35,6 +39,8 @@ const FIND_CLIENT_MS = 20000;
 const SCAN_MS = 30000;           // worktrees come and go slowly; panes are polled every pollMs
 const COMPACT_RETRY_MS = 3000;   // Claude may still say busy right after its Stop hook
 const COMPACT_TRIES = 3;
+const COMPACT_WAIT_MS = 2 * 60 * 60 * 1000; // a /compact put off for a busy Claude is dropped after this
+const COMPACT_FRESH_MS = 45 * 1000; // ...or when the agent read finds it idle for longer than this (a prompt may be typed)
 const AGENTS_MS = 15000;         // logins of the windows' agents: they change only with a new agent
 const AGENTS_FAILS = 3;          // reads failed in a row before the logins shown are dropped
 const STOP_HOLD_MS = 15000;      // a Claude's ended turn waits at most this long for an agent read made after it
@@ -43,21 +49,36 @@ const MENUS_MS = 3000;           // the screens of the Claudes not at work are r
 const MENUS_AGAIN_MS = 15000;    // a screen whose session record did not change is read again after this
 const MENUS_MAX = 12;            // screens per read
 const MENUS_LINES = 60;          // the last lines of each that leave the server
+const MOBILE_STATE_MS = 5000;   // agent and screen reads share this budget after the first pane probe
+const CODEX_ACTIVITY_MS = 3000; // the live status changes independently of the agent login records
+const CODEX_ACTIVITY_STALE_MS = 3 * CODEX_ACTIVITY_MS;
+const CONTEXT_WARN_TOKENS = 210000; // a Claude conversation above this warns once (warnContexts)
+const MANUAL_COMPACT_MS = 60 * 1000; // 210k 넘은 세션's compact 처리하기: one /compact a minute per conversation
+
+// One automatic /compact check at a time per Claude: its pane when the hook named it, else its window.
+const compactKey = (entry) => (/^%\d+$/.test(String(entry.pane || ''))
+  ? `${entry.session}:${entry.window}:${entry.pane}` : `${entry.session}:${entry.window}`);
 
 const isTmuxId = (id) => id === 'tmux' || /^tmux-\d{1,3}$/.test(String(id));
 
 class Hub extends EventEmitter {
   // server: false for the SSH-session user, whose profile is only the update account (maybe not given yet):
   // nothing here runs on it, so it is not checked.
-  constructor(profile, { sshPath = 'ssh', wslPath = process.env.WA_WSL || platform.wslPath, pollMs = 3000, localShell, autoCompact, compactDelayMs = 2000, server = true } = {}) {
+  constructor(profile, { sshPath = 'ssh', wslPath = process.env.WA_WSL || platform.wslPath, pollMs = 3000, localShell,
+    autoCompact, compactDelayMs = 2000, server = true, primeMobileState = false, probeConnection, connectTimeout, contextWarnings } = {}) {
     super();
     this.profile = profile;
     this.sshPath = sshPath;
     this.wslPath = wslPath;
     this.pollMs = pollMs;
+    this.probeConnection = probeConnection;
+    this.connectTimeout = connectTimeout;
+    this.pollRunning = false;
+    this.pollTimer = null;
+    this.retryPoll = false;
     this.localShell = localShell || platform.localShell;
     this.localShellArgs = localShell ? [] : platform.localShellArgs; // a Mac's zsh as a login shell (PATH)
-    const L = server ? remote.launch(sshPath, profile, { tty: false, wslPath }) : { file: sshPath, args: [] };
+    const L = server ? this.launch(false) : { file: sshPath, args: [] };
     this.control = new ControlChannel(L.file, L.args);
     this.panes = [];          // parseProbe: sessions with their windows
     this.dirs = [];           // parseProjects: folders under ~/project and their repo
@@ -83,27 +104,36 @@ class Hub extends EventEmitter {
     this.opening = new Map(); // worktree dir -> openWorktree in progress
     this.closed = false;
     this.firstPoll = true;
+    this.primeMobileState = primeMobileState;
     this.autoCompact = compact.normalizeSettings(autoCompact);
     this.compactDelayMs = compactDelayMs; // lets Claude settle at its prompt after the Stop hook
     this.compacted = new Map();  // Claude session id (or pane id) -> when /compact was typed
-    this.compacting = new Set(); // 'session:window' being checked
-    this.agents = new Map();     // 'session\twindow' -> [{ pane, kind, folder, login }] (lib/agents.js)
+    this.compacting = new Set(); // compactKey being checked
+    this.compactWaits = new Map(); // pane -> { entry, at, set, sessionId }: over the threshold but busy (retryCompactWaits)
+    this.agents = new Map();     // 'session\twindow' -> agent process and model facts (lib/agents.js)
+    this.agentModelChoices = new Map(); // terminal id -> latest verified catalog and one-time selection token
     this.agentsAt = 0;           // when the last agents read started
     this.agentsKey = null;       // the windows with claude/codex at that read
     this.agentsSeen = new Map(); // 'session\twindow' -> { claude, codex }: the probe's flags at that read
     this.agentsBusy = false;
     this.agentsFails = 0;        // reads failed in a row
+    // pane -> the Claude conversation id already warned above CONTEXT_WARN_TOKENS; main.js passes the one it keeps
+    // between app starts, and 'context-warnings' says when it changed.
+    this.contextWarnings = contextWarnings instanceof Map ? contextWarnings : new Map();
     this.paneNames = new Map();  // pane -> { at, name }: names set here, kept over an agents read that started before
     // pane -> { on, at, readAt, sig }: a Claude menu on its screen at the last read (on), since when (at), when it was
     // read and the session record's status:statusAt then (sig)
     this.menus = new Map();
     this.menusAt = 0;            // when the last screen read started
     this.menusBusy = false;
+    this.codexActivity = new Map(); // pane -> { status, at } from the last recognized Codex composer
+    this.codexActivityAt = 0;
+    this.codexActivityReading = false;
   }
 
   start() {
     this.poll();
-    this.watchNotify();
+    if (!this.probeConnection) this.watchNotify();
   }
 
   // The tmux client behind terminal `id` (made on first use).
@@ -119,16 +149,35 @@ class Hub extends EventEmitter {
   }
 
   async poll() {
-    if (this.closed) return;
+    if (this.closed || this.pollRunning) return;
+    clearTimeout(this.pollTimer);
+    this.pollRunning = true;
+    let connected = false;
     try {
+      if (this.probeConnection && (this.firstPoll || !this.control.proc)) {
+        const reachable = await this.probeConnection();
+        if (this.closed) return;
+        if (!reachable) { this.emit('status', { ok: false, error: 'work-server-offline' }); return; }
+      }
       await this.refresh();
+      if (this.closed) return;
+      connected = true;
       this.emit('status', { ok: true });
+      if (this.probeConnection && !this.notifyProc) this.watchNotify();
     } catch (err) {
       if (this.closed) return;
       const kind = remote.classifySshError(this.control.stderr);
       this.emit('status', { ok: false, error: kind || 'unreachable', detail: String(err.message || err) });
+    } finally {
+      this.pollRunning = false;
+      if (!this.closed) this.pollTimer = setTimeout(() => this.poll(), this.retryPoll && !connected ? 0 : this.pollMs);
+      this.retryPoll = false;
     }
-    this.later(() => this.poll(), this.pollMs);
+  }
+
+  retryConnection() {
+    if (this.pollRunning) { this.retryPoll = true; return; }
+    return this.poll();
   }
 
   // One round trip: panes, the current window of our client and, every SCAN_MS, the project folders.
@@ -189,8 +238,28 @@ class Hub extends EventEmitter {
     for (const c of this.clients.values()) {
       if (this.isWatching(c.session, c.window)) { this.waiting.delete(`${c.session}:${c.window}`); this.done.delete(`${c.session}:${c.window}`); }
     }
-    this.readAgents(); // first: it drops agents that ended before this tree goes out
-    this.readMenus();
+    if (this.primeMobileState) {
+      const deadline = Date.now() + MOBILE_STATE_MS;
+      await this.readAgents(MOBILE_STATE_MS);
+      const remaining = deadline - Date.now();
+      if (remaining > 0) await this.readCodexActivity(remaining);
+      // The first mobile snapshot already has each pane's agent and actual screen menu. Later polls
+      // keep the ordinary cadence, and the initial reads cannot indefinitely hold the connection.
+      const candidates = [...this.menuPanes()];
+      for (let i = 0; i < candidates.length && !this.closed; i += MENUS_MAX) {
+        const timeoutMs = deadline - Date.now();
+        if (timeoutMs <= 0) break;
+        await this.readMenus({ initial: candidates.slice(i, i + MENUS_MAX), timeoutMs });
+      }
+      this.primeMobileState = false;
+    } else {
+      const activity = this.readCodexActivity();
+      this.readAgents(); // first: it drops agents that ended before this tree goes out
+      this.readMenus();
+      if (this.profile.kind === 'server-process') await activity;
+      else activity.then((updated) => { if (updated && !this.closed) this.emitTree(); });
+    }
+    if (this.closed) return;
     this.emitTree();
   }
 
@@ -200,21 +269,22 @@ class Hub extends EventEmitter {
   // a pane whose record changed since its last read (or never read) at once, the others every MENUS_AGAIN_MS, at
   // most MENUS_MAX of them, the longest unread first; MENUS_LINES lines each. lib/phone.js menuOf tells a menu, as
   // for the phone's 답할 것. A pane that works again or is gone drops out.
-  readMenus() {
+  readMenus({ initial = null, timeoutMs = 15000 } = {}) {
     const cands = this.menuPanes();
     for (const p of [...this.menus.keys()]) if (!cands.has(p)) this.menus.delete(p); // before the tree refresh() sends
     const now = Date.now();
-    if (!cands.size || this.closed || this.menusBusy || now - this.menusAt < MENUS_MS) return null;
+    if (!cands.size || this.closed || this.menusBusy || (!initial && now - this.menusAt < MENUS_MS)) return null;
     const stale = (p, sig) => { const m = this.menus.get(p); return !m || m.sig !== sig; };
     const readAt = (p) => (this.menus.get(p) || {}).readAt || 0;
-    const due = [...cands].filter(([p, sig]) => stale(p, sig) || now - readAt(p) >= MENUS_AGAIN_MS)
-      .sort(([a, sa], [b, sb]) => stale(b, sb) - stale(a, sa) || readAt(a) - readAt(b)).slice(0, MENUS_MAX);
+    const due = initial ? initial.filter(([p, sig]) => cands.get(p) === sig)
+      : [...cands].filter(([p, sig]) => stale(p, sig) || now - readAt(p) >= MENUS_AGAIN_MS)
+        .sort(([a, sa], [b, sb]) => stale(b, sb) - stale(a, sa) || readAt(a) - readAt(b)).slice(0, MENUS_MAX);
     if (!due.length) return null;
     this.menusAt = now;
     this.menusBusy = true;
     const P = require('./phone');
     const nonce = crypto.randomBytes(6).toString('hex');
-    return this.control.run(P.pendingScript(due.map(([p]) => p), nonce, MENUS_LINES, { tail: MENUS_LINES }), 15000).then((r) => {
+    return this.control.run(P.pendingScript(due.map(([p]) => p), nonce, MENUS_LINES, { tail: MENUS_LINES }), timeoutMs).then((r) => {
       if (this.closed) return;
       const found = P.screenMenus(r.out, nonce);
       const live = this.menuPanes(); // busy since the read started: its screen is history
@@ -239,11 +309,47 @@ class Hub extends EventEmitter {
     return out;
   }
 
+  codexPanes() {
+    const panes = new Set();
+    for (const list of this.agents.values()) {
+      for (const a of list) if (a.kind === 'codex' && /^%\d+$/.test(a.pane)) panes.add(a.pane);
+    }
+    return panes;
+  }
+
+  async readCodexActivity(timeoutMs = CODEX_ACTIVITY_MS) {
+    const panes = this.codexPanes();
+    const at = Date.now();
+    // One unreadable frame or a slow poll should not paint a working pane idle.
+    for (const [pane, activity] of this.codexActivity) {
+      if (!panes.has(pane) || at - activity.at >= CODEX_ACTIVITY_STALE_MS) this.codexActivity.delete(pane);
+    }
+    if (!panes.size || this.closed || this.codexActivityReading || at - this.codexActivityAt < CODEX_ACTIVITY_MS) return;
+    this.codexActivityAt = at;
+    this.codexActivityReading = true;
+    try {
+      const r = await this.control.run(codex.activityScript([...panes], timeoutMs), timeoutMs);
+      if (this.closed) return;
+      const live = this.codexPanes();
+      let updated = false;
+      for (const [pane, status] of codex.parseActivity(r.out) || []) {
+        if (!panes.has(pane) || !live.has(pane)) continue;
+        this.codexActivity.set(pane, { status, at });
+        updated = true;
+      }
+      return updated;
+    } catch {
+      // The next poll retries the probe and expires old observations.
+    } finally {
+      this.codexActivityReading = false;
+    }
+  }
+
   // The agents' logins, every AGENTS_MS and as soon as a window starts or ends claude/codex; one read at a
   // time, after the probe on the same channel. A failed read keeps the last result, AGENTS_FAILS in a row
   // clear it. An agent the probe no longer sees (its window's claude/codex flag went off since the read) goes
   // at once; a Codex run through node never sets the flag, so it stays until the next read.
-  readAgents() {
+  readAgents(timeoutMs = 15000) {
     const key = this.panes.flatMap((s) => s.windows.filter((w) => w.claude || w.codex)
       .map((w) => `${s.session}:${w.index}:${w.claudePanes}c${w.codexPanes}x`)).join(' ');
     const alive = new Set();
@@ -265,7 +371,7 @@ class Hub extends EventEmitter {
     const started = this.agentsAt;
     this.agentsBusy = true;
     const seen = new Map(this.panes.flatMap((s) => s.windows.map((w) => [`${s.session}\t${w.index}`, { claude: w.claude, codex: w.codex }])));
-    return this.control.run(agents.SCRIPT, 15000).then((r) => {
+    return this.control.run(agents.SCRIPT, timeoutMs).then((r) => {
       const m = agents.parse(r.out, started);
       if (!m) {
         const cls = agents.errorOf(r.out);
@@ -278,7 +384,7 @@ class Hub extends EventEmitter {
       this.agentsFrom = started; // what this.agents shows was read after this
       this.agentsSeen = seen;
       this.agentsFails = 0;
-      if (!this.closed) this.emitTree();
+      if (!this.closed) { this.warnContexts(); this.retryCompactWaits(); this.emitTree(); }
     }).catch((err) => {
       if (this.closed) return;
       if (!this.agentsFails) this.emit('log', `agent logins not read: ${err.message || err}`);
@@ -288,6 +394,31 @@ class Hub extends EventEmitter {
 
   // The logins again at the next probe (an account switch restarts a Claude faster than a probe may notice).
   readAgentsSoon() { this.agentsAt = 0; }
+
+  // After each agent read: a Claude whose conversation (its context, lib/agents.js) holds more than
+  // CONTEXT_WARN_TOKENS gets one 'context-warning', whether or not automatic /compact is on and whether or not
+  // its window is watched. It stays quiet while the same conversation stays above; compacting below the line or
+  // another conversation in the pane rearms it. A pane whose context could not be read keeps what it had.
+  warnContexts() {
+    const before = JSON.stringify([...this.contextWarnings]);
+    const alive = new Set();
+    for (const s of this.panes) for (const w of s.windows) {
+      for (const a of this.agents.get(`${s.session}\t${w.index}`) || []) {
+        if (a.kind !== 'claude') continue;
+        alive.add(a.pane);
+        const c = a.context;
+        if (!c) continue;
+        if (c.used <= CONTEXT_WARN_TOKENS) { this.contextWarnings.delete(a.pane); continue; }
+        if (this.contextWarnings.get(a.pane) === c.sessionId) continue;
+        this.contextWarnings.set(a.pane, c.sessionId);
+        const pr = (this.tree || []).find((p) => p.session === s.session);
+        this.emit('context-warning', { session: s.session, window: w.index, pane: a.pane,
+          project: pr ? pr.name : s.session, name: a.name, sessionId: c.sessionId, used: c.used });
+      }
+    }
+    for (const pane of this.contextWarnings.keys()) if (!alive.has(pane)) this.contextWarnings.delete(pane);
+    if (JSON.stringify([...this.contextWarnings]) !== before) this.emit('context-warnings', this.contextWarnings);
+  }
 
   emitTree() {
     const tree = remote.buildTree(this.panes, this.dirs, this.root);
@@ -301,6 +432,8 @@ class Hub extends EventEmitter {
         w.clients = [...this.clients].filter(([tid, c]) => this.terms.has(tid) && c.session === pr.session && c.window === w.index).map(([tid]) => tid);
         w.active = pr.session === this.tmux.session && w.index === this.tmux.window;
         w.agents = (this.agents.get(`${pr.session}\t${w.index}`) || []).map((a) => {
+          const activity = a.kind === 'codex' && this.codexActivity.get(a.pane);
+          if (activity) return { ...a, status: activity.status, statusAt: activity.at };
           const m = this.menus.get(a.pane);
           return m ? { ...a, menu: m.on, menuAt: m.at } : a;
         });
@@ -324,7 +457,7 @@ class Hub extends EventEmitter {
   }
 
   // The program and arguments that reach the work server (ssh, or wsl.exe for a local profile); the caller adds the command.
-  launch(tty) { return remote.launch(this.sshPath, this.profile, { tty, wslPath: this.wslPath }); }
+  launch(tty) { return remote.launch(this.sshPath, this.profile, { tty, wslPath: this.wslPath, connectTimeout: this.connectTimeout }); }
 
   watchNotify() {
     if (this.closed) return;
@@ -354,7 +487,21 @@ class Hub extends EventEmitter {
   // keeps its notice on its awaiting entry: awaitingOf lets it out once the entry shows, and it goes unsent with
   // the entry (a new turn, an answer, a later notice of the same pane).
   onNotify(entry) {
+    // A session this server does not have (an agent's test Claude in a tmux server of its own, a project folder
+    // without a running session): no window to go to, so no toast, 알림 기록 or phone notice that only says the window is gone.
+    // Before the first poll every notice still goes out.
+    if (this.tree && !this.tree.some((p) => p.session === entry.session && p.windows.length)) {
+      this.emit('log', `notify skipped: no session ${entry.session}`);
+      return;
+    }
     this.agentAt.set(entry.session, Date.now()); // also when watched: it is the agent's activity, not the user's
+    // A handoff to Codex (or why it failed) is news, not a turn to answer: no awaiting entry, no /compact; the
+    // new Codex pane shows at the next agent read.
+    if (entry.event === 'handoff') {
+      this.readAgentsSoon();
+      this.notice(entry);
+      return;
+    }
     if (entry.window != null) this.noteAwaiting(entry);
     const e = entry.window != null && entry.event === 'stop' && entry.app === 'Claude'
       && this.awaiting.get(`${entry.session}:${entry.window}`).get(entry.pane || '');
@@ -367,7 +514,7 @@ class Hub extends EventEmitter {
   // A notice goes out: the window's (or session's) waiting mark unless watched, and 'notify' (toast, 알림 기록, phone).
   notice(entry) {
     entry.watching = this.isWatching(entry.session, entry.window);
-    if (!entry.watching) {
+    if (!entry.watching && entry.event !== 'handoff') {
       const k = entry.window == null ? entry.session : `${entry.session}:${entry.window}`;
       // A turn that ended is 작업 종료, not 응답 대기; it also means an earlier question there was answered.
       if (entry.event === 'stop' && entry.window != null) { this.done.set(k, entry.body); this.waiting.delete(k); }
@@ -379,7 +526,7 @@ class Hub extends EventEmitter {
   // A finished Claude turn: after a moment, type /compact into that window when its context is over the
   // threshold (lib/compact.js decide). One check per window at a time.
   scheduleCompact(entry, attempt = 0) {
-    const key = `${entry.session}:${entry.window}`;
+    const key = compactKey(entry);
     if (!this.autoCompact.enabled || (attempt === 0 && this.compacting.has(key))) return;
     this.compacting.add(key);
     this.later(() => {
@@ -395,9 +542,18 @@ class Hub extends EventEmitter {
       watching: this.isWatching(entry.session, entry.window), last: this.compacted });
     if (!d.send) {
       if (d.retry && attempt + 1 < COMPACT_TRIES) return true;
+      if (d.row && d.wait) {
+        // at: first put off, for the COMPACT_WAIT_MS cap; set: this check, which found it busy.
+        const was = this.compactWaits.get(d.row.pane);
+        const sessionId = d.row.sessionId || null;
+        const now = Date.now();
+        this.compactWaits.set(d.row.pane, { entry: { ...entry, pane: d.row.pane }, set: now, sessionId,
+          at: was && was.sessionId === sessionId ? was.at : now });
+      } else if (d.row) this.compactWaits.delete(d.row.pane);
       this.emitCompact(entry, { sent: false, reason: d.reason, row: d.row });
       return false;
     }
+    this.compactWaits.delete(d.row.pane);
     const s = await this.control.run(compact.sendScript(d.row.pane));
     if (!/WA_SENT/.test(s.out)) {
       this.emitCompact(entry, { sent: false, reason: 'pane changed', row: d.row });
@@ -407,6 +563,29 @@ class Hub extends EventEmitter {
     this.answered(entry.session, entry.window, d.row.pane); // /compact went in: no longer waiting for the user
     this.emitCompact(entry, { sent: true, row: d.row });
     return false;
+  }
+
+  // After each agent read: a /compact put off because Claude was busy (a background agent, a long tool run) is
+  // tried as a Stop would be: when the read finds that Claude turned idle after the check that found it busy,
+  // and only just (COMPACT_FRESH_MS: idle for longer, the person may be typing the next prompt). decide checks
+  // the rest again (threshold, watched window, cooldown). Dropped when the pane has no Claude or another
+  // conversation, when its idle turn was missed, after COMPACT_WAIT_MS, or when automatic /compact is off.
+  retryCompactWaits() {
+    if (!this.compactWaits.size) return;
+    const claude = new Map();
+    for (const list of this.agents.values()) for (const a of list) if (a.kind === 'claude') claude.set(a.pane, a);
+    const now = Date.now();
+    const readAt = this.agentsFrom || now;
+    for (const [pane, w] of this.compactWaits) {
+      const a = claude.get(pane);
+      const other = a && w.sessionId && a.context && a.context.sessionId && a.context.sessionId !== w.sessionId;
+      if (!this.autoCompact.enabled || !a || !a.status || other || now - w.at > COMPACT_WAIT_MS) { this.compactWaits.delete(pane); continue; }
+      if (a.status !== 'idle' || a.statusAt == null || a.statusAt < w.set) continue; // still at work, or idle from before
+      if (readAt - a.statusAt > COMPACT_FRESH_MS) { this.compactWaits.delete(pane); continue; }
+      if (this.compacting.has(compactKey(w.entry))) continue;
+      this.compactWaits.delete(pane);
+      this.scheduleCompact(w.entry);
+    }
   }
 
   emitCompact(entry, { sent, reason, row }) {
@@ -536,6 +715,21 @@ class Hub extends EventEmitter {
     return layout;
   }
 
+  async scrollPane(id, window, pane, offset) {
+    if (!isTmuxId(id)) throw new Error('not a tmux terminal');
+    const command = remote.scrollPaneCommand(await this.clientTty(id), window, pane, offset);
+    const r = await this.control.run(command);
+    const m = r.code === 0 && /^WA_SCROLL=(\d+) (\d+) ([a-z-]+)$/m.exec(r.out);
+    return m ? { history: Number(m[1]), offset: Number(m[2]), mode: m[3] } : null;
+  }
+
+  async movePaneDivider(id, window, pane, axis, edge, at, topology) {
+    if (!isTmuxId(id)) throw new Error('not a tmux terminal');
+    const command = remote.movePaneDividerCommand(await this.clientTty(id), window, pane, axis, edge, at, topology);
+    const r = await this.control.run(command);
+    return r.code === 0 && /^WA_RESIZED$/m.test(r.out);
+  }
+
   // 요청 기록 of the pane terminal `id` shows: what was asked of its agent and before in its folder (lib/prompts.js).
   async paneHistory(id = 'tmux') {
     const { pane } = await this.paneInfo(id);
@@ -551,6 +745,99 @@ class Hub extends EventEmitter {
     if (r.code !== 0) throw new Error('split-window failed: ' + r.out.trim());
   }
 
+  async applyPaneLayout(id, window, layout) {
+    if (!isTmuxId(id)) throw new Error('not a tmux terminal: ' + id);
+    const r = await this.control.run(remote.selectPaneLayoutCommand(await this.clientTty(id), window, layout));
+    if (/^WA_WINDOW_CHANGED$/m.test(r.out)) throw new Error('선택한 창이 바뀌었습니다. 다시 골라 주세요');
+    if (/^WA_SINGLE_PANE$/m.test(r.out)) throw new Error('나눈 화면이 없습니다');
+    if (r.code !== 0) throw new Error('분할 배치를 바꾸지 못했습니다: ' + r.out.trim());
+  }
+
+  // The phone's AI 칸 추가: Claude, Codex or a shell in a new pane of window session:window (remote.agentPaneScript),
+  // with the account's config folder configDir (empty: the default). Resolves the new pane's id ('%31').
+  async addAgentPane(session, window, kind, configDir) {
+    const r = await this.control.run(remote.agentPaneScript(session, window, kind, configDir));
+    if (/WA_ERR=gone/.test(r.out)) throw new Error('창이 닫혔습니다');
+    if (/WA_ERR=full/.test(r.out)) throw new Error(`한 창에는 칸을 ${remote.MAX_PANES}개까지 둘 수 있습니다`);
+    if (/WA_ERR=small/.test(r.out)) throw new Error('창이 너무 작아 더 나눌 수 없습니다');
+    const m = /WA_PANE=(%\d+)/.exec(r.out);
+    if (!m) throw new Error('칸을 만들지 못했습니다: ' + r.out.trim().slice(0, 200));
+    this.readAgentsSoon();
+    await this.refresh();
+    return m[1];
+  }
+
+  // Clears the input box of the agent in pane `pane` of the window terminal `id` shows (renderer.js setupPromptSelect,
+  // lib/remote.js clearInputCommand) -> true when sent, false when tmux held the keys back (not the active pane any more,
+  // synchronised, copy mode).
+  async clearInput(id = 'tmux', pane, n) {
+    if (!isTmuxId(id)) throw new Error('not a tmux terminal: ' + id);
+    const r = await this.control.run(remote.clearInputCommand(pane, n));
+    if (/^WA_SENT$/m.test(r.out)) return true;
+    if (/^WA_HELD$/m.test(r.out)) return false;
+    throw new Error('send-keys failed: ' + r.out.trim().slice(0, 200));
+  }
+
+  async replaceInput(id, pane, n, text) {
+    if (!isTmuxId(id)) throw new Error('not a tmux terminal');
+    const buffer = 'wa-refine-' + require('crypto').randomBytes(8).toString('hex');
+    const command = remote.replaceInputCommand(await this.clientTty(id), pane, n, text, buffer);
+    const r = await this.control.run(command);
+    if (r.code === 0 && /^WA_SENT$/m.test(r.out)) return true;
+    if (r.code === 0 && /^WA_HELD$/m.test(r.out)) return false;
+    throw new Error('터미널에 다듬은 질문을 넣지 못했습니다.');
+  }
+
+  async agentModelList(id, pane, kind, effortOnly = false) {
+    if (!isTmuxId(id)) throw new Error('not a tmux terminal');
+    const { session, window } = this.client(id);
+    const find = () => this.agents.get(session + '\t' + window)?.find((a) =>
+      a.pane === pane && a.kind === kind && (a.provider === 'ai-flow') === effortOnly);
+    const agent = find();
+    if (!agent || (effortOnly ? !agent.model : !agent.folder)) return null;
+    const choice = { at: Date.now(), token: crypto.randomBytes(12).toString('hex'), session, window, pane, kind,
+      folder: agent.folder, login: agent.login, effortOnly };
+    this.agentModelChoices.set(id, choice);
+    const args = effortOnly ? { flowModel: agent.model } : { folder: agent.folder };
+    const r = await this.control.run(agentModels.command('catalog', await this.clientTty(id), pane, kind, args));
+    const list = r.code === 0 && agentModels.result(r.out);
+    const now = find();
+    if (this.agentModelChoices.get(id) !== choice) return null;
+    const c = this.client(id);
+    if (!list?.models.length || !now || now.folder !== choice.folder || now.login !== choice.login ||
+      c.session !== session || c.window !== window || (effortOnly && now.model !== args.flowModel)) {
+      this.agentModelChoices.delete(id);
+      return null;
+    }
+    const key = (v) => (v || '').toLowerCase().replace(/[^a-z0-9]/g, '').replace(/^claude/, '');
+    const label = require('../renderer/common').modelLabel(now.model || '');
+    const current = list.models.find((row) => row.id === now.model || key(row.label) === key(label));
+    Object.assign(choice, list, { current: current?.id || null, activeModel: now.model });
+    return { token: choice.token, models: list.models, current: choice.current, effort: now.effort || null };
+  }
+
+  async applyAgentModel(id, token, model, level, changeModel) {
+    if (!isTmuxId(id)) throw new Error('not a tmux terminal');
+    const choice = this.agentModelChoices.get(id);
+    if (!choice?.models || choice.token !== token || Date.now() - choice.at > 120000) return false;
+    if (choice.effortOnly && (changeModel || choice.kind !== 'claude')) return false;
+    const c = this.client(id);
+    if (c.session !== choice.session || c.window !== choice.window) return false;
+    const agent = this.agents.get(c.session + '\t' + c.window)?.find((a) =>
+      a.pane === choice.pane && a.kind === choice.kind && (a.provider === 'ai-flow') === choice.effortOnly);
+    if (!agent || agent.folder !== choice.folder || agent.login !== choice.login || (!changeModel && agent.model !== choice.activeModel)) return false;
+    const row = choice.models.find((m) => m.id === model);
+    if (!row || (level != null && !row.levels.includes(level)) ||
+      (!changeModel && (!level || choice.current !== row.id)) || (level && changeModel && choice.kind === 'claude')) return false;
+    this.agentModelChoices.delete(id);
+    const args = { stamp: choice.stamp, model: changeModel ? row.id : null, label: row.label, level };
+    if (choice.effortOnly) args.flowModel = choice.activeModel;
+    const r = await this.control.run(agentModels.command('apply', await this.clientTty(id), choice.pane, choice.kind, args));
+    const applied = r.code === 0 && agentModels.result(r.out)?.applied === true;
+    if (applied) { this.readAgentsSoon(); this.refresh().catch(() => {}); }
+    return applied;
+  }
+
   // Closes pane `pane` if terminal `id` still shows it and its window keeps another pane.
   async killPane(id = 'tmux', pane) {
     const now = await this.paneInfo(id);
@@ -559,6 +846,47 @@ class Hub extends EventEmitter {
     const r = await this.control.run(remote.killPaneCommand(pane));
     if (/WA_LAST/.test(r.out)) throw new Error('나눈 화면이 없습니다');
     if (r.code !== 0) throw new Error('kill-pane failed: ' + r.out.trim());
+  }
+
+  // 210k 넘은 세션 (renderer): the Claude agent of pane `pane` in window `session`:`window`, or an error the page shows.
+  claudeAgent(session, window, pane) {
+    if (!/^%\d+$/.test(String(pane))) throw new Error('pane id must look like %12');
+    const a = (this.agents.get(`${session}\t${window}`) || []).find((x) => x.pane === pane && x.kind === 'claude');
+    if (!a) throw new Error('그 Claude 창이 없습니다. 목록을 다시 확인해 주세요');
+    return a;
+  }
+
+  // compact 처리하기: types /compact into that Claude (compact.sendScript: only while Claude runs there and the pane
+  // is not in copy mode), as automatic /compact does only at an idle prompt, read fresh (compact.contextScript): not
+  // while it answers (the line would queue behind the turn) nor at a permission or question prompt (its Enter would
+  // answer it); once a minute per conversation at most. -> 'sent' | 'busy' | 'waiting' | 'recent' | 'skipped'
+  async compactPane(session, window, pane) {
+    const a = this.claudeAgent(session, window, pane);
+    const key = (a.context && a.context.sessionId) || pane;
+    if (Date.now() - (this.compacted.get(key) || 0) < MANUAL_COMPACT_MS) return 'recent';
+    const row = compact.parse((await this.control.run(compact.contextScript({ session, window }), 20000)).out).find((x) => x.pane === pane);
+    if (!row) return 'skipped';
+    if (row.status === 'busy') return 'busy';
+    if (row.status != null && row.status !== 'idle') return 'waiting';
+    const r = await this.control.run(compact.sendScript(pane), 15000);
+    if (!/WA_SENT/.test(r.out)) return 'skipped';
+    this.compacted.set(key, Date.now());
+    this.answered(session, window, pane);
+    this.readAgentsSoon();
+    return 'sent';
+  }
+
+  // 세션 끝내기: ends that Claude by closing its pane, or its window when the pane is the window's only one.
+  // -> 'pane' | 'window'
+  async endClaude(session, window, pane) {
+    this.claudeAgent(session, window, pane);
+    const r = await this.control.run(remote.endPaneScript(pane), 15000);
+    const m = /WA_ENDED=(pane|window)/.exec(r.out);
+    if (/WA_ERR=(missing|notclaude)/.test(r.out)) throw new Error('그 화면에서 Claude가 이미 끝났습니다. 목록을 다시 확인해 주세요');
+    if (!m) throw new Error('창을 닫지 못했습니다: ' + (r.out.trim() || r.code));
+    this.readAgentsSoon();
+    await this.refresh().catch(() => {});
+    return m[1];
   }
 
   // Makes `pane` the active pane of window `session`:`window`: only a pane the window's agents list (lib/agents.js).
@@ -591,19 +919,90 @@ class Hub extends EventEmitter {
   // and shows it in terminal `id`. configDir: the account's config folder ('.claude-2'), empty for the
   // default. Resolves { session, window }.
   async startAgent(projectKey, kind, dir, id = 'tmux', configDir) {
+    const { pr, where } = this.agentLocation(projectKey, dir);
+    const r = await this.control.run(remote.agentWindowScript(pr.session, pr.main, where, kind, configDir));
+    if (/WA_ERR=gone/.test(r.out)) throw new Error(`작업 공간 ${pr.session}이(가) 이미 닫혔습니다`);
+    const m = /WA_WIN=(\d+)/.exec(r.out);
+    if (!m) throw new Error('new-window failed: ' + r.out.trim());
+    return this.showAgentWindow(pr.session, Number(m[1]), id);
+  }
+
+  agentLocation(projectKey, dir) {
     const pr = (this.tree || []).find((p) => p.key === projectKey);
     if (!pr) throw new Error('unknown project ' + projectKey);
     // A session with no project folder: the window opens in the session's start folder.
     const where = pr.main ? dir || pr.main : null;
     if (!pr.main && dir) throw new Error('unknown folder ' + dir);
     if (pr.main && where !== pr.main && !pr.worktrees.some((w) => w.dir === where)) throw new Error('unknown folder ' + where);
-    const r = await this.control.run(remote.agentWindowScript(pr.session, pr.main, where, kind, configDir));
-    if (/WA_ERR=gone/.test(r.out)) throw new Error(`작업 공간 ${pr.session}이(가) 이미 닫혔습니다`);
-    const m = /WA_WIN=(\d+)/.exec(r.out);
-    if (!m) throw new Error('new-window failed: ' + r.out.trim());
+    return { pr, where };
+  }
+
+  async showAgentWindow(session, window, id) {
     await this.refresh();
-    await this.selectWindow(pr.session, Number(m[1]), id);
-    return { session: pr.session, window: Number(m[1]) };
+    await this.selectWindow(session, window, id);
+    return { session, window };
+  }
+
+  async startAiFlowAgent(projectKey, kind, dir, id, connection, sessionToken, model, modelName) {
+    const { pr, where } = this.agentLocation(projectKey, dir);
+    return this.openAiFlowWindow(id, connection, sessionToken, {
+      session: pr.session, main: pr.main, directory: where, kind, model, modelName,
+    });
+  }
+
+  // 사용량's AI Flow card on a window at a plain shell: the agent starts in that window's active pane.
+  // -> { ok } or { ok: false, busy: '<command>' } (lib/ai-flow.js hereResult).
+  async runAiFlowHere(session, window, connection, sessionToken, kind, model, modelName) {
+    const flow = require('./ai-flow');
+    const L = this.launch(false);
+    const script = flow.launchScript({ session, here: window, kind, model, modelName, origin: connection.origin,
+      token: sessionToken, profile: flow.profileKey(connection) });
+    const out = await require('./registry').runVia({ file: L.file, args: [...L.args, 'sh'] }, script, 30000)
+      .catch(() => { throw new Error('작업 서버에서 AI Flow에 연결할 수 없습니다'); });
+    const r = flow.hereResult(out);
+    if (r.ok) this.readAgentsSoon();
+    return r;
+  }
+
+  async aiFlowModelSource(id, pane, kind) {
+    if (!isTmuxId(id)) throw new Error('not a tmux terminal');
+    const c = this.client(id);
+    const { session, window } = c;
+    const agent = this.agents.get(session + '\t' + window)?.find((a) => a.pane === pane && a.kind === kind && a.provider === 'ai-flow');
+    if (!agent) throw new Error('선택한 AI Flow 작업 창을 다시 확인해 주세요');
+    const tty = await this.clientTty(id);
+    return { session, window, pane, tty };
+  }
+
+  async openAiFlowWindow(id, connection, sessionToken, options) {
+    const flow = require('./ai-flow');
+    const L = this.launch(false);
+    const script = flow.launchScript({ ...options, origin: connection.origin, token: sessionToken, profile: flow.profileKey(connection) });
+    const out = await require('./registry').runVia({ file: L.file, args: [...L.args, 'sh'] }, script, 25000)
+      .catch(() => { throw new Error('작업 서버에서 AI Flow에 연결할 수 없습니다'); });
+    const window = flow.windowIndex(out);
+    this.readAgentsSoon();
+    // id null: no terminal shows it (the phone's 새 대화 on the work server's mobile runtime).
+    if (id == null) {
+      await this.refresh();
+      return { session: options.session, window };
+    }
+    return this.showAgentWindow(options.session, window, id);
+  }
+
+  // The phone's AI 칸 추가 on AI Flow: the agent in a new pane split from the active one of session:window
+  // (lib/ai-flow.js launchScript split). Resolves the new pane's id ('%31').
+  async addAiFlowPane(session, window, connection, sessionToken, kind, model, modelName) {
+    const flow = require('./ai-flow');
+    const L = this.launch(false);
+    const script = flow.launchScript({ session, split: window, kind, model, modelName, origin: connection.origin,
+      token: sessionToken, profile: flow.profileKey(connection) });
+    const out = await require('./registry').runVia({ file: L.file, args: [...L.args, 'sh'] }, script, 25000)
+      .catch(() => { throw new Error('작업 서버에서 AI Flow에 연결할 수 없습니다'); });
+    const pane = flow.paneOf(out);
+    this.readAgentsSoon();
+    await this.refresh();
+    return pane;
   }
 
   // 프로젝트 추가: a new folder ~/project/<name> with a tmux session of the same name, shown in terminal
@@ -804,7 +1203,14 @@ class Hub extends EventEmitter {
   // it still works (shell, busy, ...) or no read after the Stop came yet (at most STOP_HOLD_MS, and only while
   // the reads work); 'drop' once it went busy after the Stop (a new turn: it ends with a Stop of its own).
   stopState(e, w) {
-    if (e.event !== 'stop' || e.app !== 'Claude') return 'show';
+    if (e.event !== 'stop') return 'show';
+    if (e.app === 'Codex') {
+      const codexes = (w.agents || []).filter((a) => a.kind === 'codex');
+      const pane = e.pane || (codexes.length === 1 ? codexes[0].pane : null);
+      const activity = pane && this.codexActivity.get(pane);
+      return activity?.status === 'busy' && activity.at > e.at ? 'drop' : 'show';
+    }
+    if (e.app !== 'Claude') return 'show';
     const panes = awaiting.agentPanes(w);
     const pane = e.pane || (panes.length === 1 ? panes[0] : null);
     const a = pane && (w.agents || []).find((x) => x.pane === pane && x.kind === 'claude');
@@ -890,6 +1296,7 @@ class Hub extends EventEmitter {
   // Ends one terminal on purpose (its window or cell closed): no reconnect. Another cell's client takes its
   // grouped sessions along: tmux would remove them once the client is gone, this does not wait for that.
   kill(id) {
+    this.agentModelChoices.delete(id);
     const t = this.terms.get(id);
     if (t) {
       this.terms.delete(id);
@@ -911,6 +1318,7 @@ class Hub extends EventEmitter {
 
   close() {
     this.closed = true;
+    clearTimeout(this.pollTimer);
     for (const t of this.timers) clearTimeout(t);
     this.timers.clear();
     if (this.notifyProc) {

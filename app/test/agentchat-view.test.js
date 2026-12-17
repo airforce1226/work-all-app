@@ -3,6 +3,17 @@ const test = require('node:test');
 const assert = require('node:assert');
 const C = require('../renderer/agentchat');
 
+test('command completion keeps the agent syntax and an existing task draft', () => {
+  assert.strictEqual(C.commandQuery('/sec', 'claude'), 'sec');
+  assert.strictEqual(C.commandQuery('/secure analyze', 'claude'), null);
+  assert.strictEqual(C.commandQuery('/home/project', 'claude'), null);
+  assert.strictEqual(C.commandQuery('$review', 'claude'), null);
+  assert.strictEqual(C.commandQuery('$review', 'codex'), 'review');
+  assert.strictEqual(C.commandDraft('/secure', '/sec', 'claude'), '/secure ');
+  assert.strictEqual(C.commandDraft('/secure', '/secure analyze', 'claude'), '/secure analyze');
+  assert.strictEqual(C.commandDraft('$review', '변경 사항 검토', 'codex'), '$review 변경 사항 검토');
+});
+
 test('display events build the log; the session id is kept per agent', () => {
   const conv = C.empty();
   assert.strictEqual(C.apply(conv, 'claude', { type: 'session', id: '7e6b9375-f0af-4825-aba3-6dc80ac1d02b' }), null);

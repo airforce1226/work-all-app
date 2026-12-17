@@ -1,0 +1,10 @@
+[Unit]
+Description=Work-All shared Claude login: new accounts get it within two minutes
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=2min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

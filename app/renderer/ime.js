@@ -18,8 +18,9 @@
 //   syllable just typed, where it was expected (echoAhead), counts at once.
 //   While composing, every placement of xterm's is put back at once (a MutationObserver runs before the browser
 //   paints, so a misplaced frame never shows).
-// No cursor drawn at rest (a full-screen program hides it): the preview follows the drawn cursor if there is
-// one, else xterm's placement. Scrolled back (no cursor on screen): xterm's placement, as before.
+// AI Flow Claude can leave its hardware cursor hidden at the input position. tmux can then leave the client's
+// cursor on its status bar. Read the pane's cursor from tmux for this case, with a cached starting position.
+// Other programs with a hidden cursor and scrolled-back terminals use xterm's placement.
 // Typing in the middle of a line (after Left): the preview shows the composed text in the cursor's colours, then
 // the pane row's text after the caret (paneTail: up to a tmux pane border or a gap) on the terminal background,
 // so that text looks pushed right instead of hidden under the preview. The textarea keeps the composed text's
@@ -31,7 +32,7 @@
 // from the preview; with no echo where expected for 1 s (the program drew it elsewhere, or nothing) it goes too
 // and the pause rules above take over.
 // Idle cost: a DOM read each time output pauses (50 ms, and again at 300 ms); nothing per render.
-function setupIme(term, el) {
+function setupIme(term, el, trackHiddenCursor = () => false, readHiddenCursor = null) {
   let composing = false;
   let text = ''; // what is being composed
   let textWidth = 0; // its width in px, for the textarea
@@ -46,31 +47,59 @@ function setupIme(term, el) {
   let answer = false; // a key (not composing) was pressed since the last pause: what follows is its answer
   let drawn = true; // the last output parsed has been rendered: the drawn cursor shows the parser's
   let deferred = null; // a pause that came before its output was drawn: settled on the next render
+  let hidden = null; // the active pane's logical cursor, in terminal cells
+  let hiddenSource = null; // identity of the window and pane whose cursor was read
+  let composition = 0;
+  let reading = false;
+  let readAgain = false;
   const view = el.querySelector('.composition-view');
   const screen = () => el.querySelector('.xterm-screen');
   const live = () => { const b = term.buffer.active; return b.viewportY === b.baseY; };
   const parser = () => { const b = term.buffer.active; return { x: b.cursorX, y: b.cursorY }; };
+  const readLogical = () => {
+    const source = readHiddenCursor ? trackHiddenCursor() || null : null;
+    if (source !== hiddenSource) {
+      hiddenSource = source;
+      hidden = rest = null;
+      pending = undefined;
+      echo = [];
+    }
+    return !!source;
+  };
+  const cursor = () => readLogical() ? hidden : parser();
   const cellWidth = () => (term.cols ? (screen()?.getBoundingClientRect().width || 0) / term.cols : 0);
-  const drawnCursor = () => {
+  const cursorBox = (cur, allowHidden = true) => {
     const c = el.querySelector('.xterm-rows .xterm-cursor');
-    const at = compositionAt(c?.getBoundingClientRect(), screen()?.getBoundingClientRect());
-    return at ? { at, row: Array.prototype.indexOf.call(c.parentElement.parentElement.children, c.parentElement) } : null;
+    const bounds = screen()?.getBoundingClientRect();
+    const at = compositionAt(c?.getBoundingClientRect(), bounds);
+    const parsed = readLogical() ? parser() : cur;
+    if (at && parsed.x === cur.x && parsed.y === cur.y) {
+      const row = Array.prototype.indexOf.call(c.parentElement.parentElement.children, c.parentElement);
+      if (row === cur.y || !readLogical()) return { at, row };
+    }
+    if (!allowHidden || !trackHiddenCursor() || !bounds?.width || !term.cols) return null;
+    const row = el.querySelector('.xterm-rows')?.children[cur.y]?.getBoundingClientRect();
+    if (!row?.height) return null;
+    const left = Math.min(cur.x, term.cols - 1) * bounds.width / term.cols;
+    return { at: { left: Math.round(left), top: Math.round(row.top - bounds.top), height: Math.round(row.height) }, row: cur.y };
   };
   // While composing, with the output drawn: the echo of a syllable just sent moved the cursor where it was
   // expected (the new rest, now rather than once output settles), or the cursor is on the rest cell (its box
   // is read again: a font size change moves it).
   // The cursor shown somewhere else while an echo is awaited: the program put the text elsewhere (its input box
   // wraps before the pane's edge, say), so the text shown ahead goes at once, or it would show twice, and the
-  // next pause takes the new place as a key's answer. Only a drawn cursor counts: mid-update tmux hides it.
+  // next pause takes the new place as a key's answer. Only a drawn cursor can signal this off-row echo:
+  // tmux also hides the cursor mid-update, and cursorBox falls back to the parser cell for AI Flow Claude.
   const refresh = () => {
     if (!drawn) return;
-    const cur = parser();
+    const cur = cursor();
+    if (!cur) return;
     const i = echoAt(echo, cur);
     if (i < 0 && !(rest && rest.x === cur.x && rest.y === cur.y)) {
-      if (echo.length && restPlace(cur, drawnCursor())) { echo = []; committing = ''; answer = true; expiry(); fill(); }
+      if (echo.length && restPlace(cur, cursorBox(cur, false))) { echo = []; committing = ''; answer = true; expiry(); fill(); }
       return;
     }
-    const r = restPlace(cur, drawnCursor());
+    const r = restPlace(cur, cursorBox(cur));
     if (!r) return;
     const moved = !rest || r.x !== rest.x || r.y !== rest.y || r.at.left !== rest.at.left || r.at.top !== rest.at.top;
     rest = r;
@@ -80,7 +109,9 @@ function setupIme(term, el) {
   const place = () => {
     if (!composing || !live()) return;
     refresh();
-    const at = rest ? rest.at : drawnCursor()?.at;
+    const cur = cursor();
+    const at = rest ? rest.at : cur ? cursorBox(cur)?.at : null;
+    view.classList.toggle('ime-awaiting-cursor', !at && readLogical());
     if (!at) return;
     for (const [x, left] of [[view, at.left], [term.textarea, at.left + (rest ? aheadWidth : 0)]]) {
       if (x.style.left !== left + 'px') x.style.left = left + 'px';
@@ -149,14 +180,32 @@ function setupIme(term, el) {
     if (!live()) return;
     if (!drawn) { deferred = { sure: sure || (deferred ? deferred.sure : false) }; return; }
     deferred = null;
-    const r = restUpdate(rest, pending, restPlace(cur || parser(), drawnCursor()), sure);
+    const cell = readLogical() ? hidden : cur || parser();
+    const r = restUpdate(rest, pending, restPlace(cell, cell ? cursorBox(cell) : null), sure);
     rest = r.rest;
     pending = r.pending;
     echo = rest ? echo.filter((e) => e.y === rest.y && e.x > rest.x) : [];
     if (composing) { fill(); place(); }
   };
+  const requestHidden = () => {
+    if (!composing || !live() || !readLogical()) return;
+    if (reading) { readAgain = true; return; }
+    reading = true;
+    const started = composition;
+    const source = hiddenSource;
+    Promise.resolve().then(() => readHiddenCursor(true)).then((cell) => {
+      if (started !== composition || !composing || !live() || !readLogical() || hiddenSource !== source) return;
+      hidden = cell;
+      settle(null, true);
+    }).catch(() => {}).finally(() => {
+      reading = false;
+      if (!readAgain) return;
+      readAgain = false;
+      requestHidden();
+    });
+  };
   const read = () => (live() ? parser() : null);
-  const quick = cursorRest(read, () => { const sure = answer; answer = false; settle(quick.at(), sure); });
+  const quick = cursorRest(read, () => { const sure = answer; answer = false; settle(quick.at(), sure); requestHidden(); });
   const slow = cursorRest(read, () => settle(slow.at(), true), 300);
   term.onWriteParsed(() => { drawn = false; deferred = null; quick.wrote(); slow.wrote(); }); // newer output: a deferred pause is stale
   term.onRender(() => {
@@ -193,7 +242,7 @@ function setupIme(term, el) {
     answer = true;
   }, true);
   // Another size: cells move, so the place is read again at the next pause.
-  term.onResize(() => { rest = null; pending = undefined; echo = []; expiry(); });
+  term.onResize(() => { rest = null; hidden = null; pending = undefined; echo = []; composition++; expiry(); requestHidden(); });
   term.textarea.addEventListener('compositionstart', () => {
     composing = true;
     text = '';
@@ -201,11 +250,23 @@ function setupIme(term, el) {
     aheadWidth = 0;
     watch.observe(view, { attributes: true, attributeFilter: ['style'] });
     watch.observe(term.textarea, { attributes: true, attributeFilter: ['style'] });
+    if (readLogical()) {
+      hidden = readHiddenCursor(false);
+      settle(null, true);
+      requestHidden();
+    }
     place();
   });
   // After xterm's own listener, which put the composed text in the view as plain text.
   term.textarea.addEventListener('compositionupdate', (e) => { text = e.data || ''; fill(); place(); });
-  const end = () => { composing = false; watch.disconnect(); view.style.width = ''; };
+  const end = () => {
+    composing = false;
+    composition++;
+    readAgain = false;
+    watch.disconnect();
+    view.classList.remove('ime-awaiting-cursor');
+    view.style.width = '';
+  };
   // The syllable committed counts at once: the next composition starts in the same task, before xterm sends it.
   term.textarea.addEventListener('compositionend', (e) => {
     end();

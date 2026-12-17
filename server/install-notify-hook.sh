@@ -1,6 +1,12 @@
 #!/bin/bash
 # install-notify-hook.sh - run ON THE WORK HOST as the account that runs Claude Code:
 #   bash server/install-notify-hook.sh
+#   bash server/install-notify-hook.sh --codex-fallback [.codex-2]
+#   bash server/install-notify-hook.sh --no-codex-fallback
+# Fallback is opt-in for this Linux account. The target is ~/.codex unless another Codex folder is chosen.
+# StopFailure opens Codex in tmux when the main Claude session has a confirmed subscription quota failure.
+# work-all's 설정 > Codex 이어가기 runs these two for the connected account; it looks for --codex-fallback in
+# this file (and codex_fallback.py next to it) to know the installer can do it.
 # Copies toast-log.py (next to this script) to ~/.claude/hooks/ and registers it in
 #   ~/.claude/settings.json  (Claude Code: Stop, Notification)
 #   ~/.codex/hooks.json      (Codex: Stop, PermissionRequest; only when ~/.codex exists)
@@ -44,12 +50,34 @@
 # Safe to run again: an existing entry is left alone and unrelated hooks and keys are kept.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
+fallback=
+case "${1:-}" in
+  '') ;;
+  --codex-fallback)
+    [ "$#" -le 2 ] || exit 2
+    fallback=${2:-.codex}
+    [[ "$fallback" =~ ^\.codex(-[A-Za-z0-9._-]{1,64})?$ ]] || {
+      echo "Choose a Codex folder name under your home, such as .codex or .codex-2." >&2
+      exit 2
+    }
+    [ -f "$here/codex_fallback.py" ] || { echo "codex_fallback.py not found next to $0" >&2; exit 1; }
+    ;;
+  --no-codex-fallback)
+    [ "$#" -eq 1 ] || exit 2
+    fallback=off
+    ;;
+  *) echo "usage: $0 [--codex-fallback [.codex-2] | --no-codex-fallback]" >&2; exit 2 ;;
+esac
+[ -z "$fallback" ] || [ -z "${WA_HOOK_ONLY_DEFAULTS:-}" ] || exit 2
 command -v python3 >/dev/null 2>&1 || { echo "python3 is required" >&2; exit 1; }
 if [ -z "${WA_HOOK_ONLY_DEFAULTS:-}" ]; then
   src="$here/toast-log.py"
   [ -f "$src" ] || { echo "toast-log.py not found next to $0" >&2; exit 1; }
   mkdir -p "$HOME/.claude/hooks"
   cp "$src" "$HOME/.claude/hooks/toast-log.py"
+  if [ -f "$here/codex_fallback.py" ]; then
+    cp "$here/codex_fallback.py" "$HOME/.claude/hooks/codex_fallback.py"
+  fi
   # An installer published before statusline.py existed has no copy of it: the hooks still go in.
   if [ -f "$here/statusline.py" ]; then cp "$here/statusline.py" "$HOME/.claude/hooks/statusline.py"
   else echo "statusline.py not found next to $0: no status line" >&2; fi
@@ -58,7 +86,7 @@ fi
 if [ -f "$here/share-claude.py" ] && { [ -z "${WA_HOOK_ONLY_DEFAULTS:-}" ] || [ -n "${WA_HOOK_SHARE:-}" ]; }; then
   mkdir -p "$HOME/.claude/hooks" && cp "$here/share-claude.py" "$HOME/.claude/hooks/share-claude.py"
 fi
-WA_HOOK_HERE="$here" python3 - <<'PY'
+WA_HOOK_HERE="$here" WA_HOOK_CODEX_FALLBACK="$fallback" python3 - <<'PY'
 import glob, json, os, shlex, shutil, stat, subprocess, tempfile, time
 
 only = bool(os.environ.get("WA_HOOK_ONLY_DEFAULTS"))
@@ -92,7 +120,7 @@ def write_text(path, text):
             pass
         raise
 
-def register(path, events, command, label, needle="toast-log.py"):
+def register(path, events, command, label, needle="toast-log.py", matcher=None):
     s = {}
     if os.path.exists(path):
         with open(path, encoding="utf-8") as f:
@@ -104,7 +132,12 @@ def register(path, events, command, label, needle="toast-log.py"):
         if any(needle in x.get("command", "") for g in groups for x in g.get("hooks", [])):
             print(f"{label} {ev}: already registered")
             continue
-        groups.append({"hooks": [{"type": "command", "command": command, "timeout": 5}]})
+        hook = {"type": "command", "command": command, "timeout": 5}
+        group = {"hooks": [hook]}
+        if matcher is not None:
+            group["matcher"] = matcher
+            hook.update({"async": True, "timeout": 60})
+        groups.append(group)
         print(f"{label} {ev}: registered")
     write_json(path, s)
 
@@ -255,6 +288,16 @@ if want_rules == "codex":
 no_share = bool(os.environ.get("WA_HOOK_NO_SHARE"))
 share_py = os.path.expanduser("~/.claude/hooks/share-claude.py")
 default_claude = os.path.expanduser("~/.claude")
+fallback = os.environ["WA_HOOK_CODEX_FALLBACK"]
+fallback_config = os.path.join(default_claude, "wa-codex-fallback")
+fallback_hook = os.path.isfile(os.path.join(default_claude, "hooks", "codex_fallback.py"))
+if fallback == "off" and os.path.exists(fallback_config):
+    os.unlink(fallback_config)
+want_fallback = fallback_hook and (fallback.startswith(".codex") or os.path.isfile(fallback_config))
+
+def register_fallback(path, label):
+    register(path, ("StopFailure",), script, label, matcher="rate_limit")
+
 def share(names):
     if not os.path.isfile(share_py):
         print("share-claude.py not installed: folders not shared")
@@ -272,6 +315,8 @@ if is_other and os.path.dirname(os.path.realpath(claude)) == os.path.realpath(os
     part("Claude share", share, [os.path.basename(claude)])
 if not only:
     register(os.path.join(claude, "settings.json"), ("Stop", "Notification"), script, "Claude")
+    if want_fallback:
+        register_fallback(os.path.join(claude, "settings.json"), "Claude")
 part("Claude settings", defaults, os.path.join(claude, "settings.json"))
 if want_rules == "claude":
     part("Claude rules", rules, os.path.join(claude, "CLAUDE.md"), "claude", "Claude")
@@ -288,11 +333,20 @@ if not only and not os.environ.get("CLAUDE_CONFIG_DIR") and not os.environ.get("
         except Exception as e:
             print(f"~/{os.path.basename(d)}: not shared ({type(e).__name__})")
         try:
-            defaults(os.path.join(d, "settings.json"), "~/" + os.path.basename(d))
+            path = os.path.join(d, "settings.json")
+            label = "~/" + os.path.basename(d)
+            defaults(path, label)
+            if want_fallback and os.path.realpath(path) != os.path.realpath(os.path.join(claude, "settings.json")):
+                register_fallback(path, label)
         except Exception as e:  # one broken folder does not stop the others; its file is left as it was
             print(f"~/{os.path.basename(d)}: settings.json not changed ({type(e).__name__})")
 if not only and os.path.isdir(codex):
     register(os.path.join(codex, "hooks.json"), ("Stop", "PermissionRequest"), script + " codex", "Codex")
+if fallback.startswith(".codex"):
+    write_text(fallback_config, fallback + "\n")
+    print("Claude → Codex automatic handoff: enabled (" + fallback + ")")
+elif fallback == "off":
+    print("Claude → Codex automatic handoff: disabled")
 if failed:
     raise SystemExit(1)
 PY

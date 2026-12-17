@@ -87,19 +87,13 @@ test('a winget run that left no tailscale.exe: what to say and whether to open t
   assert.strictEqual(T.installFailure({ code: null }).reason.includes('시간 초과'), true); // killed without our timer: still told as such
 });
 
-test('certDomain: this PC\'s name when the tailnet has HTTPS certificates on, else null', () => {
-  const j = { Self: { DNSName: 'my-pc.tail1234.ts.net.' }, CertDomains: ['other.tail1234.ts.net', 'my-pc.tail1234.ts.net'] };
-  assert.strictEqual(T.certDomain(JSON.stringify(j)), 'my-pc.tail1234.ts.net');
-  assert.strictEqual(T.certDomain(JSON.stringify({ ...j, Self: {} })), 'other.tail1234.ts.net');
-  for (const t of [JSON.stringify({ Self: j.Self, CertDomains: null }), JSON.stringify({ Self: j.Self }), JSON.stringify({ CertDomains: ['bad name;x'] }), 'not json', '']) {
-    assert.strictEqual(T.certDomain(t), null, t);
-  }
-});
-
-test('certFailure: certificates off, no permission, or anything else', () => {
-  assert.strictEqual(T.certFailure('500 Internal Server Error: your Tailscale account does not support getting TLS certs'), 'nohttps');
-  assert.strictEqual(T.certFailure('invalid domain "x"; must be one of ["a.ts.net"]'), 'nohttps');
-  assert.strictEqual(T.certFailure('Access denied: cert access denied'), 'denied');
-  assert.strictEqual(T.certFailure('context deadline exceeded'), 'failed');
-  assert.match(T.HTTPS_ADMIN_URL, /^https:\/\/login\.tailscale\.com\/admin\/dns$/);
+test('outdated: older than MIN_VERSION (a security bulletin fix) says so; unknown text says nothing', () => {
+  const T = require('../lib/tailscale');
+  assert.strictEqual(T.outdated('1.76.6'), true);
+  assert.strictEqual(T.outdated('1.104.1'), true);
+  assert.strictEqual(T.outdated('1.104.2'), false);
+  assert.strictEqual(T.outdated('1.106.0\n  tailscale commit: abc'), false);
+  assert.strictEqual(T.outdated('2.0.0'), false);
+  assert.strictEqual(T.outdated(null), false);
+  assert.strictEqual(T.outdated('dev'), false);
 });

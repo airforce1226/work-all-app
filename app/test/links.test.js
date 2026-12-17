@@ -212,7 +212,7 @@ const paths = (text, prefixes = PFX) => findAreaPaths(text, prefixes).map((p) =>
 
 test('a file path in an area folder is found, Korean names and punctuation inside the name included', () => {
   assert.deepStrictEqual(paths('  - ~/outbox/sso-ldap-보안조치-완료보고서-20261205.docx'), ['~/outbox/sso-ldap-보안조치-완료보고서-20261205.docx']);
-  assert.deepStrictEqual(paths('see /home/u/inbox/a (1).md'), ['/home/u/inbox/a']);
+  assert.deepStrictEqual(paths('see /home/u/inbox/a (1).md'), ['/home/u/inbox/a (1).md']);
   assert.deepStrictEqual(paths('x /srv/share/보고서(최종).xlsx y'), ['/srv/share/보고서(최종).xlsx']);
   assert.deepStrictEqual(findAreaPaths('x ~/outbox/a.md y', PFX).map(({ start, end }) => [start, end]), [[2, 15]]);
 });
@@ -224,6 +224,23 @@ test('trailing punctuation, unbalanced brackets and CJK punctuation are not part
   assert.deepStrictEqual(paths('「~/outbox/보고서.docx」에 있습니다'), ['~/outbox/보고서.docx']);
   assert.deepStrictEqual(paths('`~/outbox/a.md` and "~/outbox/b.md" and \'~/outbox/c.md\''), ['~/outbox/a.md', '~/outbox/b.md', '~/outbox/c.md']);
   assert.deepStrictEqual(paths('~/outbox/a.md: 만들었습니다'), ['~/outbox/a.md']);
+});
+
+test('a name with spaces goes on over single spaces up to a word with a file extension', () => {
+  const found = (text) => findAreaPaths(text, PFX).map((p) => [p.url, p.cuts]);
+  assert.deepStrictEqual(found('~/outbox/aps-ai-AI-Flow-시연교육자료-20261209 v3.0.pptx 과 같은 파일'),
+    [['~/outbox/aps-ai-AI-Flow-시연교육자료-20261209 v3.0.pptx', ['~/outbox/aps-ai-AI-Flow-시연교육자료-20261209']]]);
+  assert.deepStrictEqual(found('~/outbox/report v1.2 final.docx.'), [['~/outbox/report v1.2 final.docx', ['~/outbox/report v1.2', '~/outbox/report']]]);
+  assert.deepStrictEqual(found('~/outbox/보고서 초안.docx 를 확인'), [['~/outbox/보고서 초안.docx', ['~/outbox/보고서']]]);
+  // a name that already has an extension, no extension within reach, two spaces or a deeper path: the first word only
+  assert.deepStrictEqual(paths('~/outbox/a.md 파일 b.md'), ['~/outbox/a.md']);
+  assert.deepStrictEqual(paths('~/outbox/folder name here and more ok'), ['~/outbox/folder']);
+  assert.deepStrictEqual(paths('~/outbox/x  y.md'), ['~/outbox/x']);
+  assert.deepStrictEqual(paths('~/outbox/a b/c.md'), ['~/outbox/a']);
+  assert.deepStrictEqual(paths('~/outbox/data. See README.md'), ['~/outbox/data']);
+  // the receiver gets the cuts, longest first, after the whole name
+  const l = findLinks(rows(['x ~/outbox/a b c.pptx y']), 40, 0, { prefixes: PFX });
+  assert.deepStrictEqual([l[0].url, l[0].alts], ['~/outbox/a b c.pptx', ['~/outbox/a b', '~/outbox/a']]);
 });
 
 test('paths outside the areas, nested ones, folders and look-alikes are ignored', () => {
@@ -245,4 +262,219 @@ test('a file path broken over tmux rows is joined, the range spans both rows', (
   assert.strictEqual(two[0].url, '~/outbox/aaaaaaabbbb.docx');
   assert.deepStrictEqual(two[0].range, { start: { x: 3, y: 1 }, end: { x: 9, y: 2 } });
   assert.deepStrictEqual(linksAround((i) => rows(['x ~/outbox/aaaaaaa', 'bbbb.docx ok'])[i] || null, 1, 18, kind).map((l) => l.url), ['~/outbox/aaaaaaabbbb.docx']);
+});
+
+// A Claude reply as xterm rows: { text, starts, end } per row, wide characters taking two cells, every row read to
+// the terminal's width (blank cells are spaces), as termRow gives them.
+const termRows = (lines, cols) => lines.map((line) => {
+  assert.ok([...line].reduce((w, ch) => w + (wide(ch) ? 2 : 1), 0) <= cols, `wider than the terminal: ${line}`);
+  let text = '';
+  const starts = [];
+  let x = 0;
+  for (const ch of line) { starts.push(x); text += ch; x += wide(ch) ? 2 : 1; }
+  while (x < cols) { starts.push(x); text += ' '; x++; }
+  return { text, starts, end: cols - 1, wrapped: false };
+});
+
+test("a long Korean file name Claude broke at the edge and indented goes on as one path", () => {
+  const kind = { prefixes: PFX };
+  const name = '~/outbox/보안취약점-히스토리-바이브코딩-파이프라인-메일초안-20261207.md';
+  // The first row ends with a wide character filling the last two columns (38-39 of 40).
+  const r1 = termRows(['⏺  저장: ~/outbox/보안취약점-히스토리-바', '  이브코딩-파이프라인-메일초안-20261207.', '  md', ''], 40);
+  assert.strictEqual(r1[0].starts[r1[0].text.trimEnd().length - 1], 38);
+  const got = findLinks(r1, 40, 0, kind);
+  assert.deepStrictEqual(got.map((l) => l.url), [name]);
+  assert.deepStrictEqual(got[0].range, { start: { x: 10, y: 1 }, end: { x: 4, y: 3 } }, 'from the path on row 1 to its end on row 3');
+  assert.deepStrictEqual(linksAround((i) => r1[i] || null, 1, 40, kind).map((l) => l.url), [name], 'from the second row too');
+  // A wide character that did not fit in the last column left it blank and starts the next row.
+  const r2 = termRows(['⏺   저장: ~/outbox/보안취약점-히스토리-', '  바이브코딩-파이프라인-메일초안-2026120', '  7.md'], 40);
+  assert.strictEqual(r2[0].starts[r2[0].text.trimEnd().length - 1], 38);
+  assert.deepStrictEqual(findLinks(r2, 40, 0, kind).map((l) => l.url), [name]);
+  // Broken right at the edge with a narrow character, the rest from column 0 or indented.
+  const r3 = termRows(['⏺ 파일: ~/outbox/report-2026-final-ver', '  sion-3.docx'], 38);
+  assert.deepStrictEqual(findLinks(r3, 38, 0, kind).map((l) => l.url), ['~/outbox/report-2026-final-version-3.docx']);
+});
+
+test('a file path is not joined with a row that does not continue it', () => {
+  const kind = { prefixes: PFX };
+  // The path ends short of the edge: the next indented row is text of its own.
+  assert.deepStrictEqual(findLinks(termRows(['⏺ 저장: ~/outbox/a.md', '  다음 줄'], 40), 40, 0, kind).map((l) => l.url), ['~/outbox/a.md']);
+  // At the edge, but the next row is a new item, a deeper indent or blank.
+  for (const next of ['  - 다음 항목', '  1. 다음', '  ⏺ 다음', '            멀리 들여씀', '']) {
+    const r = termRows(['⏺ 파일: ~/outbox/report-2026-final-ver', next], 38);
+    assert.deepStrictEqual(findLinks(r, 38, 0, kind).map((l) => l.url), ['~/outbox/report-2026-final-ver'], next);
+  }
+  // A wide character one short of the edge joins only when the next row starts with a wide character.
+  const r = termRows(['⏺   저장: ~/outbox/보안취약점-히스토리-', '  abc.md'], 40);
+  assert.deepStrictEqual(findLinks(r, 40, 0, kind).map((l) => l.url), ['~/outbox/보안취약점-히스토리-']);
+  // URLs keep their own rule: an indented continuation is not part of a URL.
+  const u = termRows(['⏺ 링크: https://example.com/aaaaaaaaaaaa', '  bbb'], 40);
+  assert.deepStrictEqual(findLinks(u, 40).map((l) => l.url), ['https://example.com/aaaaaaaaaaaa']);
+});
+
+test('a word at the edge does not hide an indented path on the next row, and a joined path carries its cuts', () => {
+  const kind = { prefixes: PFX };
+  // review: a plain word filling the row, then an indented path
+  const r1 = termRows(['abcdefghijklmnop', '  ~/outbox/x.md'], 16);
+  assert.deepStrictEqual(findLinks(r1, 16, 0, kind).map((l) => [l.url, l.range]), [['~/outbox/x.md', { start: { x: 3, y: 2 }, end: { x: 15, y: 2 } }]]);
+  // review: a complete path ending at the edge, then indented prose: the joined name plus the row-1 cut to try
+  const line = 'see ~/outbox/계획.md';
+  const cols = [...line].reduce((w, ch) => w + (wide(ch) ? 2 : 1), 0);
+  const got = findLinks(termRows([line, '  v2.0 notes'], cols), cols, 0, kind);
+  assert.deepStrictEqual(got.map((l) => [l.url, l.alts]), [['~/outbox/계획.mdv2.0', ['~/outbox/계획.md']]]);
+  // a path over three rows: cuts at both joins, longest first
+  const three = findLinks(termRows(['⏺  저장: ~/outbox/보안취약점-히스토리-바', '  이브코딩-파이프라인-메일초안-20261207.', '  md'], 40), 40, 0, kind);
+  assert.deepStrictEqual(three[0].alts, ['~/outbox/보안취약점-히스토리-바이브코딩-파이프라인-메일초안-20261207.', '~/outbox/보안취약점-히스토리-바']);
+  // a path on one row has no cuts
+  assert.strictEqual(findLinks(termRows(['⏺ ~/outbox/a.md'], 40), 40, 0, kind)[0].alts, undefined);
+});
+
+// One line (Ctrl+click copy): rows as cells like the '!' commands above.
+const { linesAt, setupLineCopy, setupBangLinks } = require('../renderer/links');
+const line = (lines, cols, y) => linesAt(screen(lines, cols), y).map(({ rows, joins, ...c }) => c); // eslint-disable-line no-unused-vars
+
+test('one line: a command Claude wrapped in a code block is copied as one line from any of its rows', () => {
+  const cmd = 'sudo iptables -w 10 -D DOCKER-USER -p tcp -m conntrack --ctorigdstport 8330 --ctdir ORIGINAL -m comment --comment aps-itsm-dev-8330 -j DROP';
+  const first = '  ' + cmd.slice(0, cmd.indexOf(' --comment'));
+  const cols = first.length + 3; // '--comment' does not fit in what is left, so Claude moved it down
+  const lines = [
+    '  sudo systemctl disable --now aps-itsm-dev-8330-block.service',
+    first,
+    '  --comment aps-itsm-dev-8330 -j DROP',
+    '  sudo systemctl daemon-reload',
+  ];
+  assert.deepStrictEqual(line(lines, cols, 1), [{ text: cmd, start: 2, end: first.length - 1 }]);
+  assert.deepStrictEqual(line(lines, cols, 2), [{ text: cmd, start: 2, end: lines[2].length - 1 }]);
+  assert.deepStrictEqual(line(lines, cols, 0).map((c) => c.text), ['sudo systemctl disable --now aps-itsm-dev-8330-block.service'], 'the short line above is its own');
+  assert.deepStrictEqual(line(lines, cols, 3).map((c) => c.text), ['sudo systemctl daemon-reload'], 'and so is the one after');
+  const got = linesAt(screen(lines, cols), 2)[0].rows;
+  assert.deepStrictEqual(got, [{ y: 1, a: 2, b: first.length - 1 }, { y: 2, a: 2, b: lines[2].length - 1 }], 'every row, for the marks');
+});
+
+test('one line: it starts after a list mark or the message mark, and a path broken at the edge joins with nothing', () => {
+  assert.deepStrictEqual(line(['  - 확인: docker port aps-itsm-gateway를', '    실행합니다', '  - 다음'], 44, 1).map((c) => c.text), ['확인: docker port aps-itsm-gateway를 실행합니다']);
+  assert.deepStrictEqual(line(['⏺ 아래 경로의 파일을 확인해 주세요. 그 다음', '  진행합니다.'], 46, 0).map((c) => c.text), ['아래 경로의 파일을 확인해 주세요. 그 다음 진행합니다.']);
+  const broken = ['  cat /tmp/claude-1002/aaaa/bbbb/cccc/ddddd/', '  eeee/ci-int-check.sh'];
+  assert.deepStrictEqual(line(broken, broken[0].length, 1).map((c) => c.text), ['cat /tmp/claude-1002/aaaa/bbbb/cccc/ddddd/eeee/ci-int-check.sh']);
+});
+
+test('one line: a row that would have fitted on the row before, a blank row, a new item or another indent starts a line', () => {
+  const cols = 50;
+  assert.deepStrictEqual(line(['  아래 명령을 실행해 주세요:', '  sudo systemctl daemon-reload'], cols, 1).map((c) => c.text), ['sudo systemctl daemon-reload'], 'prose right above');
+  assert.deepStrictEqual(line(['  ' + 'x'.repeat(cols - 4), '', '  yyyy'], cols, 2).map((c) => c.text), ['yyyy'], 'a blank row between');
+  assert.deepStrictEqual(line(['  ' + 'x'.repeat(cols - 4), '  - yyyy'], cols, 1).map((c) => c.text), ['yyyy'], 'a list item');
+  assert.deepStrictEqual(line(['  ' + 'x'.repeat(cols - 4), '      yyyy'], cols, 1).map((c) => c.text), ['yyyy'], 'deeper indentation');
+  assert.deepStrictEqual(line(['', '   '], cols, 1), [], 'no text, no line');
+});
+
+test('one line: panes side by side each give their own line', () => {
+  const left = (s) => s.padEnd(30) + '│';
+  const lines = [left('  ls -la /srv/aaaaaaaaaa/bbbbb') + '  echo right', left('  /cccc') + '  next'];
+  assert.deepStrictEqual(line(lines, 60, 1), [{ text: 'ls -la /srv/aaaaaaaaaa/bbbbb /cccc', start: 2, end: 6 }, { text: 'next', start: 33, end: 36 }]);
+});
+
+test('one line: a line past the caps gives nothing from any of its rows, not its tail', () => {
+  const cols = 60;
+  const long = ['  ' + Array.from({ length: 200 }, (_, i) => `arg${i}`).join(' ')];
+  // Claude's word wrap of that line at the pane's width, every row indented like the first.
+  const words = long[0].trim().split(' ');
+  const rowsOut = [];
+  let cur = '  ';
+  for (const w of words) {
+    if (cur.length + (cur.trim() ? 1 : 0) + w.length > cols) { rowsOut.push(cur); cur = '  ' + w; } else cur += (cur.trim() ? ' ' : '') + w;
+  }
+  rowsOut.push(cur);
+  assert.ok(rowsOut.length > 13, 'more rows than the cap');
+  for (const y of [0, 5, 12, rowsOut.length - 1]) assert.deepStrictEqual(line(rowsOut, cols, y), [], `row ${y}`);
+  // Within the caps the same wrap comes back whole.
+  const short = rowsOut.slice(0, 3);
+  short[2] = short[2].replace(/ \S+$/, ''); // its last row no longer full: the line ends there
+  const text = short.map((r) => r.trim()).join(' ');
+  for (const y of [0, 1, 2]) assert.deepStrictEqual(line(short, cols, y).map((c) => c.text), [text], `row ${y}`);
+});
+
+test('one line: a table cell or a row under a rule or a tmux border gets no line drawing', () => {
+  const table = ['  ┌──────────┬──────────┐', '  │ host     │ 10.0.0.9 │', '  ├──────────┼──────────┤', '  │ dc       │ aps1     │', '  └──────────┴──────────┘'];
+  assert.deepStrictEqual(line(table, 40, 1).map((c) => c.text), ['host', '10.0.0.9']);
+  assert.deepStrictEqual(line(table, 40, 3).map((c) => c.text), ['dc', 'aps1']);
+  assert.deepStrictEqual(line(table, 40, 2), [], 'the rule itself');
+  assert.deepStrictEqual(line(['─'.repeat(40), 'lee@host:~$ ls -la'], 40, 1).map((c) => c.text), ['lee@host:~$ ls -la']);
+});
+
+test("one line: Claude's input mark is not copied", () => {
+  assert.deepStrictEqual(line(['❯ git status'], 40, 0).map((c) => c.text), ['git status']);
+});
+
+test('one line, known limit: two commands are one line when the first left fewer free columns than the next word', () => {
+  // 85 columns: the first command ends 3 columns short of the edge and 'sudo' would not have fitted there.
+  const first = '  sudo docker compose -f /home/admin/deploy/shop/docker-compose.prod.yml down';
+  const lines = [first, '  sudo rm -rf /srv/shop/data'];
+  assert.deepStrictEqual(line(lines, first.length + 3, 1).map((c) => c.text), [`${first.trim()} sudo rm -rf /srv/shop/data`]);
+  // One more free column than the word: two lines (the copy notice shows the row count and both ends for this).
+  assert.deepStrictEqual(line(lines, first.length + 6, 1).map((c) => c.text), ['sudo rm -rf /srv/shop/data']);
+});
+
+// A terminal with just what setupLineCopy and setupBangLinks use: the screen's rows as text, one cell per column.
+function fakeTerm(lines, cols) {
+  const listeners = { element: {}, screen: {} };
+  const on = (box) => (type, fn) => { (box[type] = box[type] || []).push(fn); };
+  const screen = { addEventListener: on(listeners.screen), getBoundingClientRect: () => ({ left: 0, top: 0, width: cols * 10, height: lines.length * 20 }), clientWidth: cols * 10, clientHeight: lines.length * 20, appendChild() {} };
+  const cells = lines.map((l) => cellsOf(l, cols));
+  let cur = null;
+  const cell = { getWidth: () => (cur === '' ? 0 : 1), getChars: () => cur };
+  const term = {
+    cols, rows: lines.length, providers: [],
+    element: { addEventListener: on(listeners.element), querySelector: () => screen },
+    buffer: { active: { baseY: 0, viewportY: 0, getNullCell: () => cell, getLine: (i) => (cells[i] ? { getCell: (x) => { cur = cells[i][x]; return true; } } : undefined) } },
+    onScroll() {}, onResize() {}, hasSelection: () => false, registerLinkProvider(p) { this.providers.push(p); },
+  };
+  const fire = (box, type, e) => (listeners[box][type] || []).forEach((fn) => fn(e));
+  const click = (x, y, mods = {}, move = 0) => {
+    const at = { clientX: x * 10 + 5, clientY: y * 20 + 10, button: 0 };
+    fire('element', 'mousedown', at);
+    const up = { ...at, clientX: at.clientX + move, ctrlKey: false, metaKey: false, shiftKey: false, altKey: false, ...mods };
+    return up;
+  };
+  return { term, fire, click };
+}
+
+test('one line: Ctrl+click copies, a plain click, a drag or a click a link took does not', () => {
+  global.document = { createElement: () => ({ style: {}, appendChild() {}, remove() {} }) };
+  const cmd = 'sudo iptables -w 10 -D DOCKER-USER -p tcp -m comment --comment aps-itsm-dev-8330 -j DROP';
+  const first = '  ' + cmd.slice(0, cmd.indexOf(' --comment'));
+  const lines = [first, '  --comment aps-itsm-dev-8330 -j DROP', '  ! echo hi'];
+  const { term, fire, click } = fakeTerm(lines, first.length + 3);
+  const copied = [];
+  setupBangLinks(term, () => {}, (text, n) => copied.push([text, n]));
+  setupLineCopy(term, (text, n, joins) => copied.push([text, n, joins]));
+  const up = (e) => fire('screen', 'mouseup', e);
+  up(click(4, 1, { ctrlKey: true }));
+  assert.deepStrictEqual(copied, [[cmd, 2, [['comment', '--comment']]]], 'Ctrl+click on the second row, with where the rows were joined');
+  up(click(4, 0, { ctrlKey: true }));
+  assert.deepStrictEqual(copied.length, 2, 'Ctrl+click on the first row');
+  up(click(4, 0, { metaKey: true }));
+  up(click(4, 0));
+  up(click(4, 0, { ctrlKey: true }, 30));
+  up(click(4, 0, { ctrlKey: true, shiftKey: true }));
+  assert.deepStrictEqual(copied.length, 2, 'no Cmd+click off a Mac, plain click, drag or Ctrl+Shift+click');
+  // A '!' command row: its link takes the click (xterm calls the link before this listener), and copies without '! '.
+  const e = click(4, 2, { ctrlKey: true });
+  term.providers[0].provideLinks(3, (links) => links[0].activate(e));
+  up(e);
+  assert.deepStrictEqual(copied.slice(2), [['echo hi', 1]], "once, by the '!' link");
+  delete global.document;
+});
+
+test("one line: a tool result under Claude's tool call is a line of its own", () => {
+  const call = '⏺ Bash(sudo systemctl restart aps-itsm-dev && sleep 2)';
+  const lines = [call, '  ⎿  Job for aps-itsm-dev.service failed'];
+  assert.deepStrictEqual(line(lines, call.length + 1, 0).map((c) => c.text), ['Bash(sudo systemctl restart aps-itsm-dev && sleep 2)']);
+  assert.deepStrictEqual(line(lines, call.length + 1, 1).map((c) => c.text), ['Job for aps-itsm-dev.service failed']);
+});
+
+test('one line, known limit: right under a line past the caps nothing is copied (never a wrong line)', () => {
+  const cols = 30;
+  const lines = Array.from({ length: 14 }, () => '  ' + 'x'.repeat(cols - 2));
+  lines.push('  sudo systemctl daemon-reload');
+  assert.deepStrictEqual(line(lines, cols, lines.length - 1), []);
 });

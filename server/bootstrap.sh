@@ -52,7 +52,7 @@ RESERVED=" root admin sudo wheel docker workshare users wa-admin wa-user lxd inc
 EMAIL_RE='^[^[:space:]"'\''`$\\%@]+@[^[:space:]"'\''`$\\%@]+$'
 RELEASES_URL=https://github.com/airforce1226/work-all-releases/releases/latest
 EPEL_RPM=https://dl.fedoraproject.org/pub/epel/epel-release-latest-9.noarch.rpm
-HOOK_FILES=(install-notify-hook.sh toast-log.py statusline.py)
+HOOK_FILES=(install-notify-hook.sh toast-log.py statusline.py codex_fallback.py)
 NEED_FILES=(tmux.conf work install-admin.sh install-usage.sh install-audit.sh wa-account wa-usage wa-audit
   "${HOOK_FILES[@]}" agent/setup.sh)
 
@@ -315,7 +315,7 @@ check() {
     elif [ -f "$here/${f##*/}" ] && ! cmp -s "$here/${f##*/}" "$R$f"; then item 있음 "$f" "work-all 것, 이 번들과 다름(다시 실행하면 바뀜)"
     else item 있음 "$f" "work-all 것"; fi
   done
-  [ -z "$LOCAL" ] || for f in toast-log.py statusline.py; do
+  [ -z "$LOCAL" ] || for f in toast-log.py statusline.py codex_fallback.py; do
     if [ -f "$LOCAL_HOME/.claude/hooks/$f" ]; then item 있음 "$LOCAL의 $f" "~/.claude/hooks/$f"; else item 없음 "$LOCAL의 $f" "$LOCAL_HOME/.claude/hooks/$f가 없습니다"; fi
   done
   [ -n "$LOCAL" ] || for g in workshare wa-user wa-admin; do

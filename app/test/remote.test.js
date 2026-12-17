@@ -5,7 +5,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const rmTree = require('./rmtree');
-const { execFileSync } = require('child_process');
+const { execFileSync, spawnSync } = require('child_process');
 const r = require('../lib/remote');
 
 const profile = { ssh: { host: 'server.example', user: 'me', port: 2222, identityFile: '' }, paths: { work: '/usr/local/bin/work' } };
@@ -200,6 +200,9 @@ test('parseNotifyLine reads toast-log.py lines, with or without the window and t
   assert.deepStrictEqual(r.parseNotifyLine('Codex · alpha-web (#4s%17 alpha-web-wt-ID-1)\t끝'),
     { app: 'Codex', session: 'alpha-web', window: 4, event: 'stop', pane: '%17', body: '끝' });
   assert.strictEqual(r.parseNotifyLine('Claude · alpha-web (#4n%x)\t끝').pane, null);
+  // A Claude turn that went on in Codex (server/codex_fallback.py): kind h.
+  assert.deepStrictEqual(r.parseNotifyLine('Codex · alpha-web (#4h%18)\t자동 전환'),
+    { app: 'Codex', session: 'alpha-web', window: 4, event: 'handoff', pane: '%18', body: '자동 전환' });
   assert.strictEqual(r.parseNotifyLine('no tab here'), null);
   assert.strictEqual(r.parseNotifyLine('Other · x\tbody'), null);
 });
@@ -360,7 +363,6 @@ test('every shell script builder ends with a newline, so scripts can be joined',
   const accounts = require('../lib/accounts');
   const usage = require('../lib/usage');
   const compact = require('../lib/compact');
-  const chat = require('../lib/chat');
   const id = '0123456789abcdef';
   const prof = { ssh: { host: 'h', user: 'u' }, paths: { work: '/usr/local/bin/work' } };
   const scripts = {
@@ -373,31 +375,101 @@ test('every shell script builder ends with a newline, so scripts can be joined',
     loginWindowScript: accounts.loginWindowScript('codex', '.codex-2'), agentFolderScript: accounts.agentFolderScript('claude', '.claude-2'),
     'usage.SCRIPT': usage.SCRIPT, authScript: usage.authScript([{ kind: 'claude' }, { kind: 'codex', dir: '.codex-2' }]),
     contextScript: compact.contextScript({ session: 's', window: 1 }), sendScript: compact.sendScript('%1'),
-    'chat.sendScript': chat.sendScript(prof, 'general', 'hi'), 'deploy.GROUPS_SCRIPT': require('../lib/deploy').GROUPS_SCRIPT,
+    'deploy.GROUPS_SCRIPT': require('../lib/deploy').GROUPS_SCRIPT,
   };
   for (const [name, s] of Object.entries(scripts)) assert.ok(s.endsWith('\n'), name);
   assert.match(accounts.agentStatusScript(), /^\(.*exit 0\)\n$/, 'its exit 0 stays in a subshell');
 });
 
+test('a nested divider keeps its split while the mouse moves past a size limit', () => {
+  const listing = [
+    'WA_WIN=@5 0 0 on top',
+    'WA_LAYOUT=abcd,120x29,0,0{60x29,0,0,0,59x29,61,0[59x14,61,0,1,59x14,61,15,2]}',
+    'WA_LP=%0 0 1 60 28 0 0 0 0',
+    'WA_LP=%1 61 1 59 13 0 0 0 0',
+    'WA_LP=%2 61 15 59 14 0 0 1 0',
+  ];
+  const [side, lower] = r.parsePaneLayout(listing.join('\n')).dividers;
+  assert.deepStrictEqual([side.pane, side.axis, side.at], ['%0', 'x', 60]);
+  assert.deepStrictEqual([lower.pane, lower.axis, lower.at, lower.above], ['%1', 'y', 15, 1]);
+  const run = (at, changed = false) => {
+    const layout = listing[1].slice('WA_LAYOUT='.length).replace(/,2\]/, changed ? ',3]' : ',2]');
+    const script = 'tmux() { case "$1" in list-clients) echo "/dev/pts/7 @5 0 0";; '
+      + 'display) printf "%s\\n" "0 116 @5 ' + layout + '";; resize-pane) printf "%s\\n" "$*";; esac; }; ';
+    const cmd = r.movePaneDividerCommand('/dev/pts/7', '@5', side.pane, side.axis, side.edge, at, side.topology);
+    return execFileSync('sh', ['-c', script + cmd], { encoding: 'utf8' }).trim();
+  };
+  assert.strictEqual(run(119), 'resize-pane -t %0 -R 3\nWA_RESIZED');
+  assert.strictEqual(run(64), 'resize-pane -t %0 -L 52\nWA_RESIZED');
+  assert.strictEqual(run(64, true), '');
+});
+
+test('all separator geometry is available when tmux must handle an outer split drag', () => {
+  const layout = r.parsePaneLayout([
+    'WA_WIN=@5 0 0 off bottom',
+    'WA_LAYOUT=abcd,83x25,0,0{'
+      + '41x25,0,0[41x12,0,0{20x12,0,0,0,20x12,21,0,1},41x12,0,13{20x12,0,13,2,20x12,21,13,3}],'
+      + '41x25,42,0[41x12,42,0{20x12,42,0,4,20x12,63,0,5},41x12,42,13{20x12,42,13,6,20x12,63,13,7}]}',
+    'WA_LP=%0 0 0 20 12 0 0 1 0',
+    'WA_LP=%4 42 0 20 12 0 0 0 0',
+  ].join('\n'));
+  const [outer] = layout.dividers;
+  assert.strictEqual(layout.dividers.length, 7);
+  assert.deepStrictEqual([outer.axis, outer.at, outer.start, outer.end], ['x', 41, 0, 25]);
+  assert.strictEqual(outer.pane, null);
+  assert.strictEqual(outer.edge, null);
+});
+
+test('pane scroll requests stay in the visible pane and respect application-owned alternate screens', () => {
+  const run = (offset, state, shown = '@5 0') => {
+    const script = 'tmux() { case "$1" in list-clients) printf "%s\\n" "/dev/pts/7 ' + shown + '";; '
+      + 'display) case "$*" in *WA_SCROLL*) echo WA_SCROLL=130\\ 70\\ copy-mode;; *) echo "' + state + '";; esac;; '
+      + '*) printf "%s\\n" "$*";; esac; }; ';
+    return execFileSync('sh', ['-c', script + r.scrollPaneCommand('/dev/pts/7', '@5', '%4', offset)], { encoding: 'utf8' }).trim();
+  };
+  assert.match(run(70, '@5 0 1 130 0 - 0'), /^copy-mode -eH -t %4 ; send-keys -t %4 -X goto-line 70/);
+  assert.match(run(180, '@5 0 1 130 0 - 0'), /goto-line 130/);
+  assert.match(run(70, '@5 0 1 130 89 copy-mode 0'), /^send-keys -t %4 -X goto-line 70/);
+  assert.match(run(0, '@5 0 1 130 70 copy-mode 0'), /^send-keys -t %4 -X cancel/);
+  assert.strictEqual(run(70, '@5 0 1 130 0 - 1'), '', 'alternate-screen programs handle their own scrollback');
+  assert.strictEqual(run(70, '@5 1 0 130 0 - 0'), '', 'a zoomed-out pane cannot be scrolled');
+  assert.strictEqual(run(70, '@6 0 1 130 0 - 0'), '', 'a pane in another window cannot be scrolled');
+  assert.strictEqual(run(70, '@5 0 1 130 0 - 0', '@6 0'), '', 'a client showing a different window cannot be scrolled');
+  assert.throws(() => r.scrollPaneCommand('/dev/pts/7', '@5', '%4', -1));
+});
+
 test('the pane layout of a client\'s window: command and parse', () => {
   const r = require('../lib/remote');
   const cmd = r.paneLayoutCommand('/dev/pts/7');
-  assert.strictEqual(cmd, "(w=$(tmux display-message -p -c '/dev/pts/7' '#{window_id} #{window_zoomed_flag} #{window_bigger} #{status} #{status-position}') || exit 1; " +
-    "echo \"WA_WIN=$w\"; tmux list-panes -t \"${w%% *}\" -F 'WA_LP=#{pane_id} #{pane_left} #{pane_top} #{pane_width} #{pane_height} #{mouse_any_flag} #{pane_in_mode} #{pane_active}')");
+  assert.ok(cmd.includes("list-clients -F '#{client_tty} #{window_id}"));
   // It runs in the hub's long-lived shell (lib/control.js): its exit and variable stay in a subshell.
   assert.ok(cmd.startsWith('(') && cmd.endsWith(')'), 'a subshell');
-  const out = require('child_process').execFileSync('sh', ['-c', `${cmd.replace(/^\(w=\$\(tmux[^)]*\)/, '(w=$(false)')}; echo "after $?"`], { encoding: 'utf8' });
+  const out = require('child_process').execFileSync('sh', ['-c', `tmux() { return 1; }; ${cmd}; echo "after $?"`], { encoding: 'utf8' });
   assert.strictEqual(out.trim(), 'after 1', 'a failing read ends the subshell only');
   assert.throws(() => r.paneLayoutCommand("/dev/pts/7'; rm -rf ~"));
-  const two = 'WA_WIN=@5 0 0 on bottom\nWA_LP=%1 0 1 110 60 1 0 1\nWA_LP=%2 111 1 109 60 0 0 0\n';
+  const listing = "tmux() { case \"$1\" in list-clients) printf '%s\\n' "
+    + "'/dev/pts/70 @9 0 0 on bottom' '/dev/pts/7 @5 0 0 on bottom';; "
+    + "list-panes) [ \"$3\" = @5 ] && printf '%s\\n' 'WA_LP=%1 0 0 80 23 0 0 1 0';; esac; }; ";
+  const shown = execFileSync('sh', ['-c', listing + cmd], { encoding: 'utf8' });
+  assert.strictEqual(r.parsePaneLayout(shown).window, '@5', 'exact client tty, even when another tty shares a prefix');
+  const two = 'WA_WIN=@5 0 0 on bottom\nWA_LP=%1 0 1 110 60 1 0 1 0\nWA_LP=%2 111 1 109 60 0 0 0 0\n';
   assert.deepStrictEqual(r.parsePaneLayout(two), { window: '@5', panes: [
-    { id: '%1', left: 0, top: 1, width: 110, height: 60, mouse: true },
-    { id: '%2', left: 111, top: 1, width: 109, height: 60, mouse: false },
+    { id: '%1', left: 0, top: 1, width: 110, height: 60, mouse: true, active: true, sync: false },
+    { id: '%2', left: 111, top: 1, width: 109, height: 60, mouse: false, active: false, sync: false },
   ] });
+  // synchronize-panes on; a tmux without pane_synchronized leaves the field empty: not known
+  assert.strictEqual(r.parsePaneLayout('WA_WIN=@5 0 0 on bottom\nWA_LP=%1 0 0 80 23 1 0 1 1').panes[0].sync, true);
+  assert.strictEqual(r.parsePaneLayout('WA_WIN=@5 0 0 on bottom\nWA_LP=%1 0 0 80 23 1 0 1 ').panes[0].sync, null);
   // In copy mode tmux takes the drag itself, even over a program that asked for the mouse.
   assert.strictEqual(r.parsePaneLayout('WA_WIN=@5 0 0 on bottom\nWA_LP=%1 0 0 80 23 1 1 1').panes[0].mouse, false);
+  assert.deepStrictEqual(r.parsePaneLayout('WA_WIN=@5 0 0 on bottom\nWA_LP=%1 0 0 80 23 1 1 1 0 scroll=300,74,copy-mode,1').panes[0].scroll,
+    { history: 300, offset: 74, mode: 'copy-mode', alternate: true });
   assert.strictEqual(r.parsePaneLayout('WA_WIN=@5 0 0 on top\nWA_LP=%1 0 0 80 23 1 0 1').panes[0].top, 1, 'a status line on top');
   assert.strictEqual(r.parsePaneLayout('WA_WIN=@5 0 0 2 top\nWA_LP=%1 0 0 80 22 1 0 1').panes[0].top, 2);
+  assert.deepStrictEqual(r.parsePaneLayout('WA_WIN=@5 0 0 2 top\nWA_LP=%2 111 1 109 60 0 0 1 0 scroll=0,0,-,1 cursor=4,56').panes[0].cursor,
+    { x: 115, y: 59 }, 'the logical cursor maps to client cells in a split with a top status');
+  assert.strictEqual(r.parsePaneLayout('WA_WIN=@5 0 0 on bottom\nWA_LP=%1 0 0 80 23 1 1 1 0 cursor=4,16').panes[0].cursor, undefined, 'copy mode hides the program cursor');
+  assert.strictEqual(r.parsePaneLayout('WA_WIN=@5 0 0 on bottom\nWA_LP=%1 0 0 80 23 1 0 1 0 cursor=4,23').panes[0].cursor, undefined, 'invalid coordinates are ignored');
   assert.strictEqual(r.parsePaneLayout('WA_WIN=@5 0 0 off top\nWA_LP=%1 0 0 80 24 1 0 1').panes[0].top, 0);
   assert.deepStrictEqual(r.parsePaneLayout('WA_WIN=@5 1 0 on bottom\nWA_LP=%1 0 0 220 64 1 0 1\nWA_LP=%2 111 1 109 60 0 0 0').panes.map((p) => p.id), ['%1'], 'zoomed: the active pane');
   assert.strictEqual(r.parsePaneLayout('WA_WIN=@5 0 1 on bottom\nWA_LP=%1 0 0 300 80 1 0 1'), null, 'a window bigger than this client');
@@ -405,13 +477,44 @@ test('the pane layout of a client\'s window: command and parse', () => {
   assert.strictEqual(r.parsePaneLayout('WA_WIN=@5 0 0 on bottom\n'), null);
 });
 
+test('layout presets apply only to the window that the requesting client still shows', () => {
+  const tty = '/dev/pts/7';
+  const target = '@5';
+  const apply = (layout, client) => {
+    const fakeTmux = `tmux() {
+      case "$1" in
+        list-clients) printf '%s\\n' '/dev/pts/70 @5 4' '/dev/pts/9 @5 4' '${client}';;
+        select-layout) printf '%s\\n' "$*";;
+        *) return 1;;
+      esac
+    }`;
+    return spawnSync('sh', ['-c', `${fakeTmux}\n${r.selectPaneLayoutCommand(tty, target, layout)}`], { encoding: 'utf8' });
+  };
+  for (const layout of ['even-horizontal', 'even-vertical', 'main-horizontal', 'main-vertical', 'tiled']) {
+    const result = apply(layout, '/dev/pts/7 @5 4');
+    assert.strictEqual(result.status, 0);
+    assert.strictEqual(result.stdout.trim(), `select-layout -t @5 ${layout}`);
+  }
+  for (const client of ['', '/dev/pts/7 @9 4']) {
+    const result = apply('tiled', client);
+    assert.strictEqual(result.status, 1);
+    assert.strictEqual(result.stdout.trim(), 'WA_WINDOW_CHANGED');
+  }
+  const single = apply('tiled', '/dev/pts/7 @5 1');
+  assert.strictEqual(single.status, 1);
+  assert.strictEqual(single.stdout.trim(), 'WA_SINGLE_PANE');
+  assert.throws(() => r.selectPaneLayoutCommand(tty, '@5', 'tiled extra'), /invalid layout/);
+  assert.throws(() => r.selectPaneLayoutCommand(tty, 'project:1', 'tiled'), /invalid window/);
+  assert.throws(() => r.selectPaneLayoutCommand('client', '@5', 'tiled'), /device path/);
+});
+
 test('pane split, info and close commands for the button bar', () => {
   const r = require('../lib/remote');
-  assert.strictEqual(r.splitPaneScript('/dev/pts/7', 'h'), "p=$(tmux display-message -p -c '/dev/pts/7' '#{pane_id}') && tmux split-window -h -t \"$p\" -c '#{pane_current_path}'");
+  assert.ok(r.splitPaneScript('/dev/pts/7', 'h').includes('split-window -h -t "$p"'));
   assert.match(r.splitPaneScript('/dev/pts/7', 'v'), /split-window -v /);
   assert.throws(() => r.splitPaneScript('/dev/pts/7', 'x'));
   assert.throws(() => r.splitPaneScript("/dev/pts/7'; rm -rf ~", 'h'));
-  assert.strictEqual(r.paneInfoCommand('/dev/pts/7'), "tmux display-message -p -c '/dev/pts/7' 'WA_PANE=#{pane_id} #{window_panes} #{pane_current_command}'");
+  assert.ok(r.paneInfoCommand('/dev/pts/7').includes("list-clients -F '#{client_tty} WA_PANE=#{pane_id}"));
   assert.strictEqual(r.killPaneCommand('%12'), "n=$(tmux display-message -p -t '%12' '#{window_panes}') || exit 1; [ \"$n\" -ge 2 ] || { echo WA_LAST; exit 1; }; tmux kill-pane -t '%12'");
   assert.throws(() => r.killPaneCommand("%1'"));
   assert.throws(() => r.killPaneCommand('1'));
@@ -472,6 +575,45 @@ test('decodePaneName: only a canonical base64 of a valid name, else null', () =>
   assert.strictEqual(r.decodePaneName(b('a'.repeat(31))), null);
   assert.strictEqual(r.decodePaneName(b('   ')), null);
   assert.strictEqual(r.decodePaneName(Buffer.from([0xff, 0xfe, 0x41]).toString('base64')), null, 'not UTF-8');
+});
+
+test('clearInputCommand: deletes then backspaces sent by tmux only to an active, unsynchronised pane not in copy mode', (t) => {
+  assert.strictEqual(r.clearInputCommand('%12', 40),
+    "tmux if -F -t '%12' '#{&&:#{pane_active},#{&&:#{?pane_synchronized,0,1},#{?pane_in_mode,0,1}}}' " +
+    "'send-keys -t %12 -N 40 DC ; send-keys -t %12 -N 40 BSpace ; display -p WA_SENT' 'display -p WA_HELD'");
+  for (const bad of ["%1'", '1', '%', '%1 ; kill-server', null]) assert.throws(() => r.clearInputCommand(bad, 5), /pane id/, String(bad));
+  for (const bad of [0, -1, 1.5, '5', r.CLEAR_MAX + 1, NaN, Infinity]) assert.throws(() => r.clearInputCommand('%1', bad), /key count/, String(bad));
+  assert.doesNotThrow(() => r.clearInputCommand('%1', r.CLEAR_MAX));
+  assert.strictEqual(r.CLEAR_MAX, 20000);
+  // Against a real tmux of its own (-S): a cat in two panes echoes the keys it gets (^[[3~ for a delete).
+  const { execFileSync, spawnSync } = require('child_process');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-clear-'));
+  const sock = path.join(dir, 'sock');
+  const bin = path.join(dir, 'bin');
+  fs.mkdirSync(bin);
+  const real = execFileSync('sh', ['-c', 'PATH=/usr/local/bin:/usr/bin:/bin command -v tmux']).toString().trim();
+  fs.writeFileSync(path.join(bin, 'tmux'), `#!/bin/sh\nexec ${real} -S '${sock}' -f /dev/null "$@"\n`, { mode: 0o755 });
+  const env = { PATH: `${bin}:/usr/bin:/bin`, HOME: dir };
+  const run = (script) => spawnSync('sh', ['-c', script], { env, encoding: 'utf8' }).stdout;
+  const tmux = (...a) => spawnSync(path.join(bin, 'tmux'), a, { env, encoding: 'utf8' }).stdout;
+  t.after(() => { tmux('kill-server'); fs.rmSync(dir, { recursive: true, force: true }); });
+  tmux('new-session', '-d', '-s', 'clear', '-x', '80', '-y', '20', 'stty -icanon -echo; cat -v');
+  tmux('split-window', '-t', 'clear', 'stty -icanon -echo; cat -v');
+  const [a, b] = tmux('list-panes', '-t', 'clear', '-F', '#{pane_id}').trim().split('\n');
+  tmux('select-pane', '-t', a);
+  assert.match(run(r.clearInputCommand(b, 2)), /^WA_HELD$/m, 'not the active pane');
+  tmux('set-option', '-w', '-t', 'clear', 'synchronize-panes', 'on');
+  assert.match(run(r.clearInputCommand(a, 2)), /^WA_HELD$/m, 'synchronised');
+  tmux('set-option', '-w', '-t', 'clear', 'synchronize-panes', 'off');
+  tmux('copy-mode', '-t', a);
+  assert.match(run(r.clearInputCommand(a, 2)), /^WA_HELD$/m, 'copy mode');
+  tmux('send-keys', '-t', a, '-X', 'cancel');
+  assert.match(run(r.clearInputCommand(a, 2)), /^WA_SENT$/m);
+  const deadline = Date.now() + 5000;
+  let seen = '';
+  while (Date.now() < deadline && !/\^\[\[3~\^\[\[3~\^\?\^\?/.test(seen)) seen = tmux('capture-pane', '-p', '-t', a);
+  assert.match(seen, /\^\[\[3~\^\[\[3~\^\?\^\?/, 'two deletes then two backspaces');
+  assert.doesNotMatch(tmux('capture-pane', '-p', '-t', b), /\^/, 'the other pane got nothing');
 });
 
 test('killSessionScript and renameSessionScript take only tmux session names and run against a real tmux', (t) => {
@@ -655,4 +797,45 @@ test('projectsScript links (local mode): a ~/project symlink into the prefix lis
     assert.ok(!server.some((d) => d.link || d.dir.endsWith('/proj') || d.dir.includes('회사')));
     assert.ok(server.some((d) => d.dir === `${home}/elsewhere`));
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test('agentPaneScript: splits the active pane (side by side when wide), starts the agent in the new pane, caps the panes', (t) => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { execFileSync } = require('child_process');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-panes-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // A fake tmux: display-message prints "%1 <w> <h> <n>" from the info file; split-window prints the new pane; all logged.
+  fs.writeFileSync(path.join(dir, 'tmux'), `#!/bin/sh
+echo "$*" >> "${dir}/log"
+case "$1" in
+  display-message) cat "${dir}/info";;
+  split-window) echo %9;;
+esac
+`, { mode: 0o755 });
+  const run = (s) => execFileSync('sh', ['-c', s], { env: { ...process.env, PATH: `${dir}:${process.env.PATH}` }, encoding: 'utf8' });
+  const log = () => { const l = fs.readFileSync(path.join(dir, 'log'), 'utf8'); fs.rmSync(path.join(dir, 'log')); return l; };
+  fs.writeFileSync(path.join(dir, 'info'), '%1 200 50 1\n');
+  assert.match(run(r.agentPaneScript('alpha', 2, 'claude', '.claude-2')), /WA_PANE=%9/);
+  let l = log();
+  assert.match(l, /display-message -p -t =alpha:2 /);
+  assert.match(l, /split-window -h -d -P -F #\{pane_id\} -t %1 -c #\{pane_current_path\}/, 'wide: side by side');
+  assert.match(l, /send-keys -t %9 -l CLAUDE_CONFIG_DIR="\$HOME\/\.claude-2" claude --dangerously-skip-permissions/);
+  assert.match(l, /send-keys -t %9 Enter/);
+  fs.writeFileSync(path.join(dir, 'info'), '%1 100 50 2\n');
+  run(r.agentPaneScript('alpha', 2, 'codex', ''));
+  l = log();
+  assert.match(l, /split-window -v /, 'narrow: one above the other');
+  assert.match(l, /send-keys -t %9 -l codex /);
+  run(r.agentPaneScript('alpha', 2, 'shell'));
+  assert.doesNotMatch(log(), /send-keys/, 'a shell: nothing typed');
+  fs.writeFileSync(path.join(dir, 'info'), `%1 200 50 ${r.MAX_PANES}\n`);
+  assert.match(run(r.agentPaneScript('alpha', 2, 'claude')), /WA_ERR=full/);
+  assert.doesNotMatch(log(), /split-window/);
+  fs.writeFileSync(path.join(dir, 'info'), '');
+  assert.match(run(r.agentPaneScript('alpha', 2, 'claude')), /WA_ERR=gone/);
+  assert.throws(() => r.agentPaneScript('alpha', 2, 'vim'), /unknown agent/);
+  assert.throws(() => r.agentPaneScript("a'b", 2, 'claude'), /session name/);
+  assert.throws(() => r.agentPaneScript('alpha', 2, 'claude', '../x'), /config folder/);
 });

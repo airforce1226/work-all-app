@@ -78,9 +78,9 @@ test('step: kill-now on low MemAvailable, once per crossing, cleared only past t
   assert.deepStrictEqual(r.fresh.map((a) => a.kind), ['mem'], 'a new crossing warns again');
 });
 
-test('step: swap above 80 % and a work process above 16 GB are kill-now; agents never count', () => {
+test('step: swap above 80 % while memory is short, and a work process above 16 GB are kill-now; agents never count', () => {
   const procs = [proc(10, 17, 'python3 -m pytest'), proc(11, 20, 'claude', { comm: 'claude' })];
-  const r = m.step(null, sample(30, procs, 1), {});
+  const r = m.step(null, sample(10, procs, 1), {});
   assert.deepStrictEqual(r.fresh.map((a) => a.kind).sort(), ['rss', 'swap']);
   assert.strictEqual(r.alerts.find((a) => a.kind === 'rss').pid, 10);
   const r2 = m.step(r.state, sample(30, [proc(10, 15, 'python3 -m pytest')], 8), {});
@@ -235,4 +235,20 @@ test('killScript checks the program name too and refuses a name it cannot quote'
     assert.strictEqual(r.result, 'changed');
     assert.strictEqual(child.exitCode, null);
   } finally { child.kill('SIGKILL'); }
+});
+
+test('step: a full swap with plenty of memory free is not danger', () => {
+  const full = 0.08; // 99 % of 8 GB used
+  let r = m.step(null, sample(42, [], full), {});
+  assert.strictEqual(r.level, 'ok', 'swap 99 %, 42 GB available: old idle pages, nothing to do');
+  r = m.step(r.state, sample(11.9, [], full), {});
+  assert.deepStrictEqual(r.fresh.map((a) => a.kind), ['swap'], 'below twice the 6 GB line: the next spike has nowhere to go');
+  r = m.step(r.state, sample(12.5, [], full), {});
+  assert.strictEqual(r.level, 'kill', 'stays raised within the 1 GB margin');
+  r = m.step(r.state, sample(13.5, [], full), {});
+  assert.strictEqual(r.level, 'ok');
+  r = m.step(null, sample(5, [], 8), {});
+  assert.deepStrictEqual(r.alerts.map((a) => a.kind), ['mem'], 'memory low with swap empty: only the memory line');
+  r = m.step(null, sample(10, [], 0.08), { memAvailGb: 4 });
+  assert.strictEqual(r.level, 'ok', 'the swap\'s memory bar follows the memory setting (twice 4 GB)');
 });

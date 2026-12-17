@@ -240,7 +240,7 @@ def transcripts(home, budget):
     return out
 
 
-# app/lib/agents.js has a copy of read_small, norm_login, EMAIL_RE and login_of (see the difference there).
+# app/lib/agents.js has a copy of read_small, norm_login, EMAIL_RE, shared_login and login_of (see the difference there).
 def read_small(path):
     """The bytes of a regular file of at most LOGIN_FILE_CAP (no symlink, no fifo); None when missing."""
     try:
@@ -256,9 +256,30 @@ def read_small(path):
         os.close(fd)
 
 
+def shared_login(path):
+    """The e-mail of the work server's shared Claude login (server/wa-shared-login) when the config folder path
+    holds it: its wa-shared-login.json names the e-mail and the sha256 of the shared token, which must be the
+    hash of the folder's own access token (read only to be hashed, never kept). None otherwise."""
+    try:
+        raw = read_small(os.path.join(path, 'wa-shared-login.json'))
+        mark = json.loads(raw) if raw is not None else None
+        if not isinstance(mark, dict) or not isinstance(mark.get('sha256'), str):
+            return None
+        raw = read_small(os.path.join(path, '.credentials.json'))
+        d = json.loads(raw) if raw is not None else None
+        o = d.get('claudeAiOauth') if isinstance(d, dict) else None
+        tok = o.get('accessToken') if isinstance(o, dict) else None
+        if not isinstance(tok, str) or hashlib.sha256(tok.encode()).hexdigest() != mark['sha256']:
+            return None
+        return norm_login(mark.get('email'))
+    except Exception:
+        return None
+
+
 def login_of(home, folder):
     """The AI login of a config folder: only the e-mail is taken from the login file, nothing else.
-    Claude: ~/.claude.json for ~/.claude, <folder>/.claude.json otherwise (oauthAccount.emailAddress).
+    Claude: the shared login's e-mail when the folder holds the work server's shared login (shared_login), else
+    ~/.claude.json for ~/.claude, <folder>/.claude.json otherwise (oauthAccount.emailAddress).
     Codex: <folder>/auth.json (the id_token's e-mail; "API key" for an API key login).
     omo: "unknown" for the folder itself; its subscription providers' logins come from omo_logins."""
     if folder == OMO:
@@ -276,6 +297,9 @@ def login_of(home, folder):
             if not isinstance(idt, str) or not 0 < len(idt) <= 65536 or idt.count('.') < 2:
                 return NO_LOGIN if not tokens else UNKNOWN
             return jwt_login(idt)
+        shared = shared_login(os.path.join(home, folder))
+        if shared:
+            return shared
         raw = read_small(os.path.join(home, '.claude.json') if folder == '.claude' else os.path.join(home, folder, '.claude.json'))
         if raw is None:
             return NO_LOGIN

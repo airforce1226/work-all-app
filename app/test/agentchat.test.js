@@ -7,6 +7,7 @@ const path = require('path');
 const { spawn, execFileSync } = require('child_process');
 const rmTree = require('./rmtree');
 const ac = require('../lib/agentchat');
+const { readCommands } = require('../lib/agent-commands');
 const remote = require('../lib/remote');
 
 // Lines as claude 2.1 prints them with -p --output-format stream-json --verbose (trimmed to what matters).
@@ -77,6 +78,17 @@ test('tool summaries name what the call works on', () => {
   assert.strictEqual(ac.toolSummary('TodoWrite', { todos: [{}, {}] }), '할 일 2개');
   assert.strictEqual(ac.toolSummary('Bash', { command: 'a\n  b' }), 'a b');
   assert.ok(ac.toolSummary('Bash', { command: 'x'.repeat(300) }).length <= 120);
+});
+
+test('completed Codex MCP calls show their results and failures in the chat', () => {
+  const call = { id: 'item_3', type: 'mcp_tool_call', server: 'tracker', tool: 'lookup', arguments: { id: '123' } };
+  const finish = (extra) => ac.codexEvents({ type: 'item.completed', item: { ...call, ...extra } });
+  assert.deepStrictEqual(finish({ status: 'completed', result: { content: [{ type: 'text', text: 'Found' }] } }), [
+    { type: 'tool', id: 'item_3', name: 'tracker.lookup', summary: '123', detail: '{\n  "id": "123"\n}' },
+    { type: 'tool-result', id: 'item_3', text: 'Found', error: false },
+  ]);
+  assert.deepStrictEqual(finish({ status: 'failed', error: { message: 'Unavailable' } })[1],
+    { type: 'tool-result', id: 'item_3', text: 'Unavailable', error: true });
 });
 
 test('lines: only the new chunk is searched, a long line is kept in pieces, an oversized one dropped', () => {
@@ -157,6 +169,32 @@ function serverHome(t, claudeScript) {
   fs.chmodSync(path.join(bin, 'claude'), 0o755);
   return home;
 }
+
+test('command discovery uses the project, qualifies Claude MCP prompts, and omits MCP config', async (t) => {
+  const home = serverHome(t, `#!/usr/bin/env python3
+import json, os, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    key = request['request_id']
+    if request['request']['subtype'] == 'initialize':
+        payload = dict(commands=[dict(name='secure', description=os.path.basename(os.getcwd()), argumentHint='[action]'),
+            dict(name='fixture:lookup (MCP)'), dict(name='model', builtin=True)], account=dict(secret='hidden'))
+    else:
+        payload = dict(mcpServers=[dict(name='fixture', status='connected', config=dict(token='hidden'), tools=[dict(name='lookup')])])
+    print(json.dumps(dict(type='control_response', response=dict(request_id=key, response=payload))), flush=True)
+`);
+  const dir = path.join(home, 'project', 'p1');
+  const launch = { file: 'env', args: [`HOME=${home}`, 'PATH=/usr/bin:/bin', 'sh', '-c'] };
+  assert.deepStrictEqual(await readCommands(launch, dir, 'claude'), {
+    commands: [
+      { name: '/secure', description: 'p1', hint: '[action]', mcp: false },
+      { name: '/mcp__fixture__lookup', description: '', hint: '', mcp: true },
+    ],
+    servers: [{ name: 'fixture', status: 'connected', tools: [{ name: 'lookup', description: '' }] }],
+  });
+  await assert.rejects(readCommands(launch, dir, 'bash'), /unknown agent/);
+});
+
 function newRuns(home, ssh) {
   fs.mkdirSync(path.join(home, 'tmp'), { recursive: true });
   // PATH: not the real agents of this PC. TMPDIR: the prompt files land where the test can look.

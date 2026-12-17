@@ -23,9 +23,20 @@ const configDir = (ag) => ag.dir || remote.DEFAULT_DIRS[ag.kind];
 // cardShown), and 설정 lists it only then, so a new user sees no Claude or Codex they never set up. It is
 // never stored: resolve adds it while the user's list has no agent of its kind and folder on the main server
 // and the user did not delete it (removedDefaults).
+// claude-shared, -2, -3: ~/.claude-shared(-2, -3) (server/wa-shared-login MAX_LOGINS), the work server's shared Claude logins (server/wa-shared-login)
+// an account has in no folder of its own, as more accounts; each shows once the server made it. codex-shared, -2, -3:
+// ~/.codex-shared(-2, -3), the same for its shared Codex (ChatGPT) logins.
 function defaultAgents() {
-  return [{ id: 'claude-main', name: 'Claude', kind: 'claude', server: 'main', implicit: true }, { id: 'codex-main', name: 'Codex', kind: 'codex', server: 'main', implicit: true }];
+  return [{ id: 'claude-main', name: 'Claude', kind: 'claude', server: 'main', implicit: true }, { id: 'codex-main', name: 'Codex', kind: 'codex', server: 'main', implicit: true },
+    { id: 'claude-shared', name: '공용 Claude', kind: 'claude', server: 'main', dir: '.claude-shared', implicit: true },
+    { id: 'claude-shared-2', name: '공용 Claude 2', kind: 'claude', server: 'main', dir: '.claude-shared-2', implicit: true },
+    { id: 'claude-shared-3', name: '공용 Claude 3', kind: 'claude', server: 'main', dir: '.claude-shared-3', implicit: true },
+    { id: 'codex-shared', name: '공용 Codex', kind: 'codex', server: 'main', dir: '.codex-shared', implicit: true },
+    { id: 'codex-shared-2', name: '공용 Codex 2', kind: 'codex', server: 'main', dir: '.codex-shared-2', implicit: true },
+    { id: 'codex-shared-3', name: '공용 Codex 3', kind: 'codex', server: 'main', dir: '.codex-shared-3', implicit: true }];
 }
+// The defaults there were before removedDefaults was kept: an older file deleted only those.
+const OLD_DEFAULTS = ['claude-main', 'codex-main'];
 
 // Checks what the settings page sends; throws with a message the page can show.
 function validate(input) {
@@ -70,7 +81,7 @@ function validate(input) {
 // defaults then (they came only with an empty list), so it counts as having deleted them all.
 function removedDefaults(stored) {
   if (stored && Array.isArray(stored.removedDefaults)) return stored.removedDefaults.map(String);
-  return stored && Array.isArray(stored.agents) && stored.agents.length ? defaultAgents().map((d) => d.id) : [];
+  return stored && Array.isArray(stored.agents) && stored.agents.length ? OLD_DEFAULTS.slice() : [];
 }
 
 // What the app works with: main + stored servers; the stored agents and the defaults (implicit) the user's

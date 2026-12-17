@@ -158,9 +158,13 @@ function codexEvents(o) {
       return done ? [{ type: 'tool-result', id, text: cut(it.aggregated_output), error: it.exit_code != null && it.exit_code !== 0 }] : [];
     case 'file_change':
       return done ? [{ type: 'tool', id, name: '파일 변경', summary: oneLine((it.changes || []).map((c) => `${c.kind || ''} ${c.path || ''}`.trim()).join(', ')), detail: pretty(it.changes) }] : [];
-    case 'mcp_tool_call':
-      return done ? [{ type: 'tool', id, name: `${it.server || 'mcp'}.${it.tool || ''}`, summary: toolSummary(it.tool, it.arguments), detail: pretty(it.arguments) },
-        ...(it.error ? [{ type: 'tool-result', id, text: cut(it.error.message || it.error), error: true }] : [])] : [];
+    case 'mcp_tool_call': {
+      if (!done) return [];
+      const result = it.result || {};
+      const output = it.error ? cut(it.error.message || it.error) : cut(resultText(result.content) || pretty(result.structured_content));
+      return [{ type: 'tool', id, name: `${it.server || 'mcp'}.${it.tool || ''}`, summary: toolSummary(it.tool, it.arguments), detail: pretty(it.arguments) },
+        { type: 'tool-result', id, text: output, error: !!it.error || it.status === 'failed' }];
+    }
     case 'web_search': return done ? [{ type: 'tool', id, name: '웹 검색', summary: oneLine(it.query), detail: cut(it.query) }] : [];
     case 'error': return done ? [{ type: 'error', text: oneLine(it.message, 600) }] : [];
     default: return []; // reasoning, todo_list: not shown

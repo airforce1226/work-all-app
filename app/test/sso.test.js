@@ -71,13 +71,6 @@ test('listen: gives up after the time limit', async () => {
   await assert.rejects(l.wait(), /시간이 지났습니다/);
 });
 
-test('checkAnswer keeps a well-formed user only', () => {
-  const re = /^[a-z][a-z0-9_]{1,31}$/;
-  assert.deepStrictEqual(sso.checkAnswer({ user: 'hong_gd', name: '홍길동', created: true }, re), { user: 'hong_gd', name: '홍길동', created: true });
-  assert.deepStrictEqual(sso.checkAnswer({ user: 'hong_gd' }, re), { user: 'hong_gd', name: '', created: false });
-  for (const bad of [null, {}, { user: 'Root' }, { user: '../x' }]) assert.throws(() => sso.checkAnswer(bad, re), /읽지 못했습니다/);
-});
-
 test('cancel ends the wait with the given message', async () => {
   const sso = require('../lib/sso');
   const l = await sso.listen('state-x', { timeoutMs: 5000 });

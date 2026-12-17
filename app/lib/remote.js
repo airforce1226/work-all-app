@@ -22,20 +22,20 @@ function sshConfigPath(p) {
 // ssh options shared by every connection. tty=true asks for a terminal (interactive tabs).
 // Background channels (tty=false) use BatchMode: nobody can answer a password prompt there,
 // and a hidden prompt would hang instead of failing with "Permission denied".
-function sshArgs(profile, { tty }) {
+function sshArgs(profile, { tty, connectTimeout = 10 }) {
   const ssh = profile.ssh || {};
   if (!isSafeHost(ssh.host)) throw new Error('ssh.host is not a valid host name');
   if (!isSafeName(ssh.user) || ssh.user.startsWith('-')) throw new Error('ssh.user has characters outside the safe set');
   const port = Number(ssh.port || 22);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('ssh.port is out of range');
-  // ssh.knownHostsFile (an internal build's pinned server keys, lib/edition.js): only those keys are trusted, not
+  // ssh.knownHostsFile (an internal build's pinned server keys, lib/siteserver.js): only those keys are trusted, not
   // the system's known hosts either. Otherwise a server seen for the first time is trusted and remembered
   // (accept-new), a changed key refused.
   const hostKeys = ssh.knownHostsFile ? ['-o', 'StrictHostKeyChecking=yes', '-o', `UserKnownHostsFile=${sshConfigPath(ssh.knownHostsFile)}`,
     '-o', 'GlobalKnownHostsFile=none', '-o', 'UpdateHostKeys=no'] : ['-o', 'StrictHostKeyChecking=accept-new'];
   const args = [tty ? '-t' : '-T', '-p', String(port),
     '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3',
-    ...hostKeys, '-o', 'ConnectTimeout=10'];
+    ...hostKeys, '-o', 'ConnectTimeout=' + connectTimeout];
   if (!tty) args.push('-o', 'BatchMode=yes');
   if (ssh.identityFile) args.push('-i', ssh.identityFile, '-o', 'IdentitiesOnly=yes');
   args.push(ssh.user + '@' + ssh.host);
@@ -60,8 +60,9 @@ const accountOf = (profile) => `${userOf(profile)}@${isLocal(profile) ? 'local' 
 // The program and arguments that reach the work server: ssh for a remote profile, wsl.exe for a local one (the
 // work-all WSL distro: by its System32 path on Windows, never a PATH lookup; WA_WSL for tests). The caller appends
 // exactly one command string (the control channel appends 'sh').
-function launch(sshPath, profile, { tty, wslPath } = {}) {
-  if (!isLocal(profile)) return { file: sshPath, args: sshArgs(profile, { tty }) };
+function launch(sshPath, profile, { tty, wslPath, connectTimeout } = {}) {
+  if (profile.kind === 'server-process') return { file: '/bin/sh', args: ['-c'] };
+  if (!isLocal(profile)) return { file: sshPath, args: sshArgs(profile, { tty, connectTimeout }) };
   const wsl = profile.wsl || {};
   if (typeof wsl.distro !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(wsl.distro)) throw new Error('wsl.distro is not a valid name');
   if (!isSafeName(wsl.user) || wsl.user.startsWith('-')) throw new Error('wsl.user has characters outside the safe set');
@@ -308,44 +309,197 @@ function switchCommand(clientTty, session, window) {
 
 const checkTty = (tty) => { if (!/^\/dev\/[A-Za-z0-9/]+$/.test(tty)) throw new Error('client tty is not a device path'); return tty; };
 
+// display-message -c alone can still select another window as the target pane on tmux 3.4.
+function clientField(clientTty, format) {
+  return `tmux list-clients -F '#{client_tty} ${format}' | awk -v tty='${checkTty(clientTty)}' '$1 == tty { print substr($0, length(tty) + 2); exit }'`;
+}
+
 // The pane client `clientTty` shows (its window's active pane): 'WA_PANE=<id> <panes in the window> <command>'.
 function paneInfoCommand(clientTty) {
-  return `tmux display-message -p -c '${checkTty(clientTty)}' 'WA_PANE=#{pane_id} #{window_panes} #{pane_current_command}'`;
+  return clientField(clientTty, 'WA_PANE=#{pane_id} #{window_panes} #{pane_current_command}');
 }
 
 // Where the panes of the window client `clientTty` shows sit, read when a terminal holds a press (renderer.js
 // setupDragSelect): 'WA_WIN=<window id> <zoomed> <bigger> <status> <status-position>', then one 'WA_LP=' row per
 // pane. A subshell: it runs in the hub's long-lived shell (lib/control.js), which its exit and variable must not touch.
 function paneLayoutCommand(clientTty) {
-  return `(w=$(tmux display-message -p -c '${checkTty(clientTty)}' '#{window_id} #{window_zoomed_flag} #{window_bigger} #{status} #{status-position}') || exit 1; ` +
-    'echo "WA_WIN=$w"; tmux list-panes -t "${w%% *}" -F \'WA_LP=#{pane_id} #{pane_left} #{pane_top} #{pane_width} #{pane_height} #{mouse_any_flag} #{pane_in_mode} #{pane_active}\')';
+  return `(w=$(${clientField(clientTty, '#{window_id} #{window_zoomed_flag} #{window_bigger} #{status} #{status-position}')}); case "$w" in @*) ;; *) exit 1;; esac; ` +
+    'echo "WA_WIN=$w"; tmux display -p -t "${w%% *}" \'WA_LAYOUT=#{window_layout}\'; ' +
+    'tmux list-panes -t "${w%% *}" -F \'WA_LP=#{pane_id} #{pane_left} #{pane_top} #{pane_width} #{pane_height} #{mouse_any_flag} #{pane_in_mode} #{pane_active} #{pane_synchronized} scroll=#{history_size},#{?scroll_position,#{scroll_position},0},#{?pane_mode,#{pane_mode},-},#{alternate_on} cursor=#{cursor_x},#{cursor_y}\')';
 }
 
-// paneLayoutCommand's output -> { window, panes: [{ id, left, top, width, height, mouse }] } in the client's cells (a
-// status line on top moves the panes down), or null. A zoomed window shows its active pane only. mouse: the program
-// in it takes mouse drags (any-motion tracking, not in copy mode), as tmux's MouseDrag1Pane binding decides. Null too
-// for a window bigger than the client (another client's size): the client shows only part of it, so cells do not map.
+// A divider is moved through a pane whose nearest split on that axis owns the divider.
+// Keep the geometry when no such pane is adjacent so the renderer can draw it and leave dragging to tmux.
+// Using an absolute mouse coordinate lets a drag resume immediately after hitting a pane's size limit.
+function paneDividers(encoded, above) {
+  const tokens = encoded.match(/\d+x\d+,\d+,\d+|,\d+(?![\dx])|[{}\[\]]/g) || [];
+  let index = 0;
+  function parse() {
+    const [width, height, x, y] = tokens[index++].split(/[x,]/).map(Number);
+    const next = tokens[index++];
+    if (next.startsWith(',')) return { pane: '%' + next.slice(1), width, height, x, y };
+    const axis = next === '{' ? 'x' : 'y';
+    const children = [];
+    do { children.push(parse()); } while (tokens[index] !== '}' && tokens[index] !== ']');
+    index++;
+    return { axis, children, width, height, x, y };
+  }
+  const findPane = (node, axis) => node.pane || (node.axis === axis ? null : node.children.map((c) => findPane(c, axis)).find(Boolean));
+  const topology = encoded.replace(/\d+x\d+,\d+,\d+/g, '');
+  const dividers = [];
+  function collect(node) {
+    if (!node.children) return;
+    const axis = node.axis;
+    const horizontal = axis === 'x';
+    const start = horizontal ? node.y + above : node.x;
+    const end = start + (horizontal ? node.height : node.width);
+    for (const [i, child] of node.children.entries()) {
+      const next = node.children[i + 1];
+      if (next) {
+        const before = findPane(child, axis);
+        const after = i === node.children.length - 2 ? findPane(next, axis) : null;
+        dividers.push({
+          pane: before || after || null, axis, edge: before ? 'end' : after ? 'start' : null, start, end,
+          at: horizontal ? child.x + child.width : child.y + child.height + above, above, topology,
+        });
+      }
+      collect(child);
+    }
+  }
+  try { collect(parse()); } catch { return []; }
+  return index === tokens.length ? dividers : [];
+}
+
+// paneLayoutCommand's output -> { window, panes: [{ id, left, top, width, height, mouse, active, sync }] } in the
+// client's cells (a status line on top moves the panes down), or null. A zoomed window shows its active pane only.
+// mouse: the program in it takes mouse drags (any-motion tracking, not in copy mode), as tmux's MouseDrag1Pane binding
+// decides. active: the window's active pane. sync: keys typed go to every pane of the window (synchronize-panes), null
+// when tmux does not say (renderer.js setupPromptSelect then leaves the pane alone). Null too for a window bigger than the client (another client's size): the client shows only part of it, so cells do not map.
 function parsePaneLayout(out) {
   const w = /^WA_WIN=(@\d+) ([01]) ([01]) (\S+) (\S+)\s*$/m.exec(String(out));
   if (!w || w[3] === '1') return null;
   const above = w[5] === 'top' && w[4] !== 'off' ? (/^\d+$/.test(w[4]) ? Number(w[4]) : 1) : 0;
   const panes = [];
-  for (const m of String(out).matchAll(/^WA_LP=(%\d+) (\d+) (\d+) (\d+) (\d+) ([01]) ([01]) ([01])\s*$/gm)) {
+  for (const m of String(out).matchAll(/^WA_LP=(%\d+) (\d+) (\d+) (\d+) (\d+) ([01]) ([01]) ([01])(?: ([01]))?(?: +scroll=(\d+),(\d+),([a-z-]+),([01]))?(?: +cursor=(\d+),(\d+))?[ \t\r]*$/gm)) {
     if (w[2] === '1' && m[8] !== '1') continue;
-    panes.push({ id: m[1], left: Number(m[2]), top: Number(m[3]) + above, width: Number(m[4]), height: Number(m[5]), mouse: m[6] === '1' && m[7] === '0' });
+    const pane = { id: m[1], left: Number(m[2]), top: Number(m[3]) + above, width: Number(m[4]), height: Number(m[5]), mouse: m[6] === '1' && m[7] === '0', active: m[8] === '1', sync: m[9] === undefined ? null : m[9] === '1' };
+    if (m[10] !== undefined) pane.scroll = { history: Number(m[10]), offset: Number(m[11]), mode: m[12], alternate: m[13] === '1' };
+    if (m[14] !== undefined && m[7] === '0' && Number(m[14]) <= pane.width && Number(m[15]) < pane.height) {
+      pane.cursor = { x: pane.left + Math.min(Number(m[14]), pane.width - 1), y: pane.top + Number(m[15]) };
+    }
+    panes.push(pane);
   }
-  return panes.length ? { window: w[1], panes } : null;
+  if (!panes.length) return null;
+  const encoded = /^WA_LAYOUT=[0-9a-f]{4},([\dx,{}\[\]]+)$/m.exec(String(out));
+  const dividers = w[2] === '0' && encoded ? paneDividers(encoded[1], above) : [];
+  return dividers.length ? { window: w[1], panes, dividers } : { window: w[1], panes };
+}
+
+// Set an offset from the live bottom of one visible pane. Copy commands never send keys to the running program.
+function scrollPaneCommand(clientTty, window, pane, offset) {
+  if (!/^@\d+$/.test(window) || !/^%\d+$/.test(pane)) throw new Error('invalid pane target');
+  if (!Number.isInteger(offset) || offset < 0 || offset > 2147483647) throw new Error('invalid scroll position');
+  const shown = clientField(clientTty, '#{window_id} #{window_bigger}');
+  return `([ "$(${shown})" = '${window} 0' ] || exit 0
+  set -- $(tmux display -p -t '${pane}' '#{window_id} #{window_zoomed_flag} #{pane_active} #{history_size} #{?scroll_position,#{scroll_position},0} #{?pane_mode,#{pane_mode},-} #{alternate_on}')
+  [ "\${1:-}" = '${window}' ] && [ "$2:$3" != 1:0 ] || exit 0
+  [ "$7" != 1 ] || [ "$6" = copy-mode ] || exit 0
+  want=${offset}
+  if [ "$want" -gt "$4" ]; then want=$4; fi
+  case "$6" in
+    -) if [ "$want" -gt 0 ]; then
+      tmux copy-mode -eH -t '${pane}' \\; send-keys -t '${pane}' -X goto-line "$want" || exit 1
+    fi ;;
+    copy-mode) if [ "$want" -eq 0 ]; then tmux send-keys -t '${pane}' -X cancel || exit 1
+      elif [ "$want" -ne "$5" ]; then tmux send-keys -t '${pane}' -X goto-line "$want" || exit 1
+      fi ;;
+    *) exit 0 ;;
+  esac
+  tmux display -p -t '${pane}' 'WA_SCROLL=#{history_size} #{?scroll_position,#{scroll_position},0} #{?pane_mode,#{pane_mode},-}')
+`;
+}
+
+function movePaneDividerCommand(clientTty, window, pane, axis, edge, at, topology) {
+  if (!/^@\d+$/.test(window) || !/^%\d+$/.test(pane)) throw new Error('invalid pane target');
+  if (axis !== 'x' && axis !== 'y' || edge !== 'start' && edge !== 'end') throw new Error('invalid divider');
+  if (!Number.isInteger(at) || at < 0 || at > 10000) throw new Error('invalid divider position');
+  if (typeof topology !== 'string' || !/^[\d,{}\[\]]{1,4096}$/.test(topology)) throw new Error('invalid pane layout');
+  const shown = clientField(clientTty, '#{window_id} #{window_zoomed_flag} #{window_bigger}');
+  const dim = axis === 'x' ? '#{pane_left} #{pane_width}' : '#{pane_top} #{pane_height}';
+  const coordinate = edge === 'end' ? '$1 + $2' : '$1 - 1';
+  const forward = axis === 'x' ? 'R' : 'D';
+  const backward = axis === 'x' ? 'L' : 'U';
+  return `([ "$(${shown})" = '${window} 0 0' ] || exit 0
+  set -- $(tmux display -p -t '${pane}' '${dim} #{window_id} #{window_layout}')
+  [ "\${3:-}" = '${window}' ] || exit 0
+  current=$(printf '%s' "\${4#*,}" | sed 's/[0-9][0-9]*x[0-9][0-9]*,[0-9][0-9]*,[0-9][0-9]*//g')
+  [ "$current" = '${topology}' ] || exit 0
+  delta=$(( ${at} - (${coordinate}) ))
+  if [ "$delta" -gt 0 ]; then tmux resize-pane -t '${pane}' -${forward} "$delta"
+  elif [ "$delta" -lt 0 ]; then tmux resize-pane -t '${pane}' -${backward} "$((-delta))"
+  fi && printf '%s\\n' WA_RESIZED)
+`;
 }
 
 // Splits the pane client `clientTty` shows, the new pane in that pane's folder and active (as the tmux.conf
 // bindings | and - do): 'h' side by side, 'v' one above the other.
 function splitPaneScript(clientTty, dir) {
   if (dir !== 'h' && dir !== 'v') throw new Error('split direction must be h or v');
-  return `p=$(tmux display-message -p -c '${checkTty(clientTty)}' '#{pane_id}') && tmux split-window -${dir} -t "$p" -c '#{pane_current_path}'`;
+  return `p=$(${clientField(clientTty, '#{pane_id}')}) && [ -n "$p" ] && tmux split-window -${dir} -t "$p" -c '#{pane_current_path}'`;
+}
+
+// Apply a built-in layout to the window the toolbar was opened for, provided the client still shows it.
+const PANE_LAYOUTS = new Set(['even-horizontal', 'even-vertical', 'main-horizontal', 'main-vertical', 'tiled']);
+function selectPaneLayoutCommand(clientTty, window, layout) {
+  if (typeof window !== 'string' || !/^@\d+$/.test(window)) throw new Error('invalid window');
+  if (!PANE_LAYOUTS.has(layout)) throw new Error('invalid layout');
+  const shown = clientField(clientTty, '#{window_id} #{window_panes}');
+  return `(set -- $(${shown})
+  [ "\${1:-}" = '${window}' ] || { echo WA_WINDOW_CHANGED; exit 1; }
+  [ "\${2:-0}" -gt 1 ] || { echo WA_SINGLE_PANE; exit 1; }
+  tmux select-layout -t '${window}' '${layout}')`;
 }
 
 // Closes one pane (and what runs in it); `paneId` from paneInfoCommand. Only while its window keeps another pane,
 // checked in the same command: the last pane would take the window with it. Prints WA_LAST when it was.
+// Clears what is typed in the input box of the agent in pane `paneId` (renderer.js setupPromptSelect): n forward
+// deletes, then n backspaces (extra ones at either end do nothing). tmux sends them itself, and only while that pane
+// is its window's active pane, the window is not synchronised and the pane is not in copy mode, checked in the same
+// command, so a pane switched or synchronize-panes turned on since the box was read gets nothing. Prints WA_SENT, or
+// WA_HELD when it held them back. (tmux 3.4 has no #{!:}; #{?x,0,1} negates.)
+const CLEAR_MAX = 20000;
+const INPUT_READY = '#{&&:#{pane_active},#{&&:#{?pane_synchronized,0,1},#{?pane_in_mode,0,1}}}';
+function clearInputCommand(paneId, n) {
+  if (!/^%\d+$/.test(String(paneId))) throw new Error('pane id must look like %12');
+  if (!Number.isInteger(n) || n < 1 || n > CLEAR_MAX) throw new Error(`key count must be 1..${CLEAR_MAX}`);
+  return `tmux if -F -t '${paneId}' '${INPUT_READY}' 'send-keys -t ${paneId} -N ${n} DC ; send-keys -t ${paneId} -N ${n} BSpace ; display -p WA_SENT' 'display -p WA_HELD'`;
+}
+
+function replaceInputCommand(clientTty, pane, n, text, buffer) {
+  if (!/^%\d+$/.test(pane) || !/^wa-refine-[a-f0-9]{16}$/.test(buffer)) throw new Error('bad pane or buffer');
+  if (!Number.isInteger(n) || n < 1 || n > CLEAR_MAX) throw new Error('bad key count');
+  if (typeof text !== 'string' || !text.trim() || text.length > 12_000 || /[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(text)) throw new Error('입력창에 붙여 넣을 수 없는 글입니다.');
+  const encoded = Buffer.from(text).toString('base64');
+  const shown = clientField(clientTty, '#{pane_id}');
+  const agent = '#{m/r:^(claude|codex|node|bun|[0-9]+[.][0-9]+[.][0-9]+.*)$,#{pane_current_command}}';
+  const ok = `#{&&:${INPUT_READY},#{&&:#{?pane_dead,0,1},${agent}}}`;
+  return `(printf '%s' '${encoded}' | base64 -d | tmux load-buffer -b ${buffer} - || exit 1
+  trap 'tmux delete-buffer -b ${buffer} 2>/dev/null || :' EXIT
+  if [ "$(${shown})" != '${pane}' ]; then printf '%s\\n' WA_HELD; exit 0; fi
+  tmux if -F -t '${pane}' '${ok}' 'send-keys -t ${pane} -N ${n} DC ; send-keys -t ${pane} -N ${n} BSpace ; paste-buffer -dpr -b ${buffer} -t ${pane} ; display -p WA_SENT' 'display -p WA_HELD')`;
+}
+
+// Ends what runs in pane `paneId`: kill-pane, or kill-window when it is the window's only pane (a window cannot be
+// left without one). -> WA_ENDED=pane|window
+function endPaneScript(paneId) {
+  if (!/^%\d+$/.test(String(paneId))) throw new Error('pane id must look like %12');
+  return `(c=$(tmux display-message -p -t '${paneId}' '#{pane_current_command} #{window_panes}' 2>/dev/null) || { echo WA_ERR=missing; exit 1; }
+[ "\${c% *}" = claude ] || { echo WA_ERR=notclaude; exit 1; }
+n=\${c##* }
+if [ "$n" -ge 2 ]; then tmux kill-pane -t '${paneId}' && echo WA_ENDED=pane; else tmux kill-window -t '${paneId}' && echo WA_ENDED=window; fi)
+`;
+}
+
 function killPaneCommand(paneId) {
   if (!/^%\d+$/.test(String(paneId))) throw new Error('pane id must look like %12');
   return `n=$(tmux display-message -p -t '${paneId}' '#{window_panes}') || exit 1; [ "$n" -ge 2 ] || { echo WA_LAST; exit 1; }; tmux kill-pane -t '${paneId}'`;
@@ -541,6 +695,27 @@ function agentWindowScript(session, mainDir, dir, kind, configDir) {
   return s + ')\n';
 }
 
+// The phone's AI 칸 추가: splits window session:window's active pane (side by side when it is wide, else one above the
+// other) in that pane's folder and types the agent's fixed command into the new pane, so it stays a shell after the
+// agent exits. A window of MAX_PANES panes or more gets no more (WA_ERR=full). Prints WA_PANE=%N, WA_ERR=gone or
+// WA_ERR=small (tmux has no room). In a subshell. configDir as agentWindowScript.
+const MAX_PANES = 8;
+function agentPaneScript(session, window, kind, configDir) {
+  if (!(kind in AGENT_COMMANDS)) throw new Error('unknown agent');
+  const t = checkTarget(session, window);
+  const cmd = AGENT_COMMANDS[kind] && configEnv(kind, configDir) + AGENT_COMMANDS[kind];
+  let s = `(s=$(tmux display-message -p -t '${t}' '#{pane_id} #{pane_width} #{pane_height} #{window_panes}' 2>/dev/null) || { echo WA_ERR=gone; exit 0; }\n` +
+    'set -- $s; a=$1; w=$2; h=$3; n=$4\n' +
+    `case "$a" in %[0-9]*) ;; *) echo WA_ERR=gone; exit 0;; esac\n` +
+    `[ "$n" -lt ${MAX_PANES} ] || { echo WA_ERR=full; exit 0; }\n` +
+    'd=-v; [ $((w * 10)) -ge $((h * 25)) ] && d=-h\n' + // a cell is about twice as tall as wide: wide means w >= 2.5 h
+    'p=$(tmux split-window $d -d -P -F \'#{pane_id}\' -t "$a" -c \'#{pane_current_path}\' 2>&1) || { echo "WA_ERR=small $p"; exit 0; }\n' +
+    'case "$p" in %[0-9]*) ;; *) echo "WA_ERR=small $p"; exit 0;; esac\n' +
+    'echo WA_PANE=$p\n';
+  if (cmd) s += `tmux send-keys -t "$p" -l '${cmd}' && tmux send-keys -t "$p" Enter\n`;
+  return s + ')\n';
+}
+
 // 사용량 card click on a window whose pane is a plain shell: types that agent's fixed command (with the
 // account's config folder) into the window's active pane, only while that pane's shell sits at its prompt:
 // not in copy mode, a shell by name, run by this account (not a root shell of sudo -i / su), and itself the
@@ -567,15 +742,16 @@ function runHereScript(session, window, kind, configDir) {
 // notify.log line (server/toast-log.py): "Claude · name (#4s%12 base)<TAB>body" -> { app, session, window, event, pane, body }.
 // pane: the tmux pane id the hook ran in (newer hooks), else null.
 // window is null for lines from an older hook without the index. event: 'stop' (#4s, the turn ended),
-// 'prompt' (#4n, a question or permission prompt) or null (a hook without the kind: never auto-compacted).
+// 'prompt' (#4n, a question or permission prompt), 'handoff' (#4h, a Claude turn that went on in Codex: server/codex_fallback.py)
+// or null (a hook without the kind: never auto-compacted).
 function parseNotifyLine(line) {
   const tab = line.indexOf('\t');
   if (tab < 0) return null;
   const title = line.slice(0, tab);
   const body = line.slice(tab + 1).replace(/\r$/, '');
-  const m = /^(Claude|Codex) · ([^ ]+)(?: \(#(\d+)(?:([sn])(%\d+)?)?)?/.exec(title);
+  const m = /^(Claude|Codex) · ([^ ]+)(?: \(#(\d+)(?:([snh])(%\d+)?)?)?/.exec(title);
   if (!m) return null;
-  const event = m[4] === 's' ? 'stop' : m[4] === 'n' ? 'prompt' : null;
+  const event = { s: 'stop', n: 'prompt', h: 'handoff' }[m[4]] || null;
   return { app: m[1], session: realSession(m[2]), window: m[3] ? Number(m[3]) : null, event, pane: m[5] || null, body };
 }
 
@@ -605,8 +781,8 @@ module.exports = {
   sshConfigPath,
   renameWindowScript, killWindowScript,
   isSafeName, isSafeHost, sshArgs, isLocal, hostLabel, userOf, accountOf, launch, probeScript, parseProbe, projectsScript, parseProjects, parseProjectRoot, buildTree,
-  checkTarget, attachCommand, findClientScript, switchCommand, paneInfoCommand, paneLayoutCommand, parsePaneLayout, splitPaneScript, killPaneCommand, selectPaneCommand, paneName, paneNameCommand, decodePaneName, isGroup, realSession, groupName, attachGroupCommand, groupSwitchScript, groupCleanupScript, selectWindowCommand, newWindowScript, agentWindowScript, runHereScript, AGENT_COMMANDS,
-  DEFAULT_DIRS, isConfigDir, configEnv,
+  checkTarget, attachCommand, findClientScript, switchCommand, paneInfoCommand, paneLayoutCommand, parsePaneLayout, scrollPaneCommand, movePaneDividerCommand, splitPaneScript, selectPaneLayoutCommand, clearInputCommand, replaceInputCommand, CLEAR_MAX, killPaneCommand, endPaneScript, selectPaneCommand, paneName, paneNameCommand, decodePaneName, isGroup, realSession, groupName, attachGroupCommand, groupSwitchScript, groupCleanupScript, selectWindowCommand, newWindowScript, agentWindowScript, agentPaneScript, MAX_PANES, runHereScript, AGENT_COMMANDS,
+  DEFAULT_DIRS, isConfigDir, configEnv, SHELLS,
   isProjectName, newProjectScript, isFolderName, deleteProjectScript, killSessionScript, renameSessionScript,
   parseNotifyLine, classifySshError, btopCommand,
 };

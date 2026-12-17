@@ -2,6 +2,7 @@
 # Sets up a personal AI agent in the account running it (no sudo):  bash /srv/work-all/agent/setup.sh claude codex
 #   claude  Claude Code, from the official installer (~/.local/bin/claude)
 #   codex   Codex, through npm on a node of its own in ~/.local/share/node (checked against nodejs.org's SHA-256)
+#   superpowers  the superpowers plugin for Claude Code (only with claude: local mode of the internal build)
 # then copies the team template next to this script into ~/.claude / ~/.codex (a file already there is kept),
 # installs work-all's notify hook, and runs the logins still missing. work-all's 설정 > AI agent opens a
 # tmux window running this. Safe to run again: what is done is skipped.
@@ -23,15 +24,19 @@ skip() { echo "-- 있어서 건너뜀: $*"; }
 run() { if [ -n "$OFFLINE" ]; then echo "OFFLINE: $*"; else "$@"; fi; }
 fail() { echo "!! $*" >&2; echo "고친 뒤 이 스크립트를 다시 실행하세요: bash $0 ${KINDS[*]}" >&2; exit 1; }
 
-want_claude=''; want_codex=''
+USAGE="사용법: setup.sh [claude] [codex] [superpowers]"
+want_claude=''; want_codex=''; want_superpowers=''
 for k in "$@"; do
   case "$k" in
     claude) want_claude=1 ;;
     codex) want_codex=1 ;;
-    *) echo "사용법: setup.sh [claude] [codex]" >&2; exit 2 ;;
+    superpowers) want_superpowers=1 ;;
+    *) echo "$USAGE" >&2; exit 2 ;;
   esac
 done
-[ -n "$want_claude$want_codex" ] || { echo "사용법: setup.sh [claude] [codex]" >&2; exit 2; }
+[ -n "$want_claude$want_codex" ] || { echo "$USAGE" >&2; exit 2; }
+# superpowers is a Claude Code plugin: asked without claude it has nothing to go into.
+[ -z "$want_superpowers" ] || [ -n "$want_claude" ] || { echo "$USAGE (superpowers는 claude와 같이)" >&2; exit 2; }
 KINDS=("$@")
 
 mkdir -p "$BIN"
@@ -89,6 +94,17 @@ copy() {   # copy <template file> <destination under $HOME>
 step "팀 기본 설정"
 if [ -n "$want_claude" ]; then copy claude/CLAUDE.md .claude/CLAUDE.md; copy claude/settings.json .claude/settings.json; fi
 if [ -n "$want_codex" ]; then copy codex/AGENTS.md .codex/AGENTS.md; copy codex/config.toml .codex/config.toml; fi
+
+# After the template: the install writes the plugin into ~/.claude/settings.json, which a copy after it would skip.
+# Neither command needs a login. The marketplace add is a no-op when it is there already.
+if [ -n "$want_superpowers" ]; then
+  step "superpowers 플러그인"
+  if command -v claude >/dev/null && claude plugin list 2>/dev/null | grep -qF 'superpowers@superpowers-marketplace'; then skip "superpowers"
+  else
+    run claude plugin marketplace add obra/superpowers-marketplace || fail "superpowers 마켓플레이스를 추가하지 못했습니다"
+    run claude plugin install superpowers@superpowers-marketplace || fail "superpowers를 설치하지 못했습니다"
+  fi
+fi
 
 step "work-all 알림 훅"
 if [ -r "$HOOK" ]; then run bash "$HOOK" || fail "알림 훅 설치에 실패했습니다"

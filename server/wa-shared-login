@@ -1,0 +1,1304 @@
+#!/usr/bin/python3 -I
+# The shared Claude login of the work server: an administrator registers one long-lived Claude token (made
+# once with `claude setup-token`), and every work-all account can run Claude without logging in itself.
+# Installed root-owned at /usr/local/sbin/wa-shared-login by server/install-shared-login.sh, which keeps the
+# logins in /etc/work-all/shared-claude.json (root 0600, {"logins": [{"token": "sk-ant-oat01-...", "email": ...}]},
+# or one {"token", "email"} as the first version wrote; several logins: each account gets every one) and
+# runs `wa-shared-login sync` from wa-shared-login.timer (every 2 minutes) and right after a change:
+#   wa-shared-login sync            every member of the groups wa-user, wa-admin and workshare gets the shared token
+#                                   (see apply_home): ~/.claude when it holds no login, every folder once logged in
+#                                   to the shared login's e-mail, else ~/.claude-shared as a second account; a login
+#                                   of another account is never touched. Without a shared login (removed), the
+#                                   copies it wrote are taken away again.
+#   wa-shared-login --check-config FILE   checks a login file before install-shared-login.sh puts it in place
+# Each account is handled by a child that drops to the account's uid/gid without supplementary groups (as
+# wa-usage does), so root never opens a file in a home. A file of the account's own counts as the shared
+# login only when its token is one this server shared (hashes in /var/lib/wa-shared-login/state.json, root 0600),
+# so the account's own login, a broken file, a symlink or a non-directory ~/.claude are left as they are.
+# Next to the token the child writes <folder>/wa-shared-login.json ({"email", "sha256"} of the token, no token):
+# wa-usage counts that folder's usage for the e-mail only while the folder's token has that hash.
+# The token is written with no refresh token and no end: Claude Code uses it as it uses CLAUDE_CODE_OAUTH_TOKEN
+# (`claude auth status` says loggedIn), and an account that runs `claude auth login` gets its own login back.
+# The folder's .claude.json gets hasCompletedOnboarding (only that key, when it is missing), as a login sets it: otherwise
+# Claude Code's first start asks for a login method.
+# Shared Codex (ChatGPT) logins: see the part "The shared Codex logins" below.
+#   wa-shared-login codex-add [--codex FILE] [--force] (--file auth.json | < auth.json)
+#                                                          registers a codex ChatGPT login (replaces the same e-mail's)
+#   wa-shared-login codex-remove [--email EMAIL]           takes one shared Codex login (or all) away again
+# Tests (unprivileged): wa-shared-login sync-home --home DIR --config FILE --state FILE [--codex FILE]
+import argparse
+import base64
+import calendar
+import fcntl
+import hashlib
+import json
+import os
+import re
+import signal
+import stat
+import sys
+import time
+
+CONFIG = '/etc/work-all/shared-claude.json'
+STATE = '/var/lib/wa-shared-login/state.json'
+GROUPS = ('wa-user', 'wa-admin', 'workshare')
+CONFIG_LIMIT = 8192
+CRED_LIMIT = 1 << 20
+CLAUDE_JSON_LIMIT = 16 << 20
+KEEP_HASHES = 1000  # every token ever shared, so an old copy is never taken for a personal login
+CHILD_TIMEOUT = 20
+CHILD_KILL_AFTER = 30  # the parent's limit: a stopped child (SIGSTOP by its own account) is killed
+TOKEN_RE = re.compile(r'^sk-ant-oat\d{2}-[A-Za-z0-9_-]{20,500}$')
+EMAIL_RE = re.compile(r'^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(\.[A-Za-z0-9-]{1,63})+$')
+CRED = '.credentials.json'
+MARK = 'wa-shared-login.json'
+SHARED_DIR = '.claude-shared'  # the second Claude account of an account whose own folders hold their own logins
+
+# Child exit codes.
+CHANGED, SAME, PERSONAL, SKIPPED, FAILED = 0, 10, 11, 12, 13
+WORDS = {CHANGED: 'changed', SAME: 'unchanged', PERSONAL: 'own login kept', SKIPPED: 'skipped', FAILED: 'failed'}
+
+
+def die(msg, code=1):
+    print(f'wa-shared-login: {msg}', file=sys.stderr)
+    sys.exit(code)
+
+
+def sha(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+MAX_LOGINS = 3  # work-all shows ~/.claude-shared, -2 and -3 (app/lib/registry.js defaultAgents)
+
+
+def parse_login(d):
+    if not isinstance(d, dict) or set(d) - {'token', 'email'}:
+        raise ValueError('a login holds only "token" and "email"')
+    token = d.get('token')
+    if not isinstance(token, str) or not TOKEN_RE.match(token.strip()):
+        raise ValueError('the token is not a Claude setup-token (sk-ant-oat01-...): run claude setup-token')
+    email = d.get('email') or ''
+    if not isinstance(email, str) or (email.strip() and not EMAIL_RE.match(email.strip())):
+        raise ValueError('the e-mail is not an e-mail address')
+    return {'token': token.strip(), 'email': email.strip().lower() or None}
+
+
+def parse_config(raw):
+    """The shared logins, in order, from a login file's bytes: {"logins": [{"token", "email"}, ...]}, or one login
+    {"token", "email"} as before. With more than one, each needs its e-mail (a copy is told apart by it), and no
+    e-mail or token twice. ValueError with a reason that never quotes a token."""
+    if len(raw) > CONFIG_LIMIT:
+        raise ValueError('the login file is too big')
+    try:
+        d = json.loads(raw)
+    except ValueError:
+        raise ValueError('the login file is not JSON') from None
+    if isinstance(d, dict) and 'logins' in d:
+        if set(d) != {'logins'} or not isinstance(d['logins'], list):
+            raise ValueError('the login file holds only "logins", a list')
+        logins = [parse_login(x) for x in d['logins']]
+    else:
+        logins = [parse_login(d)]
+    if len(logins) > MAX_LOGINS:
+        raise ValueError(f'at most {MAX_LOGINS} shared logins')
+    if len(logins) > 1 and any(not x['email'] for x in logins):
+        raise ValueError('with more than one shared login each needs its e-mail')
+    if len({x['email'] for x in logins}) < len(logins) or len({x['token'] for x in logins}) < len(logins):
+        raise ValueError('an e-mail or a token is there twice')
+    return logins
+
+
+def read_config(path):
+    """The shared logins ([] when there are none). The file must be root's own and private."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return []
+    except OSError as e:
+        die(f'{path}: {e.strerror}')
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            die(f'{path} is not a regular file')
+        if os.geteuid() == 0 and (st.st_uid != 0 or st.st_mode & 0o077):
+            die(f'{path} must be owned by root with mode 0600')
+        raw = os.read(fd, CONFIG_LIMIT + 1)
+    finally:
+        os.close(fd)
+    try:
+        return parse_config(raw)
+    except ValueError as e:
+        die(f'{path}: {e}')
+
+
+def read_state(path):
+    try:
+        with open(path, 'rb') as f:
+            d = json.loads(f.read(1 << 16))
+        hashes = d.get('hashes') if isinstance(d, dict) else None
+        return [h for h in hashes if isinstance(h, str) and re.match(r'^[0-9a-f]{64}$', h)] if isinstance(hashes, list) else []
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError):
+        die(f'{path} cannot be read; it lists the tokens this server shared, so nothing is changed')
+
+
+def write_atomic(path, data, mode, before=None):
+    """Writes path through a new file and a rename. before: the (dev, ino, size, mtime) path had when it was read
+    (None: it was not there); when the file changed since, nothing is replaced (FileExistsError), so a login
+    Claude Code saved meanwhile stays."""
+    tmp = f'{path}.wa-{os.getpid()}-{os.urandom(4).hex()}'
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+    try:
+        os.write(fd, data)
+        os.fsync(fd)
+    except BaseException:
+        os.close(fd)
+        os.unlink(tmp)
+        raise
+    os.close(fd)
+    if before is not False and identity(path) != before:
+        os.unlink(tmp)
+        raise FileExistsError(path)
+    os.replace(tmp, path)
+
+
+def identity(path):
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def remember(state_path, logins):
+    """Adds the tokens' hashes to the state before they are handed out: a copy is recognized as shared later on."""
+    hashes = read_state(state_path)
+    new = [sha(x['token']) for x in logins]
+    if all(h in hashes for h in new):
+        return hashes
+    hashes = [x for x in hashes if x not in new][-(KEEP_HASHES - len(new)):] + new
+    write_atomic(state_path, (json.dumps({'hashes': hashes}) + '\n').encode(), 0o600, before=False)
+    return hashes
+
+
+def read_small(path, cap):
+    """The bytes of a regular file (no symlink), None when it is not there; OSError otherwise."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError('not a regular file')
+        b = os.read(fd, cap + 1)
+        if len(b) > cap:
+            raise OSError('too big')
+        return b
+    finally:
+        os.close(fd)
+
+
+def cred_doc(raw):
+    """(the whole login file, its access token or ''). The file also keeps other logins (MCP servers' OAuth)."""
+    d = json.loads(raw) if raw is not None else {}  # an empty file may be one being written: ValueError
+    if not isinstance(d, dict):
+        raise ValueError('not an object')
+    o = d.get('claudeAiOauth')
+    tok = o.get('accessToken') if isinstance(o, dict) else None
+    if isinstance(o, dict) and isinstance(o.get('refreshToken'), str) and o['refreshToken']:
+        tok = tok if isinstance(tok, str) and tok else 'refresh-only'  # a login of its own, even without an access token
+    return d, tok if isinstance(tok, str) else ''
+
+
+def claude_json_path(home, name):
+    """Where Claude Code keeps the folder's account and first-run state: ~/.claude.json for ~/.claude (started
+    without CLAUDE_CONFIG_DIR), <folder>/.claude.json for any other folder (CLAUDE_CONFIG_DIR)."""
+    return os.path.join(home, '.claude.json') if name == '.claude' else os.path.join(home, name, '.claude.json')
+
+
+def account_of(path):
+    """(e-mail of the claude.ai login named there or None, whether it names an account of its own at all: an
+    oauthAccount or a Console login's primaryApiKey, whether that is a Console login, whether it could be read).
+    Unreadable or being written: not decided now."""
+    try:
+        raw = read_small(path, CLAUDE_JSON_LIMIT)
+        d = json.loads(raw) if raw is not None else {}
+    except (OSError, ValueError):
+        return None, True, False, False
+    if not isinstance(d, dict):
+        return None, True, False, False
+    a = d.get('oauthAccount')
+    email = a.get('emailAddress') if isinstance(a, dict) else None
+    email = email.strip().lower() if isinstance(email, str) and email.strip() else None
+    return email, bool(a or d.get('primaryApiKey')), bool(d.get('primaryApiKey')), True
+
+
+TAKEOVER_SETTLE = 600  # a login saved this recently (or after its .claude.json) may be half way: decided later
+
+
+def recent(path):
+    """Changed within TAKEOVER_SETTLE (or cannot be looked at): maybe being written."""
+    try:
+        return os.lstat(path).st_mtime > time.time() - TAKEOVER_SETTLE
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
+def apply_folder(home, name, logins, hashes, fill):
+    """One Claude config folder of the home, with the account's own rights. A copy this server wrote is kept on
+    its login's current token (told by the marker's e-mail; taken back when its login is no longer shared); a
+    folder once logged in to a shared login's own e-mail (its own OAuth of that account, maybe expired) is brought
+    onto that login; a folder without any login takes fill (a login, or None: left empty).
+    Returns (child exit code, state, e-mail of the login it holds): state is held, personal, empty, or pending
+    (a read failure or a race: decided next run, and no ~/.claude-shared is made meanwhile)."""
+    folder = os.path.join(home, name)
+    try:
+        st = os.lstat(folder)
+        if not stat.S_ISDIR(st.st_mode):
+            return SKIPPED, 'personal', None  # a symlink or a file: the account set it up its own way
+    except FileNotFoundError:
+        if fill is None:
+            return SAME, 'empty', None
+        os.mkdir(folder, 0o700)
+    cred, mark = os.path.join(folder, CRED), os.path.join(folder, MARK)
+    try:
+        before = identity(cred)
+        raw = read_small(cred, CRED_LIMIT)
+        doc, tok = cred_doc(raw)
+    except (OSError, ValueError):
+        # Unreadable, broken or empty: it stays. Changed lately it may be one being written: decided later; an old
+        # broken file is the account's own business.
+        return SKIPPED, 'pending' if recent(cred) else 'personal', None
+    ours = tok != '' and tok != 'refresh-only' and sha(tok) in hashes
+    target = None
+    if ours:
+        target = next((x for x in logins if x['token'] == tok), None)
+        if target is None:
+            try:
+                m = json.loads(read_small(mark, 4096) or b'{}')
+            except (OSError, ValueError):
+                m = {}
+            em = m.get('email') if isinstance(m, dict) else None
+            target = next((x for x in logins if em and x['email'] == em), None)
+            if target is None and len(logins) == 1 and not logins[0]['email']:
+                target = logins[0]  # one login without an e-mail: every older copy is its
+    else:
+        jpath = claude_json_path(home, name)
+        email, own, console, ok = account_of(jpath)
+        if not ok:
+            return PERSONAL, 'pending' if recent(jpath) else 'personal', None
+        if name == '.claude' and os.path.lexists(os.path.join(folder, '.claude.json')):
+            # Run with CLAUDE_CONFIG_DIR=~/.claude, Claude Code keeps the account there: that one counts too.
+            e2, own2, console2, ok2 = account_of(os.path.join(folder, '.claude.json'))
+            if not ok2:
+                return PERSONAL, 'pending' if recent(os.path.join(folder, '.claude.json')) else 'personal', None
+            if e2 and e2 != email:
+                email, own = None, True
+            console = console or console2
+        same = None if console or not email else next((x for x in logins if x['email'] == email), None)
+        if same is not None and tok:
+            # Taking over a live login of a shared e-mail: not while it may be half saved (a /login to another
+            # account writes the token before the account): the token must be older than its .claude.json and
+            # than TAKEOVER_SETTLE.
+            try:
+                tm, jm = os.lstat(cred).st_mtime, os.lstat(jpath).st_mtime
+            except OSError:
+                return PERSONAL, 'pending', None
+            if tm > jm or tm > time.time() - TAKEOVER_SETTLE:
+                return PERSONAL, 'pending', None
+        if same is not None:
+            target = same
+        elif tok or own:
+            return PERSONAL, 'personal', None
+        elif fill is None:
+            return SAME, 'empty', None
+        else:
+            target = fill
+    if target is None and fill is not None:
+        target, tok = fill, ''  # a copy of a login no longer shared, in a folder that takes one: the other one
+    if target is None:
+        # A copy of a login no longer shared: taken back. Only the Claude login: an MCP server's login stays.
+        del doc['claudeAiOauth']
+        try:
+            if doc:
+                write_atomic(cred, (json.dumps(doc) + '\n').encode(), 0o600, before)
+            elif identity(cred) == before:
+                os.unlink(cred)
+            else:
+                raise FileExistsError(cred)
+        except FileExistsError:
+            return SKIPPED, 'pending', None  # Claude Code saved it meanwhile: looked at again next run
+        try:
+            os.unlink(mark)
+        except FileNotFoundError:
+            pass
+        return CHANGED, 'empty', None
+    changed = False
+    if tok != target['token']:
+        doc['claudeAiOauth'] = {'accessToken': target['token'], 'refreshToken': None, 'expiresAt': None,
+                                'scopes': ['user:inference'], 'subscriptionType': None}
+        try:
+            write_atomic(cred, (json.dumps(doc) + '\n').encode(), 0o600, before)
+        except FileExistsError:
+            return SKIPPED, 'pending', None  # a login saved meanwhile stays; looked at again next run
+        changed = True
+    want = (json.dumps({'email': target['email'], 'sha256': sha(target['token'])}) + '\n').encode()
+    try:
+        have = read_small(mark, 4096)
+    except OSError:
+        have = None
+    if have != want:
+        try:
+            write_atomic(mark, want, 0o600, before=False)
+        except FileExistsError:
+            pass
+        changed = True
+    if onboarded(claude_json_path(home, name)):
+        changed = True
+    return (CHANGED if changed else SAME), 'held', target['email'] or ''
+
+
+def shared_names(n):
+    """~/.claude-shared, ~/.claude-shared-2, ...: the folders made for shared logins an account has nowhere else."""
+    return [SHARED_DIR] + [f'{SHARED_DIR}-{i}' for i in range(2, n + 1)]
+
+
+def apply_home(home, logins, hashes):
+    """Runs with the account's own rights; logins: the shared logins in order ([]: none, copies taken back).
+    Every ~/.claude-* folder holding a copy or once logged in to a shared e-mail is brought onto that login; then
+    ~/.claude, when it holds no login, takes the first shared login the account has nowhere else (the first one
+    when it has them all); and each shared login still missing goes into ~/.claude-shared, ~/.claude-shared-2 ...
+    as another Claude account (work-all shows them as 공용 Claude, 공용 Claude 2). Logins of other accounts are
+    never touched. Returns a child exit code: failed, changed, else ~/.claude's (own login kept, skipped,
+    unchanged)."""
+    codes, held, states, pending = {}, set(), {}, False
+    try:
+        names = sorted(n for n in os.listdir(home) if n.startswith('.claude-'))
+    except OSError:
+        names, pending = [], True
+
+    def run(name, fill):
+        nonlocal pending
+        try:
+            code, state, email = apply_folder(home, name, logins, hashes, fill)
+        except Exception:
+            code, state, email = FAILED, 'pending', None
+        codes[name], states[name] = code, state
+        pending = pending or state == 'pending'
+        if state == 'held':
+            held.add(email)
+
+    for n in names:
+        run(n, None)
+    first = next((x for x in logins if (x['email'] or '') not in held), logins[0] if logins else None)
+    # A folder not decided now may hold a login: ~/.claude waits too, or it could take a second copy for good.
+    run('.claude', None if pending else first)
+    if logins and not pending:
+        missing = [x for x in logins if (x['email'] or '') not in held]
+        free = [n for n in shared_names(MAX_LOGINS) if states.get(n, 'empty') == 'empty']
+        for x, n in zip(missing, free):
+            run(n, x)
+    all_codes = list(codes.values())
+    for c in (FAILED, CHANGED):
+        if c in all_codes:
+            return c
+    return codes['.claude']
+
+
+def onboarded(path):
+    """Marks Claude Code's first-run screens done in the folder's .claude.json (hasCompletedOnboarding), as a
+    login does: without it a first start asks for a login method although the shared login is there. Only a
+    missing or false key is set, the rest of the file stays; a broken file or a symlink is left alone. True when
+    written."""
+    try:
+        before = identity(path)
+        raw = read_small(path, CLAUDE_JSON_LIMIT)
+        d = json.loads(raw) if raw is not None else {}  # empty: maybe being written, ValueError
+    except (OSError, ValueError):
+        return False
+    if not isinstance(d, dict) or d.get('hasCompletedOnboarding') is True:
+        return False
+    d['hasCompletedOnboarding'] = True
+    try:
+        write_atomic(path, (json.dumps(d, indent=2) + '\n').encode(), 0o600, before)
+    except FileExistsError:
+        return False  # Claude Code wrote it meanwhile: next run
+    return True
+
+
+# --- The shared Codex logins ---------------------------------------------------------------------------
+# Codex keeps no long-lived token: its ChatGPT login (CODEX_HOME/auth.json) holds an access token for 10 days and
+# a refresh token that each refresh replaces (the old one is refused from then on), so plain copies would break
+# each other. The server keeps one original per login in CODEX_STORE (root 0600), and only the root parent ever
+# uses its refresh token: it refreshes the original once a day (CODEX_REFRESH_AGE), or when its access token ends
+# within 8 days, and hands out copies whose refresh_token is empty (as the Claude copies have refreshToken null),
+# so no codex can spend or rotate the shared refresh token. codex 0.177 loads such a file (TokenData.refresh_token
+# is a plain String; its own external-token logins keep it empty) and works with its access token. It refreshes
+# only 5 minutes before that ends, or after a 401, and each time first reads auth.json again and takes a changed
+# login found there instead of refreshing: the newer copy the server wrote meanwhile. A refresh it still tries
+# fails without touching auth.json (the failure is kept in memory for that login only, until the file changes).
+# Every run gives each account the current copy with the folder rules of Claude (~/.codex when it holds no login,
+# any ~/.codex-* once logged in to the shared e-mail and account, else ~/.codex-shared, -2, -3), writing under
+# codex's own locks (auth.lock, auth.json.lock). The children never use the network and never see a refresh
+# token, and the parent never opens a file in a home.
+CODEX_STORE = '/var/lib/wa-shared-login/codex.json'
+CODEX_STORE_LIMIT = 1 << 20
+AUTH = 'auth.json'
+CODEX_SHARED_DIR = '.codex-shared'
+TOKEN_URL = 'https://auth.openai.com/oauth/token'  # codex-rs login/src/auth/manager.rs REFRESH_TOKEN_URL
+CODEX_ISSUER = 'https://auth.openai.com'
+CODEX_CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann'  # codex-rs CLIENT_ID
+CODEX_REFRESH_AGE = 86400  # an original refreshed a day ago is refreshed again
+CODEX_REFRESH_LEFT = 8 * 86400  # so is one whose access token ends within 8 days
+CODEX_MIN_AGE = 3600  # never refreshed again sooner (nor sooner than half the access token's life, when shorter)
+CODEX_RETRY = 900  # after a refresh that failed on the way (network, server error)
+CODEX_LOCK_WAIT = 3
+CODEX_CHILD_BUDGET = 8  # seconds a child may wait for codex's locks, its folders together (CHILD_TIMEOUT is 20)
+CODEX_STORE_WAIT = 60
+CODEX_SOCKET_TIMEOUT = 20  # each connect and read of a refresh
+CODEX_DEADLINE = 60  # a whole refresh, its one retry included; wa-shared-login.service's TimeoutStopSec is well above
+CODEX_FAILED = 100  # added to a child's exit code when only its Codex part failed
+CODEX_TROUBLE = 3  # sync's exit code when only the Codex logins had trouble (the unit counts it as success)
+JWT_LIMIT = 16384
+TOKEN_CHARS = re.compile(r'^[A-Za-z0-9._~+/=-]{1,16384}$')
+TIME_RE = re.compile(r'^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.(\d{1,9}))?(Z|[+-]\d\d:\d\d)$')
+# What this server decides in a copy: these top-level fields and tokens' TOKEN_KEYS (codex-rs AuthDotJson, TokenData).
+# Other keys codex writes (agent_identity, which it adds to a ChatGPT login without a refresh) stay as they are.
+OURS = ('auth_mode', 'OPENAI_API_KEY', 'last_refresh')
+TOKEN_KEYS = ('id_token', 'access_token', 'refresh_token', 'account_id', 'oauth_provenance', 'login_owner_id')
+MODE_KEYS = ('personal_access_token', 'bedrock_api_key', 'bedrock_access_keys')  # make it another kind of login
+
+
+def when(s):
+    """A last_refresh (RFC 3339) in nanoseconds since 1970; 0 when it is missing or not one."""
+    m = TIME_RE.match(s) if isinstance(s, str) else None
+    if not m:
+        return 0
+    y, mo, d, h, mi, se = (int(x) for x in m.group(1, 2, 3, 4, 5, 6))
+    if not (1 <= mo <= 12 and 1 <= d <= 31 and h < 24 and mi < 60 and se < 61):
+        return 0
+    secs = calendar.timegm((y, mo, d, h, mi, se, 0, 0, 0))
+    tz = m.group(8)
+    if tz != 'Z':
+        off = int(tz[1:3]) * 3600 + int(tz[4:6]) * 60
+        secs -= off if tz[0] == '+' else -off
+    return secs * 10 ** 9 + int((m.group(7) or '0').ljust(9, '0'))
+
+
+def stamp(t):
+    """t (seconds) as codex writes last_refresh."""
+    return time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(int(t))) + '.%06dZ' % int((t % 1) * 1e6)
+
+
+def jwt_claims(tok):
+    """The claims of a JWT, not verified (ValueError when it is not one)."""
+    if not isinstance(tok, str) or not 0 < len(tok) <= JWT_LIMIT or tok.count('.') != 2:
+        raise ValueError('not a token')
+    part = tok.split('.')[1]
+    d = json.loads(base64.urlsafe_b64decode(part + '=' * (-len(part) % 4)))
+    if not isinstance(d, dict):
+        raise ValueError('not a token')
+    return d
+
+
+def codex_who(tokens):
+    """(e-mail, ChatGPT account id, ChatGPT user id) of a codex login's tokens, from the id token's claims, else
+    the access token's (as codex and wa-usage read them); the account id of auth.json's account_id when it has
+    one. ValueError without an e-mail."""
+    email = account = user = None
+    for key in ('id_token', 'access_token'):
+        if not tokens.get(key):
+            continue
+        try:
+            c = jwt_claims(tokens[key])
+        except ValueError:
+            if key == 'id_token':
+                raise
+            continue
+        prof, auth = c.get('https://api.openai.com/profile'), c.get('https://api.openai.com/auth')
+        prof, auth = (prof if isinstance(prof, dict) else {}), (auth if isinstance(auth, dict) else {})
+        email = email or c.get('email') or prof.get('email')
+        account = account or auth.get('chatgpt_account_id')
+        user = user or auth.get('chatgpt_user_id') or auth.get('user_id')
+    if isinstance(tokens.get('account_id'), str) and tokens['account_id']:
+        account = tokens['account_id']
+    if not isinstance(email, str) or not EMAIL_RE.match(email.strip()):
+        raise ValueError('the login names no e-mail')
+    return email.strip().lower(), (account if isinstance(account, str) else None), (user if isinstance(user, str) else None)
+
+
+def chatgpt_login(d):
+    """Whether codex reads auth.json d as a ChatGPT login (codex-rs AuthDotJson::resolved_mode)."""
+    mode = d.get('auth_mode')
+    return mode == 'chatgpt' or (mode is None and all(d.get(k) is None for k in ('OPENAI_API_KEY',) + MODE_KEYS))
+
+
+def parse_codex_auth(d):
+    """The e-mail of a codex ChatGPT login (its auth.json, parsed) fit to be shared. ValueError with a reason that
+    never quotes a token."""
+    if not isinstance(d, dict):
+        raise ValueError('not the auth.json of a codex login')
+    if not chatgpt_login(d) or d.get('OPENAI_API_KEY'):
+        raise ValueError('an API key login is not shared: log in with ChatGPT (codex login)')
+    t = d.get('tokens')
+    if not isinstance(t, dict):
+        raise ValueError('the login holds no ChatGPT tokens')
+    for k in ('id_token', 'access_token', 'refresh_token'):
+        if not isinstance(t.get(k), str) or not TOKEN_CHARS.match(t[k]):
+            raise ValueError(f'the login\'s {k} is missing or not a token')
+    if not isinstance(t.get('account_id'), str) or not t['account_id'] or len(t['account_id']) > 200:
+        raise ValueError('the login names no account (account_id): log in again with a newer codex')
+    p = t.get('oauth_provenance')
+    if p is not None and (not isinstance(p, dict) or str(p.get('issuer', '')).rstrip('/') != CODEX_ISSUER):
+        raise ValueError('the login was not made at auth.openai.com')
+    if d.get('last_refresh') is not None and not when(d['last_refresh']):
+        raise ValueError('last_refresh is not a time')
+    return codex_who(t)[0]
+
+
+def read_codex(path):
+    """The shared Codex logins and what the server keeps on them: {"logins": [{"email", "auth" (the original
+    auth.json), "next_try" (no refresh before then), "refused" (why it is not refreshed any more, or null),
+    "unverified" (an answer to a refresh that did not pass the checks, kept since it holds the only refresh token
+    that still works: {"auth", "why"}, or null)}], "hashes": [sha256 of every access token handed out], "spent":
+    [sha256 of the refresh tokens the server used up]}; an empty one when there is none. ValueError when it cannot be used: nothing is changed then."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return {'logins': [], 'hashes': [], 'spent': []}
+    except OSError as e:
+        raise ValueError(e.strerror) from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError('not a regular file')
+        if os.geteuid() == 0 and (st.st_uid != 0 or st.st_mode & 0o077):
+            raise ValueError('must be owned by root with mode 0600')
+        raw = os.read(fd, CODEX_STORE_LIMIT + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > CODEX_STORE_LIMIT:
+        raise ValueError('too big')
+    try:
+        d = json.loads(raw)
+    except ValueError:
+        raise ValueError('not JSON') from None
+    if not isinstance(d, dict) or not isinstance(d.get('logins'), list) or len(d['logins']) > MAX_LOGINS:
+        raise ValueError(f'holds "logins", a list of at most {MAX_LOGINS}')
+    logins = []
+    for x in d['logins']:
+        if not isinstance(x, dict) or parse_codex_auth(x.get('auth')) != x.get('email'):
+            raise ValueError('a login does not match its e-mail')
+        nt, rf, uv = x.get('next_try', 0), x.get('refused'), x.get('unverified')
+        logins.append({'email': x['email'], 'auth': x['auth'], 'next_try': nt if isinstance(nt, (int, float)) else 0,
+                       'refused': rf if isinstance(rf, str) else None, 'unverified': uv if isinstance(uv, dict) else None})
+    if len({x['email'] for x in logins}) < len(logins):
+        raise ValueError('an e-mail is there twice')
+    lists = {k: [h for h in d.get(k, []) if isinstance(h, str) and re.match(r'^[0-9a-f]{64}$', h)]
+             if isinstance(d.get(k, []), list) else [] for k in ('hashes', 'spent')}
+    return {'logins': logins, **lists}
+
+
+def write_codex(path, store):
+    """Writes the store so that it outlives a power cut: the file is synced before the rename, its folder after."""
+    store['hashes'] = store['hashes'][-KEEP_HASHES:]
+    store['spent'] = store['spent'][-KEEP_HASHES:]
+    write_atomic(path, (json.dumps(store) + '\n').encode(), 0o600, before=False)
+    fd = os.open(os.path.dirname(os.path.abspath(path)), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def lock_file(path, wait):
+    """An exclusive flock on path (made 0600 when missing); BlockingIOError after wait seconds."""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError('not a regular file')
+        end = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+            except BlockingIOError:
+                if time.monotonic() > end:
+                    raise
+                time.sleep(0.05)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def codex_copy(auth):
+    """What an account gets of an original: the same login with an empty refresh token, so its codex never
+    refreshes it (the server does)."""
+    c = json.loads(json.dumps(auth))
+    c['tokens']['refresh_token'] = ''
+    return c
+
+
+def remember_codex(path, store):
+    """Adds the originals' access tokens to the hashes before copies are handed out (written at once): a copy is
+    told from a login of the account's own by its empty refresh token and an access token handed out."""
+    new = [sha(x['auth']['tokens']['access_token']) for x in store['logins']]
+    if not all(h in store['hashes'] for h in new):
+        store['hashes'] = [h for h in store['hashes'] if h not in new] + new
+        write_codex(path, store)
+
+
+def codex_view(store):
+    """What a child needs: the copies (no refresh token) and the hashes of the access tokens handed out."""
+    logins = [{'email': x['email'], 'account': x['auth']['tokens']['account_id'], 'copy': codex_copy(x['auth'])}
+              for x in store['logins']]
+    return {'logins': logins, 'hashes': set(store['hashes'])}
+
+
+def is_copy(doc, copy):
+    """Whether auth.json doc holds copy in every field this server decides; keys codex adds (agent_identity) and
+    the way it writes last_refresh do not count, so they never make a rewrite."""
+    t = doc.get('tokens')
+    return (isinstance(t, dict) and all(doc.get(k) == copy.get(k) for k in ('auth_mode', 'OPENAI_API_KEY'))
+            and when(doc.get('last_refresh')) == when(copy.get('last_refresh'))
+            and all(t.get(k) == copy['tokens'].get(k) for k in TOKEN_KEYS))
+
+
+def with_extras(doc, copy):
+    """copy, keeping what else codex wrote in doc (a login of the same account), but nothing that changes its kind."""
+    out = {k: v for k, v in doc.items() if k not in OURS + MODE_KEYS + ('tokens',)}
+    out.update(copy)
+    t = doc.get('tokens') if isinstance(doc.get('tokens'), dict) else {}
+    out['tokens'] = {**{k: v for k, v in t.items() if k not in TOKEN_KEYS}, **copy['tokens']}
+    return out
+
+
+def codex_write(folder, path, data, before, wait):
+    """Replaces (data None: removes) a folder's auth.json under codex's own locks, only while it is still the
+    file that was read (FileExistsError); BlockingIOError while a codex holds the locks after wait seconds."""
+    fds = []
+    try:
+        for n in ('auth.lock', 'auth.json.lock'):  # the order codex takes them in (persist_tokens, then the commit)
+            fds.append(lock_file(os.path.join(folder, n), wait))
+        if data is not None:
+            write_atomic(path, data, 0o600, before)
+        elif identity(path) == before:
+            os.unlink(path)
+        else:
+            raise FileExistsError(path)
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
+def apply_codex_folder(home, name, view, fill, end):
+    """One codex folder (CODEX_HOME) of the home, with the account's own rights. A folder whose login names a
+    shared login's e-mail and account (an older copy, or a login of that account the account made itself) is
+    brought onto its copy; a copy of a login no longer shared is taken back; a folder without auth.json takes fill
+    (a login, or None: left empty); any other login stays, also one of the shared e-mail in another workspace.
+    Waits for codex's locks until end (time.monotonic()) at most. Returns (child exit code, state as apply_folder's,
+    e-mail held)."""
+    folder = os.path.join(home, name)
+    try:
+        if not stat.S_ISDIR(os.lstat(folder).st_mode):
+            return SKIPPED, 'personal', None  # a symlink or a file: the account set it up its own way
+    except FileNotFoundError:
+        if fill is None:
+            return SAME, 'empty', None
+        os.mkdir(folder, 0o700)
+    path = os.path.join(folder, AUTH)
+    try:
+        before = identity(path)
+        raw = read_small(path, CRED_LIMIT)
+        doc = json.loads(raw) if raw is not None else None  # empty: maybe being written, ValueError
+        if doc is not None and not isinstance(doc, dict):
+            raise ValueError('not an object')
+    except (OSError, ValueError):
+        return SKIPPED, 'pending' if recent(path) else 'personal', None
+    tokens = doc.get('tokens') if doc else None
+    tokens = tokens if isinstance(tokens, dict) else {}
+    try:
+        who = codex_who(tokens) if tokens and chatgpt_login(doc) else None
+    except ValueError:
+        who = None
+    target = next((x for x in view['logins'] if who and (x['email'], x['account']) == who[:2]), None)
+    at = tokens.get('access_token')
+    ours = tokens.get('refresh_token') == '' and isinstance(at, str) and sha(at) in view['hashes']
+    wait = max(0.0, min(CODEX_LOCK_WAIT, end - time.monotonic()))
+    new = target['copy'] if target else None
+    if doc is None:
+        if fill is None:
+            return SAME, 'empty', None
+        target = fill
+    elif target is None:
+        if not ours:
+            return PERSONAL, 'personal', None
+        if fill is None:  # a copy of a login no longer shared: taken back
+            try:
+                codex_write(folder, path, None, before, wait)
+            except (FileExistsError, BlockingIOError):
+                return SKIPPED, 'pending', None
+            return CHANGED, 'empty', None
+        target = fill
+    if new is None:  # an empty folder, or a copy of a login no longer shared
+        new = target['copy']
+    elif is_copy(doc, new):
+        return SAME, 'held', target['email']
+    else:
+        new = with_extras(doc, new)
+    try:
+        codex_write(folder, path, (json.dumps(new, indent=2) + '\n').encode(), before, wait)
+    except (FileExistsError, BlockingIOError):
+        return SKIPPED, 'pending', None  # a codex saved it meanwhile, or holds the lock: next run
+    return CHANGED, 'held', target['email']
+
+
+def apply_codex_home(home, view, budget=CODEX_CHILD_BUDGET):
+    """apply_home for codex: every ~/.codex-* folder first, then ~/.codex (fill: the first shared login the account
+    has nowhere else), then ~/.codex-shared, -2 ... for the shared logins still missing (work-all: 공용 Codex,
+    공용 Codex 2). Codex's locks are waited for budget seconds in all; after that a folder a codex holds is left
+    for the next run. -> child exit code."""
+    logins = view['logins']
+    end = time.monotonic() + budget
+    if not logins and not view['hashes']:
+        return SAME
+    codes, held, states, pending = {}, set(), {}, False
+    try:
+        names = sorted(n for n in os.listdir(home) if n.startswith('.codex-'))
+    except OSError:
+        names, pending = [], True
+
+    def run(name, fill):
+        nonlocal pending
+        try:
+            code, state, email = apply_codex_folder(home, name, view, fill, end)
+        except Exception:
+            code, state, email = FAILED, 'pending', None
+        codes[name], states[name] = code, state
+        pending = pending or state == 'pending'
+        if state == 'held':
+            held.add(email)
+
+    for n in names:
+        run(n, None)
+    first = next((x for x in logins if x['email'] not in held), logins[0] if logins else None)
+    run('.codex', None if pending else first)
+    if logins and not pending:
+        missing = [x for x in logins if x['email'] not in held]
+        free = [n for n in [CODEX_SHARED_DIR] + [f'{CODEX_SHARED_DIR}-{i}' for i in range(2, MAX_LOGINS + 1)]
+                if states.get(n, 'empty') == 'empty']
+        for x, n in zip(missing, free):
+            run(n, x)
+    return merge(*[c for c in (FAILED, CHANGED) if c in codes.values()], codes['.codex'])
+
+
+def merge(*codes):
+    """The child exit code of several: failed, else changed, else the first one (Claude's ~/.claude)."""
+    for c in (FAILED, CHANGED):
+        if c in codes:
+            return c
+    return codes[0]
+
+
+def token_url():
+    """The refresh endpoint; tests (never root) may name a fake one on 127.0.0.1."""
+    u = os.environ.get('WA_SHARED_LOGIN_TEST_TOKEN_URL', '')
+    if os.geteuid() != 0 and re.match(r'^http://127\.0\.0\.1:\d{1,5}/[A-Za-z0-9/_.-]*$', u):
+        return u
+    return TOKEN_URL
+
+
+def net_limits():
+    """(seconds for each connect and read, seconds for the whole refresh); tests (never root) may set them as
+    WA_SHARED_LOGIN_TEST_TIMEOUT=EACH/TOTAL."""
+    m = re.match(r'^(\d{1,2}(?:\.\d{1,3})?)/(\d{1,2}(?:\.\d{1,3})?)$', os.environ.get('WA_SHARED_LOGIN_TEST_TIMEOUT', ''))
+    if os.geteuid() != 0 and m and float(m.group(1)) > 0 and float(m.group(2)) > 0:
+        return float(m.group(1)), float(m.group(2))
+    return CODEX_SOCKET_TIMEOUT, CODEX_DEADLINE
+
+
+class Deadline(BaseException):
+    """The whole refresh took too long. Not an OSError, so that nothing on the way (socket.create_connection tries
+    each address of the host in turn) takes it for one failed try."""
+
+
+def refresh_tokens(rt):
+    """Refreshes a ChatGPT login as codex does (POST JSON grant_type=refresh_token); when the answer is lost on the
+    way (no connection, a timeout or a reset, maybe after the server took the request) it is sent once more at
+    once, all within net_limits() (never a retry after that). -> ('ok', the answer, a JSON object not checked
+    yet), ('refused', why) when this refresh token will never work again, ('failed', why) to try again later.
+    Neither the request nor the answer is ever printed."""
+    import http.client
+    import urllib.error
+    import urllib.request
+    url = token_url()
+    each, total = net_limits()
+    body = json.dumps({'client_id': CODEX_CLIENT_ID, 'grant_type': 'refresh_token', 'refresh_token': rt,
+                       'refresh_reason': 'scheduled'}).encode()
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({})) if url != TOKEN_URL else urllib.request.build_opener()
+    late = ('failed', f'no answer within {total:g} s')
+    armed, raw, end = [True], None, time.monotonic() + total
+
+    def ring(*_):
+        if armed[0]:
+            armed[0] = False
+            raise Deadline()
+
+    old = signal.signal(signal.SIGALRM, ring)
+    signal.setitimer(signal.ITIMER_REAL, total)  # also ends a DNS lookup once the resolver gives up (resolv.conf)
+    try:
+        for attempt in (1, 2):
+            if not armed[0] or time.monotonic() >= end:
+                return late
+            req = urllib.request.Request(url, data=body, method='POST', headers={
+                'Content-Type': 'application/json', 'Accept': 'application/json', 'User-Agent': 'wa-shared-login'})
+            try:
+                with opener.open(req, timeout=max(0.1, min(each, end - time.monotonic()))) as r:
+                    raw = r.read(1 << 17)
+                    armed[0] = False  # the answer is here: a late alarm must not throw it away
+                break
+            except urllib.error.HTTPError as e:
+                try:
+                    d = json.loads(e.read(1 << 16))
+                except Exception:
+                    d = None
+                err = d.get('error') if isinstance(d, dict) else None
+                code = err.get('code') if isinstance(err, dict) else err
+                code = code.lower() if isinstance(code, str) and re.match(r'^[A-Za-z_]{1,40}$', code) else None
+                if e.code == 401 or code in ('refresh_token_expired', 'refresh_token_reused', 'refresh_token_invalidated') \
+                        or (e.code == 400 and code == 'invalid_grant'):
+                    return 'refused', code or f'HTTP {e.code}'
+                return 'failed', f'HTTP {e.code}'
+            except (OSError, http.client.HTTPException, ValueError) as e:
+                if not armed[0] or time.monotonic() >= end:
+                    return late
+                if attempt == 2:
+                    return 'failed', type(e).__name__
+    except Deadline:
+        if raw is None:
+            return late
+    finally:
+        armed[0] = False
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+    try:
+        d = json.loads(raw)
+    except ValueError:
+        return 'failed', 'the answer is not JSON'
+    if not isinstance(d, dict) or not any(d.get(k) is not None for k in ('id_token', 'access_token', 'refresh_token')):
+        return 'failed', 'no token in the answer'
+    return 'ok', d
+
+
+def check_answer(auth, got, x):
+    """(why auth, x's original with a refresh answer's tokens got, cannot become x's original or None, a warning
+    for the journal or None)."""
+    if not isinstance(got.get('access_token'), str):
+        return 'no access token in the answer', None
+    for k, v in got.items():
+        if not isinstance(v, str) or not TOKEN_CHARS.match(v):
+            return f'the answer\'s {k} is not a token', None
+    try:
+        email, account, user = codex_who(got)
+    except ValueError:
+        return 'the answer names no e-mail', None
+    t = x['auth']['tokens']
+    if email != x['email']:
+        return 'the answer names another e-mail', None
+    if account and account != t['account_id']:
+        return 'the answer names another account', None
+    try:
+        if parse_codex_auth(auth) != x['email']:
+            return 'the answer names another e-mail', None
+    except ValueError as e:
+        return str(e), None
+    mine = codex_who(t)[2]
+    if user and mine and user != mine:
+        return None, 'the answer names another user id for the same e-mail and account'
+    return None, None
+
+
+def checked(auth, got, x):
+    """check_answer, where any error is a failed check."""
+    try:
+        return check_answer(auth, got, x)
+    except Exception as e:
+        return f'the check failed ({type(e).__name__})', None
+
+
+def adopt(path, store, x, auth):
+    """Makes auth (checked) x's original and writes the store."""
+    x.update(auth=auth, next_try=0, refused=None, unverified=None)
+    h = sha(auth['tokens']['access_token'])
+    store['hashes'] = [y for y in store['hashes'] if y != h] + [h]
+    write_codex(path, store)
+
+
+def renew(path, store, x, now):
+    """Refreshes login x's original. The old refresh token is spent once the server answered, so the answer is
+    written to the store first of all (x["unverified"], "not checked yet"); then, when it passes the checks (same
+    e-mail and account), it becomes x's original; else it stays there, never handed out, and x is marked refused,
+    so nothing is lost and an admin can look. Signals wait meanwhile, so a stop never loses the new refresh token.
+    -> ('ok', a warning or None), ('unverified', why), or refresh_tokens' ('refused' | 'failed', why)."""
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT, signal.SIGHUP})
+    try:
+        rt = x['auth']['tokens']['refresh_token']
+        try:
+            result, d = refresh_tokens(rt)
+        except Deadline:  # rang just as refresh_tokens returned
+            return 'failed', 'no answer in time'
+        if result != 'ok':
+            if result == 'refused':
+                store['spent'] = store['spent'] + [sha(rt)]
+            return result, d
+        got = {k: d[k] for k in ('id_token', 'access_token', 'refresh_token') if d.get(k) is not None}
+        auth = json.loads(json.dumps(x['auth']))
+        auth['tokens'].update(got)
+        auth['last_refresh'] = stamp(now)
+        x['unverified'] = {'auth': auth, 'why': UNCHECKED}
+        store['spent'] = store['spent'] + [sha(rt)]
+        write_codex(path, store)
+        why, warning = checked(auth, got, x)
+        if why:
+            x['unverified']['why'] = why
+            x['refused'] = f'the answer to its refresh is kept unverified: {why}'
+            write_codex(path, store)
+            return 'unverified', why
+        adopt(path, store, x, auth)
+        return 'ok', warning
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
+
+
+UNCHECKED = 'not checked yet'
+
+
+def codex_due(auth, now):
+    """Whether an original is refreshed now: a day after its last refresh, or when its access token ends within 8
+    days; never within an hour of the last one. With a short-lived access token (exp - iat), half its life
+    stands for both the hour and the 8 days."""
+    num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)  # noqa: E731
+    try:
+        c = jwt_claims(auth['tokens']['access_token'])
+    except ValueError:
+        c = {}
+    exp, iat = c.get('exp'), c.get('iat')
+    half = (exp - iat) / 2 if num(exp) and num(iat) and exp > iat else None
+    age = now - when(auth.get('last_refresh')) / 1e9
+    if age < (min(CODEX_MIN_AGE, half) if half else CODEX_MIN_AGE):
+        return False
+    if age >= CODEX_REFRESH_AGE:
+        return True
+    return num(exp) and exp - now < (min(CODEX_REFRESH_LEFT, half) if half else CODEX_REFRESH_LEFT)
+
+
+def codex_round(path, store, now, say):
+    """Before the copies are handed out: refreshes each original that is due. A login with an answer waiting in
+    "unverified" is never refreshed (its old refresh token is spent): one a run left "not checked yet" is checked
+    now and taken when it passes. -> whether a login is in trouble (refused, kept unverified, or its refresh
+    failed now)."""
+    trouble = False
+    for x in store['logins']:
+        uv = x['unverified']
+        if uv is not None:
+            if uv.get('why') == UNCHECKED:
+                auth = uv.get('auth')
+                t = auth.get('tokens') if isinstance(auth, dict) else None
+                if isinstance(t, dict):
+                    got = {k: t[k] for k in ('id_token', 'access_token', 'refresh_token') if t.get(k) is not None}
+                    why, warning = checked(auth, got, x)
+                else:
+                    why, warning = 'the answer kept is not a login', None
+                if not why:
+                    adopt(path, store, x, auth)
+                    say(f'shared Codex login {x["email"]}: took the refresh answer an earlier run saved'
+                        + (f' ({warning}, taken all the same)' if warning else ''))
+                    continue
+                uv['why'] = why
+            why = uv.get('why')
+            if x['refused'] != f'the answer to its refresh is kept unverified: {why}':  # said once, not every run
+                x['refused'] = f'the answer to its refresh is kept unverified: {why}'
+                write_codex(path, store)
+                say(f'shared Codex login {x["email"]}: the server answered its refresh, but {why}; the answer is kept '
+                    f'in {path} (not handed out) and the login is not refreshed again: check it and register the login again')
+            trouble = True
+            continue
+        if x['refused'] or now < x['next_try'] or not codex_due(x['auth'], now):
+            trouble = trouble or bool(x['refused'])
+            continue
+        result, why = renew(path, store, x, now)
+        if result == 'ok':
+            say(f'shared Codex login {x["email"]}: refreshed' + (f' ({why}, taken all the same)' if why else ''))
+            continue
+        trouble = True
+        if result == 'unverified':
+            say(f'shared Codex login {x["email"]}: the server answered its refresh, but {why}; the answer is kept in '
+                f'{path} (not handed out) and the login is not refreshed again: check it and register the login again')
+            continue
+        if result == 'refused':
+            x['refused'] = why
+        else:
+            x['next_try'] = now + CODEX_RETRY
+        write_codex(path, store)
+        say(f'shared Codex login {x["email"]}: refresh failed ({why})')
+    return trouble
+
+
+def open_codex(path, say):
+    """(lock fd, store) for a sync; (None, None) when the store cannot be used (said why)."""
+    fd = None
+    try:
+        fd = lock_file(path + '.lock', CODEX_STORE_WAIT)
+        store = read_codex(path)
+        remember_codex(path, store)
+        return fd, store
+    except (OSError, ValueError) as e:
+        if fd is not None:
+            os.close(fd)
+        say(f'{path}: {e}; the shared Codex logins are left as they are')
+        return None, None
+
+
+def codex_summary(store):
+    parts = []
+    for x in store['logins']:
+        state = f'not refreshed ({x["refused"]}): register it again' if x['refused'] else 'last refreshed ' + str(x['auth'].get('last_refresh'))
+        parts.append(f'{x["email"]} {state}')
+    return 'shared Codex logins ' + '; '.join(parts) if parts else 'no shared Codex login'
+
+
+def codex_add(path, raw, force=False):
+    """Registers a codex login (auth.json bytes): replaces the original of the same e-mail or adds one. Refused:
+    a login whose refresh token the server already used up, and (unless force) an older login of the account
+    the server keeps, which would put back a refresh token the server's refreshes have replaced."""
+    if len(raw) > CRED_LIMIT:
+        die('the login file is too big')
+    try:
+        auth = json.loads(raw)
+    except ValueError:
+        die('the login file is not JSON')
+    try:
+        email = parse_codex_auth(auth)
+    except ValueError as e:
+        die(str(e))
+    fd = lock_file(path + '.lock', 600)
+    try:
+        store = read_codex(path)
+        if sha(auth['tokens']['refresh_token']) in store['spent']:
+            die('the server has refreshed this login since, so its refresh token no longer works: log in again and '
+                'register the new login')
+        found = next((x for x in store['logins'] if x['email'] == email), None)
+        if (found and not force and found['auth']['tokens']['account_id'] == auth['tokens']['account_id']
+                and when(found['auth'].get('last_refresh')) > when(auth.get('last_refresh'))):
+            die('the server keeps a newer login of this account (refreshed after this file was saved), and this '
+                'file\'s refresh token may no longer work: log in again, or register it anyway with --force')
+        if found is None and len(store['logins']) >= MAX_LOGINS:
+            die(f'at most {MAX_LOGINS} shared Codex logins')
+        new = {'email': email, 'auth': auth, 'next_try': 0, 'refused': None, 'unverified': None}
+        store['logins'] = [new if x is found else x for x in store['logins']] + ([] if found else [new])
+        store['hashes'].append(sha(auth['tokens']['access_token']))
+        write_codex(path, store)
+    finally:
+        os.close(fd)
+    print(f'{"replaced" if found else "added"} {email} ({len(store["logins"])} shared Codex logins)')
+
+
+def codex_remove(path, email):
+    fd = lock_file(path + '.lock', 600)
+    try:
+        store = read_codex(path)
+        keep = [x for x in store['logins'] if email and x['email'] != email.strip().lower()]
+        if len(keep) == len(store['logins']):
+            die('no shared Codex login with that e-mail' if email else 'no shared Codex login')
+        store['logins'] = keep  # the hashes stay: the copies handed out are taken back
+        write_codex(path, store)
+    finally:
+        os.close(fd)
+    print(f'{len(keep)} shared Codex logins left')
+
+
+def drop_privileges(pw):
+    os.setgroups([])
+    os.setgid(pw.pw_gid)
+    os.setuid(pw.pw_uid)
+    if os.getresuid() != (pw.pw_uid,) * 3 or os.getresgid() != (pw.pw_gid,) * 3 or 0 in os.getgroups():
+        os._exit(FAILED)
+    try:
+        os.setuid(0)
+    except PermissionError:
+        return
+    os._exit(FAILED)
+
+
+def accounts():
+    import grp
+    import pwd
+    names = set()
+    for g in GROUPS:
+        try:
+            names.update(grp.getgrnam(g).gr_mem)
+        except KeyError:
+            pass
+    out = []
+    for n in sorted(names):
+        try:
+            pw = pwd.getpwnam(n)
+        except KeyError:
+            continue
+        if pw.pw_uid == 0 or pw.pw_gid == 0 or not os.path.isabs(pw.pw_dir):
+            continue
+        try:
+            st = os.lstat(pw.pw_dir)
+        except OSError:
+            continue
+        if stat.S_ISDIR(st.st_mode) and st.st_uid == pw.pw_uid:
+            out.append(pw)
+    return out
+
+
+def run_child(pw, logins, hashes, view):
+    """One account in a child with its rights: the Claude logins and the Codex copies (view None: none this time).
+    -> the child's exit code, plus CODEX_FAILED when only its Codex part failed."""
+    pid = os.fork()
+    if pid == 0:
+        code = FAILED
+        try:
+            signal.alarm(CHILD_TIMEOUT)
+            drop_privileges(pw)
+            os.umask(0o077)
+            code = apply_home(pw.pw_dir, logins, hashes)
+            if view is not None:
+                c2 = apply_codex_home(pw.pw_dir, view)
+                code = code + CODEX_FAILED if c2 == FAILED else merge(code, c2)
+        except BaseException:
+            code = FAILED
+        os._exit(code)
+    end = time.monotonic() + CHILD_KILL_AFTER
+    while True:
+        done, status = os.waitpid(pid, os.WNOHANG)
+        if done:
+            return os.waitstatus_to_exitcode(status) if os.WIFEXITED(status) else FAILED
+        if time.monotonic() > end:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            return FAILED
+        time.sleep(0.05)
+
+
+def sync(config, state, codex):
+    """-> 0, 1 when a Claude login could not be handed out (or a child failed altogether), CODEX_TROUBLE when only
+    the Codex logins had trouble: the journal says what, and install-shared-login.sh's Claude steps go on."""
+    if os.geteuid() != 0:
+        die('sync runs as root (sync-home is the unprivileged test)')
+    logins = read_config(config)
+    hashes = remember(state, logins) if logins else read_state(state)
+    notes = []
+    fd, store = open_codex(codex, notes.append)
+    counts, codex_bad = {}, store is None
+    try:
+        view = None
+        if store is not None:
+            view = codex_view(store)
+            try:
+                codex_bad = codex_round(codex, store, time.time(), notes.append)
+                view = codex_view(store)
+            except Exception as e:  # the copies as they were; the Claude logins are handed out all the same
+                codex_bad = True
+                notes.append(f'shared Codex logins: the refresh round stopped ({type(e).__name__}); the copies stay as they were')
+        for pw in accounts():
+            code = run_child(pw, logins, hashes, view)
+            if code >= CODEX_FAILED:
+                code -= CODEX_FAILED
+                codex_bad = True
+                print(f'{pw.pw_name}: shared Codex login failed')
+            code = code if code in WORDS else FAILED
+            counts[code] = counts.get(code, 0) + 1
+            if code in (CHANGED, FAILED):
+                what = 'shared logins brought up to date' if code == CHANGED else WORDS[code]
+                print(f'{pw.pw_name}: {what}')
+    finally:
+        if fd is not None:
+            os.close(fd)
+    for n in notes:
+        print(n)
+    summary = ', '.join(f'{WORDS[c]} {n}' for c, n in sorted(counts.items())) or 'no accounts'
+    names = ', '.join(x['email'] or '(no e-mail)' for x in logins)
+    print(f'{"shared logins " + names if logins else "no shared login"}: {summary}')
+    if store is not None:
+        print(codex_summary(store))
+    return 1 if counts.get(FAILED) else CODEX_TROUBLE if codex_bad else 0
+
+
+def main():
+    p = argparse.ArgumentParser(prog='wa-shared-login')
+    p.add_argument('--check-config', metavar='FILE')
+    p.add_argument('cmd', nargs='?', choices=['sync', 'sync-home', 'codex-add', 'codex-remove'])
+    p.add_argument('--home')
+    p.add_argument('--config', default=CONFIG)
+    p.add_argument('--state', default=STATE)
+    p.add_argument('--codex')
+    p.add_argument('--email')
+    p.add_argument('--file', help='codex-add: the auth.json to register (else standard input)')
+    p.add_argument('--force', action='store_true', help='codex-add: also over a newer login of the same account')
+    a = p.parse_args()
+    if a.cmd == 'codex-add':
+        if a.file:  # root reads a file in someone's folder: no symlink, no FIFO or device, never more than a login
+            try:
+                raw = read_small(a.file, CRED_LIMIT)
+            except OSError as e:
+                die(f'{a.file}: {e.strerror or e}')
+            if raw is None:
+                die(f'{a.file} is not there')
+        else:
+            raw = sys.stdin.buffer.read(CRED_LIMIT + 1)
+        codex_add(a.codex or CODEX_STORE, raw, a.force)
+        return 0
+    if a.cmd == 'codex-remove':
+        codex_remove(a.codex or CODEX_STORE, a.email)
+        return 0
+    if a.check_config:
+        try:
+            raw = read_small(a.check_config, CONFIG_LIMIT)
+            if raw is None:
+                raise ValueError('the login file is missing')
+            parse_config(raw)
+        except (OSError, ValueError) as e:
+            die(str(e))
+        return 0
+    if a.cmd == 'sync':
+        return sync(a.config, a.state, a.codex or CODEX_STORE)
+    if a.cmd == 'sync-home':
+        if os.geteuid() == 0:
+            die('sync-home is for tests and never runs as root')
+        if not a.home:
+            die('sync-home needs --home')
+        logins = read_config(a.config)
+        hashes = remember(a.state, logins) if logins else read_state(a.state)
+        notes = []
+        fd, store = open_codex(a.codex, notes.append) if a.codex else (None, None)
+        try:
+            code = apply_home(a.home, logins, hashes)
+            if store is not None:
+                view = codex_view(store)
+                try:
+                    codex_round(a.codex, store, time.time(), notes.append)
+                    view = codex_view(store)
+                except Exception as e:
+                    notes.append(f'shared Codex logins: the refresh round stopped ({type(e).__name__}); the copies stay as they were')
+                code = merge(code, apply_codex_home(a.home, view))
+        finally:
+            if fd is not None:
+                os.close(fd)
+        print(WORDS.get(code, 'failed'))
+        for n in notes:
+            print(n, file=sys.stderr)
+        return 0
+    p.print_usage(sys.stderr)
+    return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())

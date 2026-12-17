@@ -9,14 +9,16 @@ const NAMED_INSTALL_MIN = '2.4.4'; // `--install <distro> --name --location` nee
 
 // wsl.exe prints its own messages as UTF-16LE (usually without BOM); output of commands run inside
 // the distro is UTF-8. Telling them apart: any NUL byte (Hangul text has few NULs, so no ratio).
-function decodeWslOutput(buf) {
+// keepCR: carriage returns stay (a progress bar redrawn in place, lib/localsetup.js liveLine).
+function decodeWslOutput(buf, { keepCR = false } = {}) {
   if (!buf || !buf.length) return '';
   let b = buf;
   let utf16 = false;
   if (b.length >= 2 && b[0] === 0xff && b[1] === 0xfe) { b = b.subarray(2); utf16 = true; }
   else utf16 = b.length >= 2 && b.includes(0); // UTF-8 text never holds a NUL byte
   const s = utf16 ? b.subarray(0, b.length - (b.length % 2)).toString('utf16le') : b.toString('utf8');
-  return s.replace(/^﻿/, '').replace(/\r/g, '');
+  const t = s.replace(/^﻿/, '');
+  return keepCR ? t : t.replace(/\r/g, '');
 }
 
 // `wsl -l -v`. The header is localized, so only the column order (name, state, version) is used and

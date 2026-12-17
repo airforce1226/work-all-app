@@ -405,9 +405,11 @@ test('a 사용량 card click starts its agent in a shell pane, switches a Claude
   const withClaude = { activePane: '%1', claude: true, codex: false, agents: [{ pane: '%1', kind: 'claude', folder: '.claude' }] };
   assert.strictEqual(cardAction(tab, withClaude, claude, null), 'switch');
   assert.strictEqual(cardAction(tab, withClaude, claude, 'c1'), 'same');
-  assert.strictEqual(cardAction(tab, withClaude, codex, 'c1'), 'other');
+  assert.strictEqual(cardAction(tab, withClaude, codex, 'c1'), 'handoff', 'a Codex card takes over a Claude\'s conversation');
+  assert.strictEqual(cardAction(tab, { activePane: '%1', claude: true, codex: false }, codex, null), 'handoff', 'logins not read yet');
   const withCodex = { activePane: '%1', claude: false, codex: true, agents: [{ pane: '%1', kind: 'codex', folder: '.codex' }] };
   assert.strictEqual(cardAction(tab, withCodex, codex, null), 'noswitch');
+  assert.strictEqual(cardAction(tab, withCodex, claude, null), 'other', 'no way back from Codex to Claude');
   // An agent in another pane of the window: the active pane is the one typed into.
   assert.strictEqual(cardAction(tab, { ...withClaude, activePane: '%2' }, claude, null), 'start');
   // Logins not read yet: the window's kind stands for the pane's.
@@ -415,6 +417,47 @@ test('a 사용량 card click starts its agent in a shell pane, switches a Claude
   assert.strictEqual(cardAction(null, shell, claude, null), null);
   assert.strictEqual(cardAction({ kind: 'tool', id: 'local' }, shell, claude, null), null);
   assert.strictEqual(cardAction(tab, shell, { ...claude, server: 'srv-1' }, null), null, 'another server\'s agent cannot start here');
+});
+
+test('AI Flow models are grouped independently of registered accounts and follow the selected pane', () => {
+  const { aiFlowUsageRows, cardAction, paneAgentCard } = require('../renderer/common');
+  const registered = { id: 'c1', kind: 'claude', server: 'main' };
+  const native = { kind: 'claude', model: 'chosen-model', folder: '.claude', pane: '%1' };
+  const flow = { ...native, provider: 'ai-flow', modelName: 'Chosen Model', pane: '%2' };
+  const target = { index: 2, activePane: '%2', agents: [native, flow] };
+  const tab = { kind: 'window', session: 'project', window: 2 };
+  const projects = [{ session: 'project', windows: [target, { index: 3, agents: [{ ...flow, modelName: null, pane: '%3' },
+    { ...flow, kind: 'codex', model: 'other-model', modelName: null, pane: '%4' }] }] }];
+  assert.deepStrictEqual(aiFlowUsageRows(projects, tab), [
+    { kind: 'claude', model: 'chosen-model', name: 'Chosen Model', count: 2, current: true },
+    { kind: 'codex', model: 'other-model', name: 'other-model', count: 1, current: false },
+  ]);
+  assert.strictEqual(paneAgentCard(tab, target, [registered], 'main'), null);
+  assert.strictEqual(cardAction(tab, target, registered, registered.id), 'ai-flow');
+  assert.strictEqual(paneAgentCard(tab, { ...target, activePane: '%1' }, [registered], 'main'), registered.id);
+  assert.ok(aiFlowUsageRows(projects, { ...tab, window: 9 }).every((row) => !row.current));
+  assert.deepStrictEqual(aiFlowUsageRows([], tab), []);
+});
+
+test('AI Flow cards: one per offered or running tool, started like a subscription card in a shell pane', () => {
+  const { aiFlowCards, aiFlowCardAction } = require('../renderer/common');
+  const flow = { kind: 'claude', provider: 'ai-flow', model: 'coder', modelName: 'Coder', pane: '%2' };
+  const target = { index: 2, activePane: '%2', agents: [flow] };
+  const tab = { kind: 'window', session: 'project', window: 2 };
+  const projects = [{ session: 'project', windows: [target, { index: 3, agents: [{ ...flow, pane: '%3' }, { ...flow, model: 'big', modelName: null, pane: '%4' }] }] }];
+  const cards = aiFlowCards(projects, tab, ['codex']);
+  assert.deepStrictEqual(cards.map((c) => [c.kind, c.count, c.current, c.models.length]), [['claude', 3, true, 2], ['codex', 0, false, 0]]);
+  assert.deepStrictEqual(aiFlowCards([], tab, []), []);
+  assert.deepStrictEqual(aiFlowCards([], tab, ['claude', 'other']).map((c) => c.kind), ['claude']);
+  assert.strictEqual(aiFlowCardAction(tab, target, 'claude'), 'same');
+  assert.strictEqual(aiFlowCardAction(tab, target, 'codex'), 'other');
+  const shell = { index: 2, activePane: '%9', agents: [flow] };
+  assert.strictEqual(aiFlowCardAction(tab, shell, 'codex'), 'start');
+  assert.strictEqual(aiFlowCardAction(tab, { ...shell, agents: [{ kind: 'claude', folder: '.claude', pane: '%9' }] }, 'claude'), 'other', 'a subscription Claude is not replaced');
+  assert.strictEqual(aiFlowCardAction(tab, { index: 2, activePane: '%1', agents: [], claude: true }, 'claude'), 'other', 'agents not read yet');
+  assert.strictEqual(aiFlowCardAction(tab, { index: 2, activePane: '%1' }, 'claude'), 'start');
+  assert.strictEqual(aiFlowCardAction(null, shell, 'claude'), null);
+  assert.strictEqual(aiFlowCardAction({ kind: 'tool', id: 'x' }, shell, 'claude'), null);
 });
 
 test('the session tabs keep a dragged order, default SSH then RDP, and survive a broken kept value', () => {
@@ -455,7 +498,7 @@ test('shortcut names follow the OS, and a Mac is told by navigator.platform', ()
 
 test('local mode hides exactly the server-only features, and nothing while not in local mode', () => {
   const { LOCAL_HIDDEN, localHidden, setLocalMode } = require('../renderer/common');
-  const keys = ['accounts', 'account-requests', 'team-usage', 'audit-log', 'team-chat', 'shared-folder', 'server-update-channel', 'memory-guard', 'phone-apk-cache'];
+  const keys = ['accounts', 'account-requests', 'team-usage', 'audit-log', 'shared-folder', 'server-update-channel', 'memory-guard', 'phone-apk-cache'];
   assert.deepStrictEqual([...LOCAL_HIDDEN].sort(), [...keys].sort());
   try {
     setLocalMode(false);
@@ -464,4 +507,134 @@ test('local mode hides exactly the server-only features, and nothing while not i
     for (const k of keys) assert.strictEqual(localHidden(k), true, k);
     assert.throws(() => localHidden('files'), /unknown/, 'a key outside the list is a typo, not a feature');
   } finally { setLocalMode(false); }
+});
+
+test('the empty-main guide never draws over a page tab, and speaks of this PC in local mode', () => {
+  const fs = require('fs');
+  const path = require('path');
+  const src = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'renderer.js'), 'utf8');
+  // placeholderCover itself, run with a fake main area: hidden while any cell shows a page, shown again after.
+  const body = /\nfunction placeholderCover\(\) \{\n([\s\S]*?)\n\}\n/.exec(src);
+  assert.ok(body, 'placeholderCover is there');
+  const p = { hidden: false };
+  let cells = [];
+  const cover = new Function('$', 'allCells', body[1]);
+  const $ = (id) => ({ querySelector: (sel) => (id === 'panes' && sel === '.placeholder' ? p : null) });
+  cover($, () => cells);
+  assert.strictEqual(p.hidden, false, 'no tab: the guide shows');
+  cells = [{ tab: null }, { tab: { kind: 'page', id: 'settings' } }];
+  cover($, () => cells);
+  assert.strictEqual(p.hidden, true, '설정 open in any cell: hidden');
+  cells = [{ tab: null }];
+  cover($, () => cells);
+  assert.strictEqual(p.hidden, false, 'the last page tab closed: back');
+  // Every way the guide or a message is drawn or the cells change runs it; CSS lets [hidden] win over display: flex.
+  assert.match(src, /\$\('panes'\)\.querySelector\('\.placeholder'\)\?\.remove\(\);\n  else placeholderCover\(\);/, 'syncCells');
+  assert.match(src, /p\.replaceChildren\(\.\.\.\(spinning[^\n]*\n  placeholderCover\(\);/, 'placeholder()');
+  assert.match(src, /renderLauncher\(p\);\n  placeholderCover\(\);\n\}/, 'emptyMain()');
+  const css = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'style.css'), 'utf8');
+  assert.match(css, /\.placeholder\[hidden\] \{ display: none; \}/);
+  // Local mode: no company server in the intro or 설정 > AI 프로그램 설치.
+  assert.match(src, /local \? '이 PC의 WSL 안에 있는 내 작업 공간을 이 창에서 씁니다\.' : '회사 서버에 있는 내 작업 공간을 이 창에서 씁니다\.'/);
+  assert.match(src, /local \? 'PC를 끄거나 절전하면 하던 일도 멈춥니다\.' : '내 PC를 꺼도 서버에서 하던 일은 그대로 남습니다\.'/);
+  assert.match(src, /isLocalMode\(\) \? 'Claude Code·Codex를 이 PC의 work-all Linux에 설치합니다\./);
+});
+
+test('wonAmount shows the AI Flow cost in whole won, and under 1 won as 1원 미만', () => {
+  const { wonAmount } = require('../renderer/common');
+  assert.strictEqual(wonAmount(7.2433), '₩7');
+  assert.strictEqual(wonAmount(7.5), '₩8');
+  assert.strictEqual(wonAmount(123456.7891), '₩123,457');
+  assert.strictEqual(wonAmount(0.0042), '1원 미만');
+  assert.strictEqual(wonAmount(0), '₩0');
+  assert.strictEqual(wonAmount(-0.3), '₩0');
+  assert.strictEqual(wonAmount(7.2433, 'en'), '₩7');
+});
+
+test('aiFlowWorking: an AI Flow agent at work anywhere; a subscription agent or an idle one does not count', () => {
+  const { aiFlowWorking } = require('../renderer/common');
+  const tree = (...agents) => [{ session: 's', windows: [{ index: 0, agents: [] }, { index: 1, agents }] }];
+  assert.strictEqual(aiFlowWorking(tree({ provider: 'ai-flow', status: 'busy' })), true);
+  assert.strictEqual(aiFlowWorking(tree({ provider: 'ai-flow', status: 'shell' })), true);
+  assert.strictEqual(aiFlowWorking(tree({ provider: 'ai-flow', status: 'idle' }, { status: 'busy' })), false);
+  assert.strictEqual(aiFlowWorking(tree({ provider: 'ai-flow' })), false);
+  assert.strictEqual(aiFlowWorking([{ session: 's' }]), false);
+  assert.strictEqual(aiFlowWorking(null), false);
+});
+
+test('countedAmount counts from the old amount up to the new one, fastest at first', () => {
+  const { countedAmount } = require('../renderer/common');
+  assert.strictEqual(countedAmount(100, 200, 0), 100);
+  assert.strictEqual(countedAmount(100, 200, -1), 100);
+  assert.strictEqual(countedAmount(100, 200, 1), 200);
+  assert.strictEqual(countedAmount(100, 200, Infinity), 200);
+  assert.strictEqual(countedAmount(100, 200, 0.5), 187.5);
+  const steps = [0.1, 0.2, 0.3, 0.4].map((t) => countedAmount(0, 1000, t));
+  for (let i = 1; i < steps.length; i++) assert.ok(steps[i] > steps[i - 1] && steps[i] - steps[i - 1] < steps[0]);
+});
+
+test('accountName maps a company-style id to a server account name; the rule still decides', () => {
+  const { accountName, ACCOUNT_RE } = require('../renderer/common');
+  const cases = [['hong.gd', 'hong_gd'], ['Kim-JH', 'kim_jh'], [' Park.Min-Su ', 'park_min_su'], ['hong.gd@corp.example', 'hong_gd'], ['kimnew', 'kimnew'], [null, '']];
+  for (const [id, want] of cases) assert.strictEqual(accountName(id), want, String(id));
+  for (const id of ['hong.gd', 'Kim-JH', 'a.b-c']) assert.match(accountName(id), ACCOUNT_RE, id);
+  for (const id of ['1lee', '김철수', 'a', 'x'.repeat(33)]) assert.doesNotMatch(accountName(id), ACCOUNT_RE, `${id}: still refused, not silently fixed`);
+});
+
+test('사용량 AI Flow link card: each state of a link, and lib/ai-flow.js failures as the person reads them', async () => {
+  const { aiFlowLinkView, aiFlowLinkFailure, errText } = require('../renderer/common');
+  assert.deepStrictEqual(aiFlowLinkView({ state: 'idle' }), { text: '연결하면 회사 AI로 작업을 시킬 수 있습니다.', actions: ['connect'] });
+  assert.deepStrictEqual(aiFlowLinkView(null).actions, ['connect']);
+  assert.deepStrictEqual(aiFlowLinkView({ state: 'waiting', code: '' }).actions, ['cancel'], 'the browser not open yet');
+  const waiting = aiFlowLinkView({ state: 'waiting', code: 'ABCD-1234' });
+  assert.strictEqual(waiting.text, '브라우저에 보이는 코드가 ABCD-1234인지 확인하고 승인하세요');
+  assert.match(waiting.hint, /사용 승인이 필요합니다/);
+  assert.deepStrictEqual(waiting.actions, ['cancel', 'apply']);
+  // The messages lib/ai-flow.js really throws, as they come over IPC.
+  const flow = require('../lib/ai-flow');
+  const origin = 'https://ai.example.test';
+  const json = (data, status = 200) => new Response(JSON.stringify(data), { status });
+  const start = (expires = 60) => json({ device_code: 'device-code-for-a-fresh-workstation', user_code: 'ABCD-1234', interval: 1, expires_in: expires });
+  const failed = async (responses) => {
+    try { await flow.pair(origin, { open: () => {}, wait: async () => {}, fetchImpl: async () => responses.shift()() }); } catch (e) { return `Error invoking remote method 'wa:ai-flow-connect': Error: ${e.message}`; }
+    throw new Error('linked');
+  };
+  const view = (raw) => aiFlowLinkView({ state: 'failed', message: errText({ message: raw }) });
+  const denied = view(await failed([() => start(), () => json({ status: 'denied' })]));
+  assert.strictEqual(denied.text, '연결이 승인되지 않았습니다. 다시 연결하세요.');
+  assert.deepStrictEqual(denied.actions, ['retry', 'apply']);
+  const notApproved = view(await failed([() => start(), () => json({ status: 'denied', reason: 'not_approved', access_token: null, expires_at: null })]));
+  assert.strictEqual(notApproved.text, 'AI Flow에서 코드 에이전트 사용 승인이 필요합니다. 신청하고 관리자 승인을 받은 뒤 다시 연결하세요.');
+  assert.deepStrictEqual(notApproved.actions, ['apply', 'retry']);
+  const expired = view(await failed([() => start(1)]));
+  assert.strictEqual(expired.text, '연결 코드가 만료되었습니다. 다시 연결하세요.');
+  assert.match(expired.hint, /신청하고 관리자 승인/, 'no approval leaves the device pending until its code runs out');
+  assert.deepStrictEqual(expired.actions, ['retry', 'apply']);
+  for (const status of [401, 403]) {
+    const refused = view(await failed([() => json({ detail: '이 도구를 연결하려면 사용 승인이 필요합니다.' }, status)]));
+    assert.strictEqual(refused.text, 'AI Flow에서 코드 에이전트 사용 승인이 필요합니다. 신청하고 관리자 승인을 받은 뒤 다시 연결하세요.');
+    assert.deepStrictEqual(refused.actions, ['apply', 'retry']);
+  }
+  const offline = view(await failed([() => { throw new TypeError('fetch failed'); }]));
+  assert.deepStrictEqual(offline, { text: 'AI Flow에 연결할 수 없습니다. 네트워크를 확인하세요.', actions: ['retry'] });
+  const other = view(await failed([() => json({}, 500)]));
+  assert.deepStrictEqual(other, { text: 'AI Flow 연결 응답을 확인할 수 없습니다', actions: ['retry'] });
+  assert.strictEqual(aiFlowLinkFailure("Error invoking remote method 'wa:ai-flow-connect': Error: AI Flow 연결을 취소했습니다"), 'cancel');
+  assert.deepStrictEqual(view('AI Flow 연결을 취소했습니다').actions, ['connect']);
+});
+
+test('사용량 AI Flow card links through 설정 > AI Flow\'s own flow, and only where AI Flow has an address', () => {
+  const fs = require('fs');
+  const path = require('path');
+  const src = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'renderer.js'), 'utf8');
+  const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+  const html = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'index.html'), 'utf8');
+  assert.strictEqual(src.match(/wa\.aiFlow\.connect\(/g).length, 1, 'one link flow: linkAiFlow');
+  assert.match(src, /status\(await linkAiFlow\(address\.value, /, '설정 > AI Flow');
+  assert.match(src, /linkAiFlow\(aiFlowInfo\?\.origin \|\| '', null\)/, '사용량 card, with the configured address');
+  assert.match(src, /aiFlowLink\.state === 'waiting' \|\| \(!!aiFlowInfo && !aiFlowInfo\.connected && !!aiFlowInfo\.origin\)/, 'no address (no AI Flow in the build): no card; linked: no card');
+  assert.match(src, /if \(mode !== 'tmux'\) return false;/);
+  assert.match(main, /e\.sender\.send\('wa:ai-flow-code', code\)/);
+  assert.match(main, /readJsonFile\(aiFlowFile\(\)\)\?\.origin \|\| edition\(\)\.aiFlowOrigin/, '신청하러 가기 before the first link');
+  assert.match(html, /<h3 id="usage-ai-flow-title"><span id="usage-ai-flow-name">AI Flow Code Agent<\/span><\/h3>\n\s*<div id="usage-ai-flow-link" hidden><\/div>/);
 });

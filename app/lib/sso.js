@@ -34,9 +34,18 @@ const PAGE = (title, text) => `<!doctype html><meta charset="utf-8"><title>work-
 <body style="font-family:'Malgun Gothic',sans-serif;background:#1e1e1e;color:#ddd;display:grid;place-items:center;height:90vh">
 <div style="text-align:center"><h2 style="color:#fff">${title}</h2><p>${text}</p></div>`;
 
+const SSO_TEXTS = {
+  denied: '이 SSO 계정은 work-all을 쓸 수 없습니다. 관리자에게 계정 요청을 이용하세요',
+  failed: (error) => `SSO 로그인이 끝나지 않았습니다(${error})`,
+  unreadable: 'SSO 로그인 응답을 읽지 못했습니다',
+  timeout: 'SSO 로그인을 기다리다 시간이 지났습니다. 다시 눌러 주세요',
+};
+
 // Listens once on 127.0.0.1 (a free port) for /callback. -> { redirect, wait(): Promise<code>, close(), cancel(message) }.
 // wait() rejects on an error answer, a wrong state or after timeoutMs; any other path gets 404 and is ignored.
-function listen(state, { timeoutMs = 5 * 60 * 1000 } = {}) {
+// texts: the rejections' words ({ denied, failed(error), unreadable, timeout }, SSO's by default); AI Flow's sign-in
+// (lib/outside-signin.js) has its own.
+function listen(state, { timeoutMs = 5 * 60 * 1000, texts = SSO_TEXTS } = {}) {
   return new Promise((resolve, reject) => {
     let done, fail;
     const result = new Promise((res, rej) => { done = res; fail = rej; });
@@ -50,16 +59,15 @@ function listen(state, { timeoutMs = 5 * 60 * 1000 } = {}) {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
       if (q.get('error')) {
         res.end(PAGE('로그인하지 못했습니다', 'work-all로 돌아가 안내를 확인하세요.'));
-        fail(new Error(q.get('error') === 'access_denied' ? '이 SSO 계정은 work-all을 쓸 수 없습니다. 관리자에게 계정 요청을 이용하세요'
-          : `SSO 로그인이 끝나지 않았습니다(${String(q.get('error')).slice(0, 60)})`));
+        fail(new Error(q.get('error') === 'access_denied' ? texts.denied : texts.failed(String(q.get('error')).slice(0, 60))));
         return;
       }
       const code = q.get('code') || '';
-      if (!/^[A-Za-z0-9._~-]{8,1024}$/.test(code)) { res.end(PAGE('로그인하지 못했습니다', 'work-all로 돌아가 다시 시도하세요.')); fail(new Error('SSO 로그인 응답을 읽지 못했습니다')); return; }
+      if (!/^[A-Za-z0-9._~-]{8,1024}$/.test(code)) { res.end(PAGE('로그인하지 못했습니다', 'work-all로 돌아가 다시 시도하세요.')); fail(new Error(texts.unreadable)); return; }
       res.end(PAGE('로그인했습니다', '이 창을 닫고 work-all로 돌아가세요.'));
       done(code);
     });
-    const timer = setTimeout(() => fail(new Error('SSO 로그인을 기다리다 시간이 지났습니다. 다시 눌러 주세요')), timeoutMs);
+    const timer = setTimeout(() => fail(new Error(texts.timeout)), timeoutMs);
     const close = () => { clearTimeout(timer); server.close(); server.closeAllConnections(); };
     server.on('error', reject);
     server.listen(0, '127.0.0.1', () => {
@@ -70,10 +78,4 @@ function listen(state, { timeoutMs = 5 * 60 * 1000 } = {}) {
   });
 }
 
-// What the gate sends back for a finished SSO login: { user, name, created }.
-function checkAnswer(v, userRe) {
-  if (!v || typeof v !== 'object' || typeof v.user !== 'string' || !userRe.test(v.user)) throw new Error('서버의 답을 읽지 못했습니다');
-  return { user: v.user, name: typeof v.name === 'string' ? v.name.slice(0, 60) : '', created: v.created === true };
-}
-
-module.exports = { pkce, authorizeUrl, listen, checkAnswer };
+module.exports = { pkce, authorizeUrl, listen };

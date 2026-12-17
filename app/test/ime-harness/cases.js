@@ -70,6 +70,60 @@ const compose = `(ta) => {
   });
   check('cursor hidden at rest', near(hidden, ...hidden.buffer), hidden);
 
+  const hiddenClaude = await run(async () => {
+    H.trackHiddenCursor = true;
+    H.cachedPaneCursor = { x: 2, y: 32 };
+    H.readPaneCursor = async () => H.cachedPaneCursor;
+    const term = H.term;
+    term.focus();
+    await new Promise((r) => term.write('\x1b[?25l\x1b[33;1H❯ ', r));
+    await sleep(80);
+    compose(term.textarea);
+    await sleep(50);
+    await new Promise((r) => term.write('\x1b[38;117H…', r));
+    await sleep(100);
+    const v = H.el.querySelector('.composition-view');
+    const during = { ...at(), text: v.textContent, visible: v.getBoundingClientRect().width > 0 && v.getBoundingClientRect().height > 0, sent: H.sent.join('') };
+    await new Promise((r) => term.write('\x1b[33;3H', r));
+    term.textarea.dispatchEvent(new CompositionEvent('compositionend', { data: '한' }));
+    await sleep(50);
+    return { during, committed: H.sent.join('') };
+  });
+  check('AI Flow Claude: composition stays at the hidden prompt cursor through a redraw', near(hiddenClaude.during, 2, 32)
+    && hiddenClaude.during.visible && hiddenClaude.during.text === '한' && !hiddenClaude.during.sent && hiddenClaude.committed === '한', hiddenClaude);
+
+  const parkedClaude = await run(async () => {
+    H.trackHiddenCursor = 'window-1';
+    let pending;
+    H.readPaneCursor = () => new Promise((resolve) => { pending = resolve; });
+    const term = H.term;
+    const view = H.el.querySelector('.composition-view');
+    term.focus();
+    const rule = '─'.repeat(120);
+    await new Promise((r) => term.write('\x1b[?1049h\x1b[?25l\x1b[36;1H' + rule + '\x1b[37;1H❯ 한글\x1b[38;1H' + rule + '\x1b[40;117H tm', r));
+    await sleep(80);
+    compose(term.textarea);
+    await sleep(20);
+    const waiting = getComputedStyle(view).visibility === 'hidden';
+    pending({ x: 4, y: 36 }); // tmux's pane caret is mid-line despite the client's status-bar position
+    await sleep(30);
+    const correct = { ...at(), ...shows(), client: term.buffer.active.cursorY };
+    H.trackHiddenCursor = 'window-2';
+    await new Promise((r) => term.write('\x1b[39;117H X', r));
+    await sleep(90);
+    const switched = getComputedStyle(view).visibility === 'hidden';
+    pending({ x: 2, y: 31 });
+    await sleep(30);
+    const newPlace = at();
+    term.textarea.dispatchEvent(new CompositionEvent('compositionend', { data: '한' }));
+    await sleep(50);
+    return { waiting, correct, switched, newPlace, committed: H.sent.join('') };
+  });
+  check('AI Flow Claude: tmux logical caret replaces a parked client cursor and is scoped to its pane',
+    parkedClaude.waiting && near(parkedClaude.correct, 4, 36) && parkedClaude.correct.client === 39
+    && parkedClaude.correct.text === '한글' && Math.abs(parkedClaude.correct.ta - 4) < 0.1
+    && parkedClaude.switched && near(parkedClaude.newPlace, 2, 31) && parkedClaude.committed === '한', parkedClaude);
+
   const resized = await run(async () => {
     const term = H.term;
     term.focus();

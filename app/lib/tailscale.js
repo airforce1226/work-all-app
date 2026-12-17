@@ -1,6 +1,5 @@
 // lib/tailscale.js: the Tailscale 준비 guide in 설정 > 폰 연결 (renderer/phone.js, main.js wa:tailscale-*): where
 // tailscale.exe may be on a Windows PC, what `tailscale status --json` says, and the login link `tailscale up` prints.
-// Also the name 아이폰 설치 asks `tailscale cert` for a certificate of.
 'use strict';
 const path = require('path');
 
@@ -64,27 +63,16 @@ function parseStatus(text) {
   };
 }
 
-// 아이폰 설치 (main.js, lib/ipacache.js) needs an HTTPS certificate for this PC's Tailscale name, which `tailscale cert`
-// gets only when the tailnet's admin turned HTTPS certificates on (that page: HTTPS_ADMIN_URL).
-const HTTPS_ADMIN_URL = 'https://login.tailscale.com/admin/dns';
-// `tailscale status --json` -> the name a certificate can be had for: Self.DNSName (without its final dot) when it is
-// one of CertDomains, else the first of them; null while HTTPS certificates are off (no CertDomains) or not JSON.
-function certDomain(text) {
-  let j = null;
-  try { j = JSON.parse(String(text || '')); } catch { return null; }
-  const ok = (d) => typeof d === 'string' && /^[a-z0-9-]+(\.[a-z0-9-]+)+$/i.test(d);
-  const list = j && Array.isArray(j.CertDomains) ? j.CertDomains.filter(ok) : [];
-  if (!list.length) return null;
-  const self = j.Self && typeof j.Self.DNSName === 'string' ? j.Self.DNSName.replace(/\.$/, '') : '';
-  return list.find((d) => d.toLowerCase() === self.toLowerCase()) || list[0];
-}
-// What a failed `tailscale cert` printed -> 'nohttps' (certificates off in the tailnet), 'denied' (this Windows account
-// may not ask) or 'failed'.
-function certFailure(text) {
-  const t = String(text || '');
-  if (/does not support getting TLS certs|HTTPS.*(not enabled|disabled)|must be one of|no cert domains/i.test(t)) return 'nohttps';
-  if (/access denied|permission denied/i.test(t)) return 'denied';
-  return 'failed';
+// The oldest Tailscale without a known hole for every client: TS-2026-013 (2026-10-21, compromised certificates
+// distrusted) is fixed in 1.104.2. Raise it when a bulletin hits the Windows client (https://tailscale.com/security-bulletins).
+const MIN_VERSION = '1.104.2';
+// A `tailscale version` text older than MIN_VERSION -> true; unknown or unreadable -> false (nothing to say).
+function outdated(text, min = MIN_VERSION) {
+  const m = /^(\d+)\.(\d+)\.(\d+)/.exec(String(text || '').trim());
+  if (!m) return false;
+  const want = min.split('.').map(Number);
+  for (let i = 0; i < 3; i++) if (Number(m[i + 1]) !== want[i]) return Number(m[i + 1]) < want[i];
+  return false;
 }
 
 // `tailscale version` -> its first line ("1.76.6").
@@ -99,4 +87,4 @@ function lastLine(text) {
 // A process's exit for people: null (killed by the timeout), a Windows HRESULT as hex, or the number.
 const exitText = (code) => (code == null ? '시간 초과' : code < 0 || code > 0xffff ? `0x${(code >>> 0).toString(16).toUpperCase()}` : String(code));
 
-module.exports = { DOWNLOAD_URL, WINGET_ARGS, HTTPS_ADMIN_URL, certDomain, certFailure, exeCandidates, loginUrl, loginError, installFailure, parseStatus, versionOf, lastLine, exitText };
+module.exports = { MIN_VERSION, outdated, DOWNLOAD_URL, WINGET_ARGS, exeCandidates, loginUrl, loginError, installFailure, parseStatus, versionOf, lastLine, exitText };

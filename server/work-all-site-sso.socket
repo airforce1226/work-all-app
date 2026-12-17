@@ -1,0 +1,15 @@
+[Unit]
+Description=Work-All site SSO helper socket
+
+[Socket]
+ListenStream=/run/work-all-site-sso.sock
+SocketUser=root
+SocketGroup=wa-site
+# Only the download service (SupplementaryGroups=wa-site) may hand over an SSO code.
+SocketMode=0660
+Accept=no
+Backlog=32
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

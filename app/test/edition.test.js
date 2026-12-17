@@ -9,9 +9,10 @@ const edition = require('../lib/edition');
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-edition-'));
 test.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
-const KEY = '-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ==\n-----END OPENSSH PRIVATE KEY-----';
 const HOSTKEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIR4U1b4aP3oYmOCULh5x9PCk3ykgKBWnoPTtWoViGDP';
-const internal = (over = {}) => ({ edition: 'internal', server: { host: '192.0.2.10', port: 22, hostKeys: [HOSTKEY] }, gate: { user: 'wa-gate', key: KEY }, ...over });
+const KEY = '-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ==\n-----END OPENSSH PRIVATE KEY-----';
+const SSO = { issuer: 'https://sso.example/application/o/work-all/', clientId: 'work-all', group: '예시팀(운영/개발)' };
+const internal = (over = {}) => ({ edition: 'internal', sso: SSO, siteOrigin: 'https://example.test', ...over });
 
 test('no file, or edition external, is the external build', () => {
   assert.deepStrictEqual(edition.load(path.join(dir, 'missing.json')), { edition: 'external' });
@@ -19,42 +20,57 @@ test('no file, or edition external, is the external build', () => {
   assert.deepStrictEqual(edition.normalize(null), { edition: 'external' });
 });
 
-test('an internal edition keeps its server and gate, the key ending in a newline, sso optional', () => {
+test('an internal edition carries sso and siteOrigin, never the server or the gate', () => {
   const e = edition.parse(JSON.stringify(internal()));
-  assert.deepStrictEqual(e.server, { host: '192.0.2.10', port: 22, hostKeys: [HOSTKEY] });
-  assert.strictEqual(e.gate.user, 'wa-gate');
-  assert.ok(e.gate.key.endsWith('-----END OPENSSH PRIVATE KEY-----\n'));
-  assert.strictEqual(e.sso, null);
-  assert.deepStrictEqual(edition.publicInfo(e), { edition: 'internal', ssoReady: false });
-  const withSso = edition.normalize(internal({ sso: { issuer: 'https://sso.example/application/o/work-all/', clientId: 'work-all', group: 'IT전략(운영/개발)' } }));
-  assert.deepStrictEqual(edition.publicInfo(withSso), { edition: 'internal', ssoReady: true });
-  assert.strictEqual(edition.normalize(internal({ server: { host: 'work.example', hostKeys: [HOSTKEY] } })).server.port, 22, 'port defaults to 22');
-  assert.strictEqual(e.rdpWifi, '', 'rdpWifi is optional');
+  assert.deepStrictEqual(e, { edition: 'internal', sso: { ...SSO }, siteOrigin: 'https://example.test', rdpWifi: '', aiFlowOrigin: '' });
+  assert.ok(!('server' in e) && !('gate' in e));
+  assert.deepStrictEqual(edition.publicInfo(e), { edition: 'internal', ssoReady: true, siteReady: true, aiFlowReady: false });
+  assert.strictEqual(edition.publicInfo(edition.normalize(internal({ aiFlowOrigin: 'https://flow.example.com' }))).aiFlowReady, true, '회사 밖에서 시작 needs an AI Flow address');
+  assert.strictEqual(edition.normalize(internal({ siteOrigin: 'https://example.test/' })).siteOrigin, 'https://example.test');
+  assert.strictEqual(edition.normalize(internal({ sso: { issuer: SSO.issuer, clientId: 'work-all' } })).sso.group, '', 'the sso group is optional');
   assert.strictEqual(edition.normalize(internal({ rdpWifi: 'Office 5G' })).rdpWifi, 'Office 5G');
-  assert.deepStrictEqual(edition.publicInfo(edition.normalize(internal({ rdpWifi: 'Office' }))), { edition: 'internal', ssoReady: false });
+  assert.strictEqual(edition.normalize(internal({ aiFlowOrigin: 'https://flow.example.com/' })).aiFlowOrigin, 'https://flow.example.com');
+  assert.deepStrictEqual(edition.publicInfo(edition.EXTERNAL), { edition: 'external', ssoReady: false, siteReady: false, aiFlowReady: false });
 });
 
-test('publicInfo never carries the gate key or the server', () => {
-  const info = edition.publicInfo(edition.normalize(internal()));
-  assert.deepStrictEqual(Object.keys(info).sort(), ['edition', 'ssoReady']);
-  assert.ok(!JSON.stringify(info).includes('PRIVATE'));
+test('an internal edition with a server or a gate is refused: the server comes after SSO', () => {
+  const server = { host: '192.0.2.10', port: 22, hostKeys: [HOSTKEY] };
+  const gate = { user: 'wa-gate', key: KEY };
+  const re = /^Error: edition\.json: server\/gate는 더 이상 빌드에 넣지 않습니다 \(서버 정보는 SSO 뒤 받습니다\)$/;
+  for (const over of [{ server }, { gate }, { server, gate }]) assert.throws(() => edition.normalize(internal(over)), (err) => re.test(String(err)), JSON.stringify(over));
+});
+
+test('the edition module no longer writes gate keys or known_hosts', () => {
+  for (const k of ['gateKeyFile', 'knownHostsText', 'knownHostsFile', 'setAclErrorLog']) assert.strictEqual(edition[k], undefined, k);
+  assert.ok(edition.HOST_RE instanceof RegExp && edition.HOSTKEY_RE instanceof RegExp, 'lib/siteserver.js still uses them');
+});
+
+test('publicInfo never carries the sso settings or the site address', () => {
+  const info = edition.publicInfo(edition.normalize(internal({ aiFlowOrigin: 'https://flow.example.com' })));
+  assert.deepStrictEqual(Object.keys(info).sort(), ['aiFlowReady', 'edition', 'siteReady', 'ssoReady']);
+  assert.ok(!JSON.stringify(info).includes('example'));
+});
+
+test('an existing internal build can still load its old question refinement setting', () => {
+  assert.deepStrictEqual(edition.normalize(internal({ questionRefineOrigin: 'https://flow.example.test' })), edition.normalize(internal()));
 });
 
 test('a bad edition file is refused with the key named, and load counts it as external', () => {
   const bad = [
     [{ edition: 'beta' }, /edition must be/],
-    [internal({ server: { host: '-oProxyCommand=x', hostKeys: [HOSTKEY] } }), /server.host/],
-    [internal({ server: { host: 'a b', hostKeys: [HOSTKEY] } }), /server.host/],
-    [internal({ server: { host: 'h', port: 70000, hostKeys: [HOSTKEY] } }), /server.port/],
-    [internal({ server: { host: 'h' } }), /server.hostKeys/],
-    [internal({ server: { host: 'h', hostKeys: [] } }), /server.hostKeys/],
-    [internal({ server: { host: 'h', hostKeys: [`${HOSTKEY}\nevil.example ssh-ed25519 AAAA`] } }), /server.hostKeys/],
-    [internal({ server: { host: 'h', hostKeys: ['@cert-authority * ssh-ed25519 AAAA'] } }), /server.hostKeys/],
-    [internal({ gate: { user: 'Bad User', key: KEY } }), /gate.user/],
-    [internal({ gate: { user: 'wa-gate', key: 'ssh-ed25519 AAAA' } }), /gate.key/],
+    [internal({ sso: undefined }), /sso needs/],
+    [internal({ sso: null }), /sso needs/],
     [internal({ sso: { issuer: 'http://sso.example/', clientId: 'work-all' } }), /sso needs/],
     [internal({ sso: { issuer: 'https://sso.example/', clientId: 'a b' } }), /sso needs/],
+    [internal({ siteOrigin: undefined }), /siteOrigin/],
+    [internal({ siteOrigin: '' }), /siteOrigin/],
+    [internal({ siteOrigin: 'http://example.test' }), /siteOrigin/],
+    [internal({ siteOrigin: 'https://example.test/site' }), /siteOrigin/],
+    [internal({ siteOrigin: 'https://example.test/?a=1' }), /siteOrigin/],
+    [internal({ siteOrigin: 'https://user:pw@example.test' }), /siteOrigin/],
     [internal({ rdpWifi: '' }), /rdpWifi/],
+    [internal({ aiFlowOrigin: 'http://flow.example.com' }), /aiFlowOrigin/],
+    [internal({ aiFlowOrigin: 'https://flow.example.com/api' }), /aiFlowOrigin/],
     [internal({ rdpWifi: ' Office' }), /rdpWifi/],
     [internal({ rdpWifi: 'a"b' }), /rdpWifi/],
     [internal({ rdpWifi: 'x'.repeat(33) }), /rdpWifi/],
@@ -68,25 +84,9 @@ test('a bad edition file is refused with the key named, and load counts it as ex
   fs.writeFileSync(f, '{"edition":"internal"}');
   const errors = [];
   assert.deepStrictEqual(edition.load(f, (e) => errors.push(e.message)), { edition: 'external' });
-  assert.match(errors[0], /server.host/);
-});
-
-test('gateKeyFile writes the key once as a private file and rewrites it when it changed', () => {
-  const e = edition.normalize(internal());
-  const file = edition.gateKeyFile(e, path.join(dir, 'ud'));
-  assert.strictEqual(fs.readFileSync(file, 'utf8'), e.gate.key);
-  if (process.platform !== 'win32') assert.strictEqual(fs.statSync(file).mode & 0o777, 0o600);
-  fs.writeFileSync(file, 'old');
-  edition.gateKeyFile(e, path.join(dir, 'ud'));
-  assert.strictEqual(fs.readFileSync(file, 'utf8'), e.gate.key);
-  assert.throws(() => edition.gateKeyFile(edition.EXTERNAL, dir), /not an internal build/);
-});
-
-test('the pinned host keys become a known_hosts file, [host]:port for a port other than 22', () => {
-  const e = edition.normalize(internal());
-  const file = edition.knownHostsFile(e, path.join(dir, 'kh'));
-  assert.strictEqual(fs.readFileSync(file, 'utf8'), `192.0.2.10 ${HOSTKEY}\n`);
-  const e2 = edition.normalize(internal({ server: { host: 'work.example', port: 2222, hostKeys: [HOSTKEY, 'ecdsa-sha2-nistp256 AAAAE2VjZHNh'] } }));
-  assert.strictEqual(edition.knownHostsText(e2), `[work.example]:2222 ${HOSTKEY}\n[work.example]:2222 ecdsa-sha2-nistp256 AAAAE2VjZHNh\n`);
-  assert.throws(() => edition.knownHostsFile(edition.EXTERNAL, dir), /not an internal build/);
+  assert.match(errors[0], /sso needs/);
+  fs.writeFileSync(f, JSON.stringify(internal({ server: { host: '192.0.2.10', hostKeys: [HOSTKEY] } })));
+  errors.length = 0;
+  assert.deepStrictEqual(edition.load(f, (e) => errors.push(e.message)), { edition: 'external' }, 'an old edition file with a server counts as external');
+  assert.match(errors[0], /server\/gate/);
 });

@@ -314,7 +314,7 @@ function inPlace(s, script) {
   fs.copyFileSync(path.join(b, 'tmux.conf'), s.p('etc', 'tmux.conf'));
   fs.copyFileSync(path.join(b, 'work'), s.p('usr', 'local', 'bin', 'work'));
   fs.cpSync(path.join(b, 'agent'), s.p('srv', 'work-all', 'agent'), { recursive: true });
-  for (const f of ['install-notify-hook.sh', 'toast-log.py', 'statusline.py']) fs.copyFileSync(path.join(b, f), s.p('srv', 'work-all', 'hook', f));
+  for (const f of ['install-notify-hook.sh', 'toast-log.py', 'statusline.py', 'codex_fallback.py']) fs.copyFileSync(path.join(b, f), s.p('srv', 'work-all', 'hook', f));
   fs.copyFileSync(path.join(b, 'VERSION'), s.p('srv', 'work-all', 'VERSION'));
   return { FAKE_PKGS: UBUNTU_PKGS, FAKE_GROUPS: 'workshare wa-user wa-admin', FAKE_USERS: 'opsadm', FAKE_IDGROUPS: 'opsadm workshare wa-admin' };
 }
@@ -650,8 +650,12 @@ test('server-bundle.sh: exactly the expected files under work-all-server/, modes
   });
   const files = list.filter((e) => !e.mode.startsWith('d')).map((e) => e.name).sort();
   const agent = spawnSync('git', ['ls-files', 'agent'], { cwd: serverDir, encoding: 'utf8' }).stdout.trim().split('\n').map((f) => `work-all-server/${f}`);
-  const scripts = ['bootstrap.sh', 'work', 'install-admin.sh', 'install-usage.sh', 'install-audit.sh', 'install-notify-hook.sh', 'install-gate.sh', 'wa-account', 'wa-gate', 'wa-usage', 'wa-audit'];
-  assert.deepStrictEqual(files, [...scripts, 'tmux.conf', 'toast-log.py', 'statusline.py', 'VERSION'].map((f) => `work-all-server/${f}`).concat(agent).sort());
+  const scripts = ['bootstrap.sh', 'work', 'install-admin.sh', 'install-usage.sh', 'install-audit.sh', 'install-notify-hook.sh',
+    'install-gate.sh', 'install-company-model.sh', 'install-shared-login.sh', 'wa-account', 'wa-gate', 'wa-usage', 'wa-audit',
+    'wa-company-model', 'wa-shared-login'];
+  const data = ['tmux.conf', 'toast-log.py', 'statusline.py', 'codex_fallback.py', 'work-all-company-model.service', 'work-all-company-model.socket',
+    'wa-shared-login.service', 'wa-shared-login.timer', 'VERSION'];
+  assert.deepStrictEqual(files, [...scripts, ...data].map((f) => `work-all-server/${f}`).concat(agent).sort());
   assert.ok(!list.some((e) => e.name.includes('agent.site')));
   for (const e of list) {
     assert.ok(e.name === 'work-all-server/' || e.name.startsWith('work-all-server/'), e.name);

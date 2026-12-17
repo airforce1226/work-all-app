@@ -215,3 +215,23 @@ test('list asks sudo only in a login that holds wa-admin (no "NOT in sudoers" li
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('wa-account commands for the requests: ids checked, list and requests only for wa-admin logins', () => {
+  assert.strictEqual(accounts.command(['requests']), 'id -nG | grep -qw wa-admin && sudo -n /usr/local/sbin/wa-account requests');
+  assert.strictEqual(accounts.command(['approve', '0123456789abcdef']), 'sudo -n /usr/local/sbin/wa-account approve 0123456789abcdef');
+  assert.strictEqual(accounts.command(['approve', '0123456789abcdef', 'expire']), 'sudo -n /usr/local/sbin/wa-account approve 0123456789abcdef expire');
+  assert.strictEqual(accounts.command(['delete', 'kimtest', 'force']), 'sudo -n /usr/local/sbin/wa-account delete kimtest force');
+  assert.throws(() => accounts.command(['delete', 'kimtest', 'expire']), /unknown/);
+  assert.throws(() => accounts.command(['passwd', 'kimtest', 'force']), /unknown/);
+  for (const bad of [['approve'], ['approve', '0123; id'], ['reject', '../x'], ['gate-request'], ['approve', '0123456789abcdef', 'x'], ['reject', '0123456789abcdef', 'expire']]) {
+    assert.throws(() => accounts.command(bad), /요청 번호|unknown/, bad.join(' '));
+  }
+  const rows = accounts.parseRequests([
+    '{"id":"0123456789abcdef","name":"김신입","user":"kimnew","from":"192.0.2.5","created":1800000000,"state":"pending"}',
+    '{"id":"bad","user":"x","state":"pending"}', 'DRY: logger', '{"id":"fedcba9876543210","name":"이\\u0007","user":"leenew","created":1,"state":"rejected","decided":2,"by":"admin1","reason":"자리 없음"}',
+  ].join('\n'));
+  assert.deepStrictEqual(rows.map((r) => [r.user, r.state, r.name]), [['kimnew', 'pending', '김신입'], ['leenew', 'rejected', '이 ']]);
+  assert.deepStrictEqual(accounts.parseRequestsScript('WA_REQ=no\n'), { admin: false });
+  assert.deepStrictEqual(accounts.parseRequestsScript('WA_REQ=ok\n' + '{"id":"0123456789abcdef","name":"a","user":"kimnew","created":1,"state":"pending"}\n').requests.length, 1);
+  assert.deepStrictEqual(accounts.parseRequestsScript(''), { admin: true, requests: null });
+});

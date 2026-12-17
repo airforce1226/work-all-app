@@ -136,6 +136,7 @@ body { display: flex; }
 #split-hint[hidden] { display: none; }
 .placeholder { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--muted); }
 .placeholder { gap: 10px; padding: 24px; text-align: center; white-space: pre-line; line-height: 1.6; }
+.placeholder[hidden] { display: none; }
 .spin { width: 14px; height: 14px; flex: none; border: 2px solid #3a3a3a; border-top-color: var(--claude); border-radius: 50%;
   animation: spin .8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
@@ -167,8 +168,9 @@ body { display: flex; }
 #side .row.empty.start { cursor: pointer; }
 #side .row.empty.start:hover { background: var(--hover); color: var(--text); }
 
-/* first-run setup and settings: a page over the terminal area */
+/* first-run setup and main-area pages */
 .page { position: absolute; inset: 0; z-index: 5; overflow-y: auto; padding: 28px 40px 0; background: var(--bg); }
+.page[hidden] { display: none; }
 .page > * { max-width: 760px; }
 .page h1 { margin: 0 0 6px; font-size: 20px; font-weight: 600; color: #fff; }
 .page .muted { margin: 0 0 18px; color: var(--muted); white-space: pre-line; }
@@ -189,7 +191,7 @@ body { display: flex; }
 .page details.more > summary::after { content: ' ▾'; font-size: 10px; }
 .page details.more[open] > summary::after { content: ' ▴'; }
 .page details.more > p { margin: 6px 0 0; }
-/* 설정 saves by itself: the state beside 닫기; the bottom bar shows only for a changed connection. */
+/* Settings save on change; the bottom bar shows only for a changed connection. */
 .page-head .save-state { font-size: 12px; margin: 0; }
 .page-head .save-state.ok { color: var(--claude); }
 .page-head .save-state.error { color: var(--error); }
@@ -216,6 +218,37 @@ body { display: flex; }
 .page.settings input[type=text], .page.settings input[type=number], .page.settings input[type=password] { padding: 5px 8px; }
 .page.settings .buttons { margin: 10px 0 6px; }
 .page.settings .checks { gap: 8px 18px; margin-bottom: 8px; }
+.page.settings .skill-market-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px;
+  padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+.page.settings .skill-market-heading h2 { margin: 0; padding: 0; border: 0; }
+/* 설정: each card stands apart from the page (lighter face, clearer edge, a blue strip on the left) with a title
+   over a rule, and more room between cards. */
+.page.settings .settings-body { column-gap: 18px; }
+.page.settings .card { background: #262629; border-color: #3c3c41; margin-bottom: 16px; box-shadow: inset 3px 0 0 rgba(55, 148, 255, .6), 0 1px 3px rgba(0, 0, 0, .35);
+  scroll-margin-top: 64px; /* under the sticky head */ }
+.page.settings .card > h2 { font-size: 14px; font-weight: 700; letter-spacing: .01em; color: #fff;
+  margin: 0 0 10px; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+/* 설정 검색 (renderer/settingsfind.js): the head stays on top while the cards scroll. */
+.page.settings .page-head { position: sticky; top: 0; z-index: 4; gap: 14px; justify-content: flex-start;
+  margin-bottom: 8px; padding: 8px 0; background: var(--bg); box-shadow: 0 1px 0 var(--line); }
+.page.settings .page-head .save-state { margin-left: auto; white-space: nowrap; }
+.settings-find { flex: 0 1 340px; min-width: 160px; }
+.page.settings .settings-find input { width: 100%; padding: 6px 10px; border-radius: 6px; }
+.page .settings-find-none { margin: 18px 0; font-size: 13px; }
+.page .settings-find-none[hidden] { display: none; }
+.page.settings .card.find-out { display: none; }
+::highlight(wa-find) { background-color: rgba(234, 92, 0, .55); color: #fff; }
+.skill-market-list { padding: 0; margin: 0; list-style: none; }
+.skill-market-item { border-top: 1px solid var(--line); padding: 8px 0; }
+.skill-market-title, .skill-market-agent { display: flex; align-items: center; gap: 8px; }
+.skill-market-name, .skill-market-agent code { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.skill-market-description { color: var(--muted); font-size: 12px; margin: 3px 0 6px; overflow-wrap: anywhere; }
+.skill-market-version, .skill-market-state { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.skill-market-agent { min-height: 27px; font-size: 12px; }
+.skill-market-agent > :first-child { flex: 0 0 78px; }
+.skill-market-agent :is(button, .skill-market-state) { margin-inline-start: auto; }
+.skill-market-heading ~ .result { margin: 0; }
+.skill-market-heading ~ .result:empty { display: none; }
 .page .check.inline-num input[type=number] { width: 64px; padding: 3px 6px; }
 .page .check.inline-num .muted { margin: 0; }
 .page .grid { display: grid; grid-template-columns: 2fr 1fr; gap: 12px 16px; }
@@ -224,7 +257,7 @@ body { display: flex; }
 .page .checks, .page .agent-kinds { display: flex; flex-wrap: wrap; gap: 10px 22px; margin-bottom: 10px; }
 .page .check { display: flex; align-items: center; gap: 7px; cursor: pointer; }
 .page .check input { accent-color: #0e639c; width: 15px; height: 15px; }
-.page input[type=text], .page input[type=number], .page input[type=password] { background: #2d2d30; color: var(--text); border: 1px solid #3c3c3c;
+.page input[type=text], .page input[type=number], .page input[type=password], .page input[type=search] { background: #2d2d30; color: var(--text); border: 1px solid #3c3c3c;
   border-radius: 4px; padding: 7px 9px; font: 13px "Segoe UI", -apple-system, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; }
 .page input:focus { outline: none; border-color: #007fd4; }
 /* The confirm dialog (.modal) sits on the body, outside any .page: it shares the page buttons. */
@@ -244,6 +277,12 @@ body { display: flex; }
 .page .result.busy { color: var(--muted); }
 .local-setup .local-step { font-weight: 600; }
 .local-setup .local-busy { display: flex; align-items: center; gap: 8px; }
+.local-setup .local-progress { display: flex; align-items: center; gap: 8px; margin: -4px 0 8px; }
+.local-setup .local-progress[hidden] { display: none; }
+.local-setup .local-progress-track { flex: 0 1 320px; height: 4px; border-radius: 2px; background: var(--border, #3a3a3a); overflow: hidden; }
+.local-setup .local-progress-fill { display: block; height: 100%; width: 0; background: var(--accent, #4a8fe7); transition: width 0.4s ease; }
+.local-setup .local-progress-pct { font-variant-numeric: tabular-nums; color: var(--muted); font-size: 12px; min-width: 3em; }
+.local-setup .local-live { margin-top: 2px; font-size: 12px; overflow-wrap: anywhere; }
 .local-setup p, .local-card p { white-space: pre-line; }
 .page .result .sso-bar { width: 320px; max-width: 100%; height: 6px; border-radius: 3px; background: var(--border, #3a3a3a); overflow: hidden; margin: 2px 0 6px; }
 .page .result .sso-fill { height: 100%; width: 0; background: var(--accent, #0e639c); transition: width .4s ease; }
@@ -273,6 +312,9 @@ body { display: flex; }
 .page.onboard .ob-choice strong { font-size: 17px; color: #fff; }
 .page.onboard .ob-choice span { color: var(--muted); line-height: 1.5; }
 .page.onboard .ob-choice.primary span { color: #d6e7f5; }
+/* 회사 밖에서 시작 (AI Flow 로그인): a small link under the SSO button, a full choice once SSO could not reach the company. */
+.page.onboard .ob-outside { margin: -8px 0 12px; }
+.page.onboard .ob-outside button.ob-choice { min-height: 0; width: 100%; }
 .page.onboard .ob-form { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 16px; }
 .page.onboard .ob-form .field:first-child { grid-column: 1 / -1; }
 .page.onboard .ob-note { font-size: 12px; color: var(--muted); line-height: 1.5; }
@@ -305,6 +347,7 @@ body { display: flex; }
 #projects:hover::-webkit-scrollbar-thumb:hover { background-color: rgba(160, 160, 160, .6); }
 /* The IME preview (한글 being composed) above the rows and the app's overlays in the terminal. */
 .xterm .composition-view { z-index: 10; overflow: hidden; }
+.xterm .composition-view.ime-awaiting-cursor { visibility: hidden; }
 /* ime.js: each character in its cells; the composed ones in the cursor's colours, the row's text after the caret
    (typing mid-line) after them. */
 .xterm .composition-view > span { display: inline-block; vertical-align: top; text-align: center; white-space: pre; }
@@ -313,6 +356,21 @@ body { display: flex; }
 /* A selection work-all draws inside one tmux pane (renderer.js setupDragSelect): over the text, under the IME helpers. */
 .xterm .drag-marks { position: absolute; inset: 0; pointer-events: none; z-index: 2; }
 .xterm .drag-marks > div { position: absolute; }
+.xterm .pane-decoration { position: absolute; inset: 0; overflow: hidden; pointer-events: none; z-index: 2; }
+.xterm .pane-decoration > div { position: absolute; }
+.xterm .pane-divider-vertical, .xterm .pane-divider-horizontal {
+  background: color-mix(in srgb, var(--term-fg, #ccc) 64%, var(--term-bg)); }
+.xterm .pane-divider-vertical { width: 2px; transform: translateX(-50%); }
+.xterm .pane-divider-horizontal { height: 2px; transform: translateY(-100%); }
+.xterm .pane-active-frame { border: 2px solid #74c9ff; border-top-width: 3px; }
+.xterm .pane-scrolls { position: absolute; inset: 0; pointer-events: none; z-index: 3; }
+.xterm .pane-scroll { position: absolute; width: 10px; transform: translateX(calc(-100% - 1px)); touch-action: none; opacity: .18; }
+.xterm .pane-scroll.scroll-ready { pointer-events: auto; opacity: .65; border-radius: 4px; background: var(--term-bg); }
+.xterm .pane-scroll.scroll-ready:hover, .xterm .pane-scroll:focus-visible, .xterm .pane-scroll.scroll-held { opacity: 1; }
+.xterm .pane-scroll-thumb { position: absolute; left: 2px; right: 2px; border-radius: 3px; background: var(--muted); }
+.xterm .pane-scroll.scroll-ready .pane-scroll-thumb { cursor: grab; }
+.xterm .pane-scroll.scroll-held .pane-scroll-thumb { cursor: grabbing; background: var(--term-fg); }
+.xterm .pane-scroll.scroll-program .pane-scroll-thumb::after { content: ''; position: absolute; inset: 40% 1px; border-block: 1px solid var(--term-bg); }
 /* every row of a '! command' wrapped over several rows, underlined while the pointer is on it (links.js) */
 .xterm .bang-marks { position: absolute; inset: 0; pointer-events: none; z-index: 2; }
 .xterm .bang-marks > div { position: absolute; height: 1px; background: currentColor; opacity: .85; }
@@ -474,12 +532,39 @@ body { display: flex; }
    and only when the window is too short for them they scroll by wheel, without a scrollbar. */
 #usage { padding: 0 14px 14px; flex: 1 1 auto; min-height: 0; overflow-y: auto; scrollbar-width: none; }
 #usage::-webkit-scrollbar { display: none; }
+#usage-ai-flow { margin: 8px 0 10px; padding: 7px 8px; border: 1px solid #52496f; border-radius: 6px; }
+#usage-ai-flow-title { margin: 0 0 4px; color: #c4b6f4; font-size: 11px; font-weight: 600; }
+#usage-ai-flow-title:not([hidden]) { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+#usage .cost-fly-switch { font-weight: 400; }
+/* 비용 효과 (costfly.js): dots fly over everything and take no clicks; the amount hops (inline-block for transform). */
+.flow-monthly-cost strong { display: inline-block; transform-origin: right center; }
+#cost-fly { position: fixed; inset: 0; pointer-events: none; z-index: 2147483000; overflow: hidden; }
+#cost-fly .cost-fly-dot { position: absolute; left: -3.5px; top: -3.5px; width: 7px; height: 7px; border-radius: 50%; background: #6cb2ff; box-shadow: 0 0 8px 2px var(--accent); }
+#cost-fly .cost-fly-plus { position: absolute; left: 0; top: 0; color: var(--accent); font-size: 11px; font-weight: 700; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.flow-monthly-cost { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; padding: 2px 5px 5px; font-size: 11px; color: var(--muted); }
+.flow-monthly-cost[hidden] { display: none; }
+.flow-monthly-cost strong { color: var(--text); white-space: nowrap; font-variant-numeric: tabular-nums; transition: color .6s; }
+.flow-monthly-cost strong.rising { color: var(--accent); transition: none; }
+#usage #usage-ai-flow-cards .agent:first-child { margin-top: 4px; }
+/* not linked: AI Flow (회사 AI), a line and AI Flow 연결 (renderer.js aiFlowLinkCard) */
+#usage-ai-flow-title[hidden], #usage-ai-flow-link[hidden] { display: none; }
+#usage .flow-link-title { color: #c4b6f4; font-size: 11px; font-weight: 600; margin-bottom: 4px; }
+#usage .flow-link-text { margin: 0 0 4px; font-size: 11px; color: var(--text); }
+#usage .flow-link-text.error { color: var(--error); }
+#usage .flow-link-hint { margin: 0 0 4px; font-size: 10px; color: var(--muted); }
+#usage .flow-link-btns { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; }
+#usage .flow-link-btns button { border: none; border-radius: 4px; padding: 5px 10px; cursor: pointer; background: #3a3d41; color: var(--text); font-size: 11px; }
+#usage .flow-link-btns button.primary { background: #0e639c; color: #fff; }
+#usage .flow-link-btns button.primary:hover { background: #1177bb; }
+#usage .flow-link-btns button.link { background: none; color: #3794ff; padding: 5px 2px; }
+#usage .flow-link-btns button.link:hover { text-decoration: underline; }
 #usage .agent { margin-top: 8px; }
 #usage .agent-name { font-size: 12px; color: #fff; margin-bottom: 4px; }
-#usage .limit { margin: 6px 0; }
-#usage .lim-head { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); }
-#usage .lim-pct { color: var(--text); }
-#usage .lim-bar { height: 5px; border-radius: 3px; background: #3a3a3a; overflow: hidden; margin: 3px 0 2px; }
+#usage .limit { margin: 4px 0; }
+#usage .lim-head { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); white-space: nowrap; }
+#usage .lim-label { max-width: 55%; overflow: hidden; text-overflow: ellipsis; }
+#usage .lim-pct { flex: 0 0 4ch; color: var(--text); text-align: right; font-variant-numeric: tabular-nums; }
+#usage .lim-bar { flex: 1 1 0; min-width: 14px; height: 5px; border-radius: 3px; background: #3a3a3a; overflow: hidden; }
 #usage .lim-fill { height: 100%; background: #3794ff; }
 #usage .lim-fill.warm { background: var(--wait); }
 #usage .lim-fill.hot { background: var(--error); }
@@ -493,7 +578,8 @@ body { display: flex; }
 #netinfo .net-ip { color: var(--text); cursor: pointer; border-radius: 3px; padding: 0 2px; margin-left: -2px; }
 #netinfo .net-ip:hover { background: var(--hover); color: #fff; }
 #netinfo .net-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#netinfo .net-head { display: flex; align-items: center; justify-content: space-between; }
+#netinfo .net-head { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
+#netinfo .net-head > span:first-child { margin-right: auto; } /* VPN and DB Safer sit together on the right */
 #netinfo .net-vpn { background: none; border: 1px solid var(--line); border-radius: 3px; color: var(--muted); font: inherit; font-size: 10px; padding: 0 6px; cursor: pointer; }
 #netinfo .net-vpn:hover, #netinfo .net-vpn:focus-visible { background: var(--hover); color: #fff; outline: none; }
 #netinfo .net-vpn.up { color: #89d185; border-color: #89d185; }
@@ -625,6 +711,11 @@ body { display: flex; }
 .page.teamusage .tu-mine.warn { color: var(--wait); }
 .page.teamusage .tu-status { margin: 8px 0 10px; font-size: 12px; }
 .page.teamusage .tu-status.warn { color: var(--wait); }
+.page.teamusage .tu-flow { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; margin: 0 0 12px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 6px; font-size: 13px; }
+.page.teamusage .tu-flow[hidden] { display: none; }
+.page.teamusage .tu-flow .tu-flow-title { color: #c4b6f4; font-weight: 600; }
+.page.teamusage .tu-flow strong { font-size: 15px; font-variant-numeric: tabular-nums; }
+.page.teamusage .tu-flow button.link { margin-left: auto; padding: 0 2px; }
 .page.teamusage .tu-cmd { display: inline-block; padding: 6px 10px; border: 1px solid var(--line); border-radius: 4px; background: var(--bg);
   color: var(--text); font: 12px Consolas, Menlo, "D2Coding", monospace; user-select: text; }
 .tu-table { font-size: 12px; }
@@ -851,43 +942,20 @@ body { display: flex; }
 .reg-msg { font-size: 12px; color: var(--muted); }
 .reg-msg.ok { color: var(--claude); } .reg-msg.error { color: var(--error); }
 
-/* chat */
-.chat-view { background: var(--side); }
-.chat-list { list-style: none; margin: 0; padding: 10px 12px; flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
-.chat-list li { max-width: 88%; align-self: flex-start; display: flex; gap: 7px; align-items: flex-start; }
-.chat-list li.mine { align-self: flex-end; flex-direction: row-reverse; }
-.chat-body { min-width: 0; background: #2d2d30; border-radius: 8px; padding: 6px 10px; }
-.chat-list li.mine .chat-body { background: #0e4a75; }
-.chat-avatar { flex: none; width: 28px; height: 28px; border-radius: 50%; object-fit: cover; margin-top: 2px; }
-.chat-avatar.letter { display: inline-flex; align-items: center; justify-content: center; color: #fff; font-size: 13px; font-weight: 600; }
-.chat-avatar.small { width: 18px; height: 18px; margin: 0; font-size: 10px; }
-.chat-avatar.large { width: 80px; height: 80px; margin: 0; font-size: 30px; }
-.chat-id { font-size: 10px; color: var(--muted); }
-.chat-me { flex: none; display: inline-flex; align-items: center; gap: 5px; background: none; border: 1px solid var(--line); border-radius: 12px; padding: 1px 8px 1px 2px; color: var(--text); font-size: 11px; cursor: pointer; }
-.chat-me:hover { background: var(--hover); }
-.modal .chat-profile-row { display: flex; align-items: center; gap: 16px; margin-bottom: 12px; }
-.modal .chat-profile-row .buttons { margin: 0; }
-.chat-list li.empty { align-self: center; background: none; }
-.chat-head { display: flex; gap: 8px; align-items: baseline; margin-bottom: 2px; }
-.chat-user { font-size: 11px; font-weight: 600; color: #9cdcfe; }
-.chat-list li.mine .chat-user { color: #cfe8ff; }
-.chat-time { font-size: 10px; color: var(--muted); }
-.chat-text { white-space: pre-wrap; word-break: break-word; line-height: 1.5; }
-.chat-note { display: flex; align-items: center; gap: 10px; padding: 4px 12px; font-size: 11px; }
-.chat-note .chat-about { flex: 1; min-width: 0; }
-.chat-notify { flex: none; display: flex; align-items: center; gap: 4px; cursor: pointer; color: var(--text); white-space: nowrap; }
-.chat-notify input { margin: 0; accent-color: #0e639c; }
-.chat-form { display: flex; gap: 6px; padding: 8px 10px; border-top: 1px solid var(--line); }
-.chat-form textarea { flex: 1; resize: none; background: #2d2d30; color: var(--text); border: 1px solid #3c3c3c; border-radius: 4px; padding: 6px 8px;
-  font: 13px/1.4 "Segoe UI", -apple-system, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; }
-.chat-form textarea:focus { outline: none; border-color: #007fd4; }
-.chat-form button { background: #0e639c; color: #fff; border: none; border-radius: 4px; padding: 0 14px; cursor: pointer; }
 #right .row .count { flex: none; min-width: 18px; padding: 0 5px; border-radius: 9px; background: rgba(210, 153, 34, .25); color: var(--wait); font-size: 11px; text-align: center; }
 
 /* usage: every account as a card, add form */
 #usage .agent { border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; margin-top: 8px; }
-#usage .agent-name { display: flex; justify-content: space-between; align-items: baseline; }
+#usage .agent-name { display: flex; justify-content: space-between; align-items: baseline; gap: 5px; }
+#usage .agent-name .agent-label { margin-right: auto; }
 #usage .agent-kind { font-size: 10px; color: var(--muted); }
+#usage .usage-five-hour { flex: none; display: inline-flex; align-items: center; gap: 3px; padding: 0 3px; color: var(--muted); border: 0; border-radius: 3px; background: none; font-size: 10px; cursor: pointer; }
+#usage .usage-five-hour:hover, #usage .usage-five-hour:focus-visible { background: var(--hover); }
+#usage .usage-switch-track { display: flex; align-items: center; width: 18px; height: 10px; padding: 1px; border: 1px solid var(--muted); border-radius: 9px; }
+#usage .usage-switch-track::after { content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
+#usage .usage-five-hour[aria-checked="true"] { color: var(--text); }
+#usage .usage-five-hour[aria-checked="true"] .usage-switch-track { background: var(--accent); border-color: var(--accent); }
+#usage .usage-five-hour[aria-checked="true"] .usage-switch-track::after { transform: translateX(8px); background: var(--bg); }
 #usage .usage-form { display: flex; flex-direction: column; gap: 5px; margin-top: 8px; padding: 8px; border: 1px solid #3794ff; border-radius: 6px; }
 #usage .usage-form input, #usage .usage-form select { background: #2d2d30; color: var(--text); border: 1px solid #3c3c3c; border-radius: 4px;
   padding: 5px 7px; font: 12px "Segoe UI", -apple-system, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; }
@@ -911,18 +979,19 @@ body { display: flex; }
 #usage .agent.current { box-shadow: inset 3px 0 0 #3794ff; }
 /* the card of the account the focused pane's agent uses (markCard): a green dot before the name */
 #usage .agent-name .dot { display: inline-block; margin-right: 6px; vertical-align: 1px; }
-#usage .agent-name .dot[hidden], #usage .agent-here[hidden] { display: none; }
-#usage .agent-here { color: var(--claude); }
+#usage .agent-name .dot[hidden] { display: none; }
 #usage .agent-state { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-size: 11px; margin-bottom: 2px; }
 #usage .agent-state .run, #usage .agent-state .ok { color: var(--claude); }
 #usage .agent-state .reauth { color: var(--wait); }
+#usage .agent-state .limited { color: var(--error); } /* a shared login at its limit (usageCard) */
+#usage .agent-state .agent-email { color: var(--muted); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } /* the card's logged-in account */
 #usage .reauth-btn { border: 1px solid var(--wait); background: none; color: var(--wait); border-radius: 3px; font-size: 10px; padding: 0 6px; cursor: pointer; }
 #usage .reauth-btn:hover { background: rgba(210, 153, 34, .15); }
 #usage .reauth-btn:disabled { opacity: .5; cursor: default; }
 /* the card's action in the focused window (cardAction), shown while the pointer is on the card */
-#usage .agent-action { font-size: 10px; color: var(--accent); margin-bottom: 2px; visibility: hidden; }
-#usage .agent-action:empty { display: none; }
-#usage .agent.switchable:hover .agent-action:not(:empty) { visibility: visible; }
+/* What a click on the card does: a line only while the pointer is on the card, taking no room otherwise. */
+#usage .agent-action { font-size: 10px; color: var(--accent); margin-bottom: 2px; display: none; }
+#usage .agent.switchable:hover .agent-action:not(:empty) { display: block; }
 /* no AI set up yet (AI 연결하기), and the entry under the cards for a kind not connected */
 #usage .usage-empty { margin-top: 8px; padding: 10px; border: 1px dashed var(--line); border-radius: 6px; font-size: 12px; }
 #usage .usage-empty p { margin: 0 0 6px; }
@@ -1001,6 +1070,12 @@ body { display: flex; }
 #side .row.agent-pane { gap: 6px; padding: 2px 8px 2px 22px; font-size: 11.5px; color: var(--muted); } /* a Claude of a split window (not .pane: that is a terminal, absolutely placed) */
 #side .row.agent-pane:hover, #side .row.agent-pane.attn { color: var(--text); }
 #side .row.agent-pane .dot { width: 6px; height: 6px; }
+#side .row.agent-pane { margin-top: 1px; } /* a hair between rows: a blue window row and its blue pane row do not run together */
+#side .row.agent-pane.active { background: rgba(55, 148, 255, .2); color: #fff; box-shadow: inset 2px 0 0 var(--accent); } /* the window's active pane while the window is on screen: a lighter blue with an edge, under its window's solid row */
+#side .row.win .pane-fold { flex: none; min-width: 14px; padding: 0 4px; border-radius: 3px; color: var(--muted); font-size: 10.5px; text-align: center; } /* ▾ / ▸ n: fold the AI pane rows */
+#side .row.win .pane-fold:hover { background: rgba(255, 255, 255, .12); color: var(--text); }
+#side .row.win.active .pane-fold { color: #cfe3f5; }
+#side .row.agent-pane.in-cell { color: var(--text); box-shadow: inset 2px 0 0 rgba(55, 148, 255, .6); } /* the same in a window shown in another cell */
 #side .row.wt-head { gap: 6px; }
 #side .row.wt-head .ico { width: 13px; height: 13px; }
 /* saved ssh sessions: a list of their own under the projects, folders like MobaXterm's */
@@ -1108,6 +1183,7 @@ body.mode-ssh #ssh-sessions { flex: 1; max-height: none; }
 .tabbar button.split { color: #fff; outline: 1px dashed var(--accent); outline-offset: -3px; cursor: grab; }
 #side .row.win.in-cell { box-shadow: inset 2px 0 0 rgba(55, 148, 255, .6); }
 .modal .ses-form { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 14px; }
+.modal .ai-flow-models[hidden] { display: none; }
 .modal .ses-form label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
 .modal .ses-form label.wide { grid-column: 1 / -1; }
 .modal .ses-form label.check { flex-direction: row; align-items: center; gap: 7px; }
@@ -1193,6 +1269,9 @@ body.mode-ssh #ssh-sessions { flex: 1; max-height: none; }
 #tool-bar .tb-add, #tool-bar .tb-gear { background: none; color: var(--muted); }
 #tool-bar .tb-pane { display: inline-flex; align-items: center; padding: 3px 6px; }
 #tool-bar .tb-pane .ico { width: 15px; height: 15px; }
+#tool-bar .tb-pane-layout { gap: 6px; }
+#tool-bar .tb-pane-layout::after { content: ''; width: 4px; height: 4px; border-right: 1px solid currentColor; border-bottom: 1px solid currentColor; transform: translateY(-1px) rotate(45deg); }
+#tool-bar .tb-summary { gap: 5px; padding-inline: 8px; }
 #tool-bar .tb-dir { flex: none; display: inline-flex; align-items: center; gap: 4px; padding: 0 4px; color: var(--text); font: 12px "Segoe UI", -apple-system, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; max-width: 240px; overflow: hidden; text-overflow: ellipsis; }
 #tool-bar .tb-dir .ico { width: 14px; height: 14px; flex: none; color: var(--muted); }
 #tool-bar .tb-dir span { overflow: hidden; text-overflow: ellipsis; }
@@ -1225,6 +1304,10 @@ body.mode-ssh #ssh-sessions { flex: 1; max-height: none; }
 .page.files .get-row { margin-bottom: 4px; }
 .page.files .get-row .row-sep { width: 1px; align-self: stretch; margin: 2px 4px; background: var(--line); }
 .page.files > .card.server-files > .outbox { flex: 1 1 auto; min-height: 120px; max-height: none; contain: size; } /* its rows add nothing to the card's own height */
+/* 보내기 stays short, so the server list gets the height: a tighter drop zone, and 보낸 파일 shows three rows and scrolls */
+.page.files .dropzone { padding: 10px 14px; line-height: 1.5; }
+.page.files h3 { margin: 10px 0 4px; }
+.page.files ul.recent { max-height: calc(3 * 30px); overflow-y: auto; }
 /* icon-only buttons (받기, 새로고침, 삭제, 공유 폴더로 보내기): the name is in the tooltip */
 .page button.ib { display: inline-flex; align-items: center; justify-content: center; padding: 6px 9px; }
 .page button.ib .ico { width: 16px; height: 16px; }
@@ -1293,13 +1376,37 @@ pre.term-out .cmd-none { color: #8a8a8a; }
   font: 12px "Segoe UI", -apple-system, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; white-space: pre-line; overflow-wrap: anywhere; }
 /* 요청 기록 (tool bar, pane buttons) */
 .modal.history { width: min(860px, 94%); }
-.modal.summary { width: min(640px, 94%); }
-.modal.summary .sum-body { max-height: 64vh; overflow-y: auto; margin-bottom: 12px; user-select: text; }
-.sum-status { margin: 4px 0 10px; color: var(--text); }
-.sum-head { font-size: 13px; margin: 12px 0 4px; color: #4ec9b0; }
-.sum-head.mine { color: #d29922; }
-.sum-list { margin: 0; padding-left: 20px; }
-.sum-list li { margin: 3px 0; line-height: 1.45; }
+.page.summary-page { padding: 24px clamp(14px, 3vw, 36px); }
+.summary-page > * { max-width: 840px; margin-inline: auto; }
+.summary-page .sum-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px 18px; flex-wrap: wrap; margin-bottom: 14px; }
+.summary-page .sum-labels { min-width: 0; flex: 1 1 230px; }
+.summary-page .sum-target { color: var(--muted); margin: 4px 0 0; overflow-wrap: anywhere; }
+.summary-page .sum-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.summary-page .sum-actions button[hidden] { display: none; }
+.summary-page .sum-overview { padding: 10px 12px; margin-bottom: 12px; background: var(--side); border: 1px solid var(--line); border-radius: 6px; }
+.summary-page .sum-status { margin: 0; line-height: 1.6; overflow-wrap: anywhere; }
+.summary-page .sum-meta { display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--muted); font-size: 12px; }
+.summary-page .sum-status:not([hidden]) + .sum-meta:not(:empty) { margin-top: 4px; }
+.summary-page .sum-notice { margin-block: 0 10px; line-height: 1.5; color: var(--muted); }
+.summary-page .sum-notice.error { color: var(--wait); }
+.summary-page .sum-tabs { display: flex; width: fit-content; max-width: 100%; margin-inline-start: max(0px, calc((100% - 840px) / 2)); margin-bottom: 12px; overflow-x: auto; }
+.summary-page .sum-tabs button { display: flex; flex: none; align-items: center; justify-content: center; gap: 6px; padding: 6px 12px; white-space: nowrap; }
+.summary-page .sum-tabs button + button { border-left: 1px solid var(--line); }
+.summary-page .sum-tabs button:focus-visible { outline-offset: -2px; }
+.summary-page .sum-count { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.summary-page .sum-tabs button.on .sum-count { color: inherit; }
+.summary-page .sum-count[hidden] { display: none; }
+.summary-page .sum-body { min-height: 54px; outline-offset: 1px; }
+.summary-page .sum-section { margin: 0 0 10px; padding: 11px 14px; background: var(--side); border: 1px solid var(--line); border-radius: 6px; }
+.summary-page .sum-section.mine { border-inline-start: 3px solid var(--wait); }
+.summary-page .sum-section h2 { margin: 0 0 6px; font-size: 13px; }
+.summary-page .sum-list { margin: 0; padding-inline-start: 18px; }
+.summary-page .sum-list li { padding-block: 4px; line-height: 1.55; overflow-wrap: anywhere; }
+.summary-page .sum-list li + li { border-top: 1px solid var(--line); }
+.summary-page .sum-section.doing li::marker { color: var(--work); }
+.summary-page .sum-section.mine li::marker { color: var(--wait); }
+.summary-page .sum-section.done li::marker { color: var(--claude); }
+.summary-page .sum-empty-state { margin: 0; padding: 12px 14px; border: 1px dashed var(--line); border-radius: 6px; overflow-wrap: anywhere; }
 .modal.history .hist-list { max-height: 64vh; overflow-y: auto; margin-bottom: 12px; border-top: 1px solid #3c3c3c; }
 .hist-ses { border-bottom: 1px solid #3c3c3c; }
 .hist-ses > summary { display: flex; gap: 10px; align-items: baseline; padding: 7px 4px; cursor: pointer; font-size: 12px; }
@@ -1350,13 +1457,23 @@ pre.term-out .cmd-none { color: #8a8a8a; }
 .ac-error { align-self: flex-start; color: var(--error); background: #3a1d1d; border-radius: 4px; padding: 5px 9px; white-space: pre-wrap; }
 .ac-done { align-self: flex-start; color: var(--muted); font-size: 11px; padding-left: 6px; }
 .ac-done.fail { color: var(--error); }
-.ac-form { flex: none; display: flex; gap: 8px; padding: 10px 12px; border-top: 1px solid var(--line); background: var(--side); }
+.ac-form { position: relative; flex: none; display: flex; gap: 8px; padding: 10px 12px; border-top: 1px solid var(--line); background: var(--side); }
 .ac-form textarea { flex: 1; resize: none; background: #2d2d30; color: var(--text); border: 1px solid #3c3c3c; border-radius: 4px; padding: 7px 9px;
   font: 13px/1.5 "Segoe UI", -apple-system, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; }
 .ac-form textarea:focus { outline: none; border-color: #007fd4; }
 .ac-btns { display: flex; flex-direction: column; gap: 6px; }
 .ac-btns button { flex: 1; min-width: 72px; }
 .ac-btns button.primary { background: #0e639c; border-color: #0e639c; color: #fff; }
+.ac-commands { position: absolute; z-index: 2; inset-inline: 12px; bottom: calc(100% + 5px); max-height: min(45vh, 320px);
+  overflow-y: auto; padding: 6px; background: var(--side); border: 1px solid #555; border-radius: 6px; box-shadow: 0 5px 18px #0008; }
+.ac-command-search { width: 100%; padding: 6px 8px; color: var(--text); background: #2d2d30; border: 1px solid #555; border-radius: 4px; }
+.ac-command-status, .ac-command-list h4 { margin: 6px 8px; color: var(--muted); font-size: 12px; }
+.ac-command { display: block; width: 100%; padding: 5px 8px; text-align: left; color: var(--text); background: transparent;
+  border: 0; border-radius: 3px; cursor: pointer; }
+.ac-command:hover, .ac-command:focus-visible { background: var(--hover); }
+.ac-command-name, .ac-command-description { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.ac-command-name { color: #9cdcfe; }
+.ac-command-name small, .ac-command-description { color: var(--muted); font-size: 12px; }
 
 /* 서버 메모리 가드 (renderer/memguard.js): the sidebar footer line, the 도구 row's count, the tab */
 #memguard-ind { margin-bottom: 4px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -1471,6 +1588,7 @@ pre.term-out .cmd-none { color: #8a8a8a; }
 #awake-ind.on { color: #e8c06a; } #awake-ind.on::before { background: #e8c06a; }
 #awake-ind:hover { text-decoration: underline; }
 /* 폰 연결 (renderer/phone.js) */
+.ph-warn { color: var(--wait); white-space: pre-line; overflow-wrap: anywhere; } /* an old Tailscale; the name a certificate would publish */
 .ph-list { margin-top: 8px; }
 .ph-row { display: flex; align-items: center; gap: 8px; padding: 3px 0; white-space: nowrap; }
 .ph-row .ph-name { font-weight: 600; }
@@ -1492,3 +1610,38 @@ pre.term-out .cmd-none { color: #8a8a8a; }
 .ts-qr { text-align: center; }
 .ts-qr .ph-qr { width: 150px; margin: 4px 0; }
 .ts-qr .muted { margin: 0; }
+/* The current model and effort have room even in the narrow usage sidebar. */
+#usage .agent-model { display: flex; flex-wrap: wrap; gap: 4px; margin: 4px 0; }
+#usage .agent-model[hidden] { display: none; }
+#usage .agent-model button { max-width: 100%; padding: 2px 6px; border: 1px solid var(--line); border-radius: 4px; background: transparent; color: var(--text); cursor: pointer; font-size: 11px; overflow-wrap: anywhere; }
+#usage .agent-model button:hover, #usage .agent-model button:focus-visible { background: var(--hover); border-color: var(--muted); }
+.model-choice-menu { max-height: 55vh; max-width: min(340px, calc(100vw - 12px)); overflow: auto; }
+.model-choice-menu button { display: flex; gap: 6px; }
+.model-choice-info { padding: 6px 10px; color: var(--muted); font-size: 12px; }
+.model-choice-check { width: 12px; flex: none; }
+.model-choice-again { margin-inline-start: auto; color: var(--muted); white-space: nowrap; }
+#usage .agent-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* 200k 넘은 세션 (renderer.js openContextSessions) */
+.modal.context-box { width: min(720px, 92vw); }
+.modal .context-list { display: flex; flex-direction: column; gap: 6px; max-height: 60vh; overflow-y: auto; margin-top: 8px; }
+.modal .context-row { display: flex; align-items: center; gap: 12px; padding: 8px 10px; background: #252526; border-radius: 4px; }
+.modal .context-what { flex: 1; min-width: 0; }
+.modal .context-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.modal .context-acts { display: flex; gap: 6px; flex-shrink: 0; }
+
+/* 제목 표시줄 자동 숨김 (renderer/titlebar.js): a strip at the very top brings the bar down over the content. */
+.wa-titlebar-hot { position: fixed; top: 0; left: 0; right: 0; height: 4px; z-index: 100; }
+.wa-titlebar { position: fixed; top: 0; left: 0; right: 0; height: 32px; z-index: 101; display: flex; align-items: stretch;
+  background: var(--side); border-bottom: 1px solid var(--line); box-shadow: 0 2px 8px rgba(0, 0, 0, .45);
+  transform: translateY(-100%); visibility: hidden; transition: transform .12s ease-out, visibility 0s .12s; user-select: none; }
+/* A drag area only while out: hidden, the top of the page under it takes clicks as usual. */
+.wa-titlebar.shown { transform: none; visibility: visible; transition: transform .12s ease-out; -webkit-app-region: drag; }
+.wa-titlebar-name { align-self: center; padding: 0 12px; color: var(--text); font-size: 12px; white-space: nowrap; }
+.wa-titlebar-fill { flex: 1; }
+.wa-titlebar button { -webkit-app-region: no-drag; width: 46px; border: none; border-radius: 0; background: transparent;
+  color: var(--text); font: 14px "Segoe UI Symbol", "Segoe UI", sans-serif; cursor: default; }
+.wa-titlebar button:hover, .wa-titlebar button:focus-visible { background: var(--hover); outline: none; }
+.wa-titlebar button.wa-tb-close:hover, .wa-titlebar button.wa-tb-close:focus-visible { background: #c42b1c; color: #fff; }
+.wa-titlebar-edge { position: absolute; top: 0; left: 0; right: 0; height: 5px; -webkit-app-region: no-drag; }
+.wa-titlebar.max .wa-titlebar-edge { display: none; }

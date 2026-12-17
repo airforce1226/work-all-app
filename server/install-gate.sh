@@ -2,6 +2,8 @@
 # The account-less gate of internal work-all builds (관리자에게 계정 요청). Run as root, after install-admin.sh
 # (which installs the wa-account that keeps the requests), and again after wa-gate changes or with a new key:
 #   sudo bash server/install-gate.sh <gate public key file | "ssh-ed25519 AAAA...">
+# To update only the mobile worker and forced command, extract a bundle built with --mobile and run:
+#   sudo bash work-all-server/install-gate.sh --mobile-runtime
 # The key pair is the build's: the private half goes into tools/site/edition.json (gate.key) of the internal
 # build, the public half here. Idempotent:
 #   - system account wa-gate: home /var/lib/wa-gate (root-owned, so it cannot change its own key line), shell
@@ -20,6 +22,10 @@
 #   {"issuer": "https://<sso host>/application/o/<slug>/", "clientId": "...", "clientSecret": "...",
 #    "group": "<an SSO group that may start at once>", "department": "<or: a department claim value>"}  (one or both)
 #   EOF
+# An optional legacyAccounts object maps exact IdP usernames to {"user": "<Linux name>", "uid": 1001,
+# "scope": "mobile"} (or "both" for an unprotected account). Removing it stops new SSO grants for that account.
+# An optional localTest list holds exact IdP usernames that the HTTPS first login (site-sso) sends to local even
+# when they are in the team, for an administrator to try the start people outside the team see (at most 20).
 # (or piped: `<secret store command> | sudo bash server/install-gate.sh --sso-config`). If a file was used after all,
 # delete it right away (shred -u); sso.json is in .gitignore so a copy in the checkout is never committed.
 # It is checked (https issuer ending with /, the four keys) and written to /etc/work-all/sso.json root:root 0600
@@ -32,6 +38,42 @@
 set -euo pipefail
 [ "$EUID" -eq 0 ] || { echo "run with sudo" >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
+install_mobile_runtime() (
+  source=$here/mobile-runtime
+  base=/usr/local/libexec/work-all
+  runtime=$base/mobile-runtime
+  [ -x "$source/bin/node" ] && [ -f "$source/app/lib/mobile-server.js" ] \
+    || { echo "!! build the server bundle with --mobile to install its worker" >&2; exit 1; }
+  for folder in "$base" "$runtime"; do
+    [ ! -L "$folder" ] || { echo "!! mobile runtime path is a symlink" >&2; exit 1; }
+    install -d -o root -g root -m 0755 "$folder"
+  done
+  staged=$(mktemp -d "$runtime/.install.XXXXXXXX")
+  link="$runtime/.current.${staged##*.}"
+  trap 'rm -rf -- "$staged"; rm -f -- "$link"' EXIT
+  cp -R --no-dereference "$source/." "$staged/"
+  [ -z "$(find "$staged" ! -type d ! -type f -print -quit)" ] \
+    || { echo "!! mobile runtime contains a special file or symlink" >&2; exit 1; }
+  find "$staged" -type d -exec chmod 0755 {} +
+  find "$staged" -type f -exec chmod 0644 {} +
+  chmod 0755 "$staged/bin/node"
+  find "$staged" -type f -name spawn-helper -exec chmod 0755 {} +
+  edition=$(tar --sort=name --mtime=@0 --owner=0 --group=0 -cf - -C "$staged" . | sha256sum | cut -d ' ' -f 1)
+  if [ ! -d "$runtime/$edition" ]; then
+    mv -T "$staged" "$runtime/$edition" || [ -d "$runtime/$edition" ]
+  fi
+  # Existing worker processes can finish using the old directory. The next login sees the new bundle.
+  ln -s "$edition" "$link"
+  mv -fT "$link" "$runtime/current"
+  echo "installed: $runtime/current"
+)
+
+if [ "${1:-}" = --mobile-runtime ]; then
+  [ "$#" = 1 ] || { echo "usage: sudo bash install-gate.sh --mobile-runtime" >&2; exit 2; }
+  install_mobile_runtime
+  install -o root -g root -m 0755 "$here/wa-gate" /usr/local/sbin/wa-gate
+  exit 0
+fi
 if [ "${1:-}" = --sso-config ]; then
   [ $# -eq 1 ] || { echo "usage: sudo bash install-gate.sh --sso-config <<'EOF' (the JSON, then EOF)   or   ... | sudo bash install-gate.sh --sso-config" >&2; exit 2; }
   [ ! -t 0 ] || { echo "!! give the settings JSON on stdin (a here-document or a pipe, not a file left on disk): sudo bash install-gate.sh --sso-config <<'EOF'" >&2; exit 2; }
@@ -48,7 +90,7 @@ if len(raw) > 8192: bad("more than 8 KB")
 try: c = json.loads(raw.decode("utf-8"))
 except Exception: bad("not JSON")
 if not isinstance(c, dict): bad("not a JSON object")
-extra = sorted(set(c) - {"issuer", "clientId", "clientSecret", "group", "department"})
+extra = sorted(set(c) - {"issuer", "clientId", "clientSecret", "group", "department", "legacyAccounts", "localTest"})
 if extra: bad("unknown keys: " + ", ".join(extra))
 iss, cid, sec, grp, dep = (c.get(k) for k in ("issuer", "clientId", "clientSecret", "group", "department"))
 try: p = urllib.parse.urlsplit(iss) if isinstance(iss, str) else None; p and p.port
@@ -61,6 +103,23 @@ def name_ok(v): return isinstance(v, str) and v.strip() == v and 0 < len(v) <= 2
 if grp is not None and not name_ok(grp): bad("group malformed")
 if dep is not None and not name_ok(dep): bad("department malformed")
 if grp is None and dep is None: bad("group or department missing")
+legacy = c.get("legacyAccounts", {})
+if not isinstance(legacy, dict): bad("legacyAccounts malformed")
+users, uids = set(), set()
+reserved = "root admin sudo wheel docker workshare users wa-admin wa-user lxd incus libvirt kvm disk adm shadow staff".split()
+for identity, mapping in legacy.items():
+    if not re.fullmatch(r"[A-Za-z0-9._@+-]{1,255}", identity) or not isinstance(mapping, dict) or set(mapping) != {"user", "uid", "scope"}:
+        bad("legacyAccounts entry malformed")
+    user, uid, scope = (mapping[k] for k in ("user", "uid", "scope"))
+    if (not isinstance(user, str) or not re.fullmatch(r"[a-z][a-z0-9_]{1,31}", user) or user in reserved
+            or type(uid) is not int or not 1000 <= uid < 60000 or scope not in ("mobile", "both") or user in users or uid in uids):
+        bad("legacyAccounts entry invalid or duplicated")
+    users.add(user)
+    uids.add(uid)
+local_test = c.get("localTest", [])
+if (not isinstance(local_test, list) or len(local_test) > 20
+        or not all(isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9._@+-]{1,255}", v) for v in local_test)):
+    bad("localTest malformed")
 dst = "/etc/work-all/sso.json"
 tmp = "/etc/work-all/.sso.json.tmp"
 try: os.unlink(tmp)
@@ -71,6 +130,8 @@ with os.fdopen(fd, "wb") as fh:
     out = {"issuer": iss, "clientId": cid, "clientSecret": sec}
     if grp is not None: out["group"] = grp
     if dep is not None: out["department"] = dep
+    if legacy: out["legacyAccounts"] = legacy
+    if local_test: out["localTest"] = local_test
     fh.write(json.dumps(out, ensure_ascii=False).encode() + b"\n")
     fh.flush(); os.fsync(fh.fileno())
 os.replace(tmp, dst)
@@ -110,6 +171,7 @@ key=$(printf '%s' "$key" | head -n 1 | tr -d '\r')
   || { echo "!! /usr/local/sbin/wa-account is missing or too old: run install-admin.sh from this folder first" >&2; exit 1; }
 command -v python3 >/dev/null || { echo "!! python3 is needed (wa-gate and the request store)" >&2; exit 1; }
 
+if [ -d "$here/mobile-runtime" ]; then install_mobile_runtime; fi
 if ! getent passwd "$GATE" >/dev/null; then
   useradd --system --home-dir "$HOME_DIR" --no-create-home --shell /bin/sh --comment 'work-all account requests' "$GATE"
 fi

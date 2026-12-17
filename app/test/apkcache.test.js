@@ -38,6 +38,67 @@ test('fileCommand: only an APK name from the manifest reaches the shell', () => 
   assert.match(A.manifestCommand(), /android\.json; exit 0$/);
 });
 
+test('the VPN QR points only to the work server and binds the token to the published APK', () => {
+  const server = { host: '192.0.2.3', port: 22 };
+  assert.strictEqual(A.qrServer({ ssh: { host: server.host } }, server), true);
+  assert.strictEqual(A.qrServer({ ssh: { host: server.host, port: 2222 } }, server), false);
+  assert.strictEqual(A.qrServer({ ssh: { host: 'another-server.example' } }, server), false);
+  assert.strictEqual(A.qrServer({}, server), false);
+  const apk = good(77);
+  const token = 'a'.repeat(43);
+  const url = `http://192.0.2.3:47863/android/${token}/${apk.file}`;
+  const qr = { ...apk, token, url, until: 10000, left: 3 };
+  const answer = (value) => `ssh banner\r\nWA_ANDROID_QR=${JSON.stringify(value)}\r\n`;
+  assert.deepStrictEqual(A.parseQr(answer(qr), '192.0.2.3'), {
+    ...A.parseManifest(JSON.stringify(apk)), via: 'vpn', url, token, until: 10000, left: 3,
+  });
+  assert.strictEqual(A.parseQr(answer({ ...qr, url: url.replace('192.0.2.3', '100.64.0.1') }), '192.0.2.3'), null);
+  assert.strictEqual(A.parseQr(answer({ ...qr, url: url.replace(':47863', ':80') }), server.host), null);
+  assert.strictEqual(A.parseQr(answer({ ...qr, url: url.replace('http://', 'http://user@') }), server.host), null);
+  assert.strictEqual(A.parseQr(answer({ ...qr, url: url.replace(apk.file, 'work-all-78.apk') }), '192.0.2.3'), null);
+  assert.strictEqual(A.parseQr(answer({ ...qr, left: 4 }), '192.0.2.3'), null);
+  assert.strictEqual(A.parseQr(answer({ error: 'denied' }), '192.0.2.3'), null);
+  assert.throws(() => A.qrCommand('abc; id'));
+  assert.match(A.qrCommand(), /android-download\.py issue$/);
+  assert.match(A.qrCommand(token), /android-download\.py revoke [A-Za-z0-9_-]{43}$/);
+});
+
+test('the iPhone QR: an itms-services link to an https manifest under the token, bound to the published IPA', () => {
+  const token = 'b'.repeat(43);
+  const manifest = `https://proxy.example.com/ios/${token}/manifest.plist`;
+  const ipa = { version: '0.1.32', build: 32, file: 'work-all-32.ipa', size: 1234, sha256: 'c'.repeat(64) };
+  const qr = { ...ipa, token, manifest, url: `itms-services://?action=download-manifest&url=${encodeURIComponent(manifest)}`, until: 20000, left: 3 };
+  const answer = (value) => `ssh banner\r\nWA_IOS_QR=${JSON.stringify(value)}\r\n`;
+  const want = { ...ipa, url: qr.url, manifest, token, until: 20000, left: 3, teamName: null };
+  assert.deepStrictEqual(A.parseIosQr(answer(qr)), want);
+  assert.deepStrictEqual(A.parseIosQr(answer({ ...qr, teamName: 'Example Corp' })), { ...want, teamName: 'Example Corp' });
+  assert.strictEqual(A.parseIosQr(answer({ ...qr, teamName: '<b>x</b>' })).teamName, null, 'an odd signer name is left out, not shown');
+  assert.strictEqual(A.parseIosQr(answer({ ...qr, teamName: '에이피에스 주식회사' })).teamName, '에이피에스 주식회사', 'a Korean signer name is shown');
+  // Python's quote(safe='') and a link that encodes differently but names the same manifest: rebuilt the same way.
+  assert.strictEqual(A.parseIosQr(answer({ ...qr, url: `itms-services://?action=download-manifest&url=${manifest.replace(/\//g, '%2F').replace(':', '%3A')}` })).url, qr.url);
+  for (const [error, exp] of [['denied', 'denied'], ['busy', 'busy'], ['unavailable', 'unavailable'], ['noipa', 'noipa']]) {
+    assert.deepStrictEqual(A.parseIosQr(answer({ error })), { error: exp });
+  }
+  const bad = [
+    { error: 'other' },
+    { ...qr, manifest: manifest.replace('https://', 'http://'), url: `itms-services://?action=download-manifest&url=${encodeURIComponent(manifest.replace('https://', 'http://'))}` },
+    { ...qr, manifest: manifest.replace('.com/', '.com:8443/') },
+    { ...qr, manifest: manifest.replace('https://', 'https://user@') },
+    { ...qr, manifest: manifest.replace('proxy.example.com', '10.0.0.5') },
+    { ...qr, manifest: `${manifest}?x=1` },
+    { ...qr, manifest: manifest.replace(token, 'a'.repeat(43)) },
+    { ...qr, url: `itms-services://?action=download-manifest&url=${encodeURIComponent(manifest.replace('proxy', 'evil'))}` },
+    { ...qr, url: `itms-services://?action=download-manifest&url=${encodeURIComponent(manifest)}&x=1` },
+    { ...qr, url: `https://proxy.example.com/?action=download-manifest&url=${encodeURIComponent(manifest)}` },
+    { ...qr, file: 'work-all-33.ipa' }, { ...qr, build: 0 }, { ...qr, version: '1.0; id' }, { ...qr, sha256: 'C'.repeat(64) },
+    { ...qr, size: A.IOS_MAX_SIZE + 1 }, { ...qr, left: 4 }, { ...qr, left: 0 }, { ...qr, until: '1' }, { ...qr, token: 'short' },
+  ];
+  for (const b of bad) assert.strictEqual(A.parseIosQr(answer(b)), null, JSON.stringify(b));
+  assert.strictEqual(A.parseIosQr(`WA_ANDROID_QR=${JSON.stringify(qr)}`), null);
+  assert.strictEqual(A.parseIosQr('no line'), null);
+  assert.match(A.iosQrCommand(), /android-download\.py issue-ios$/);
+});
+
 // A fake work server: the manifest's text and the files it serves (optionally other bytes than the manifest says).
 function source(manifest, files) {
   const calls = { read: 0, download: [] };

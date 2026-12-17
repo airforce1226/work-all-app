@@ -117,7 +117,7 @@ How it works day to day:
 - Agents keep running after you close the app, for as long as their sessions exist. They stop when the PC sleeps or shuts down, because the work is on this PC. For work that must outlive your PC, use a work server.
 - Projects live in the Linux home (`~/project`) by default. Right-click a project for `Open in File Explorer` (and `Open in VS Code` if VS Code is installed). The new-project dialog has `Add a Windows folder` to use a PC folder as a project; git, npm and builds are several times slower there.
 - The agents can read your PC's files, as Claude Code does when you run it on Windows. Run them only on work you trust them with.
-- Not shown in local mode, because they need a server: account management and account requests, team usage, the login and command log, team chat and the shared folder, the choice of update channel, the Server memory guard and the phone app cache.
+- Not shown in local mode, because they need a server: account management and account requests, team usage, the login and command log, the shared folder, the choice of update channel, the Server memory guard and the phone app cache.
 - Settings has a `Local Linux` card. `Stop local agents` closes every agent and shell window and keeps your files; it frees the PC memory they used. `Back to first-time setup` keeps the Linux and its projects, so you can connect a work server instead or carry on with `Use on this PC`. `Remove local Linux` deletes the work-all Linux and everything in it, after you confirm.
 - Local mode is in the public build for Windows only. A Mac version is planned.
 
@@ -129,7 +129,7 @@ The phone companion app is not publicly available yet, so the `Phone link` secti
 
 ## Site builds (optional)
 
-You can make a build with your server address and SSO built in. Its first screen shows only `Log in with SSO` and `Request an account from your admin`. See the section on site builds and account requests in [app/README.md](app/README.md) for how to make one. Site-specific values (`app/tools/site/`, `server/agent.site/`) are not kept in the repository.
+You can make a build with your organization's SSO and HTTPS site built in; it carries no server address or keys. Its first screen has one button, `Start with company account (SSO)`: members of the SSO group get the work server's address after signing in, everyone else sets up local mode on their own PC. See the section on site builds and the SSO first login in [app/README.md](app/README.md) for how to make one and set up the server side. Site-specific values (`app/tools/site/`, `server/agent.site/`) are not kept in the repository.
 
 ## Development
 

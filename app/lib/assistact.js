@@ -1,7 +1,7 @@
 // 비서, step 2 (the hands): the only two things the assistant does, run on the work server as the user over an ssh of
 // their own. The assistant never does the work itself: it gives it to an agent.
 //   dispatch: a new tmux window ("assist") in a project's folder, starting Claude or Codex with an instruction;
-//   send:     an instruction typed into the input box of a Claude already running in a pane;
+//   send:     an instruction typed into a running Claude, or a manual reply to an idle Codex in a scoped pane;
 //   choose:   (the phone) an option of the choice menu open in a Claude pane, by its number and label.
 // The guards live here, in the code that acts, not in the page or in whatever proposes the action:
 //   - mode 'auto' (the assistant acting on its own, step 3): an instruction about deploying, production,
@@ -30,6 +30,7 @@
 
 const remote = require('./remote');
 const { PANE_PY } = require('./switch');
+const { PY: CODEX_REPLY_PY } = require('./codex-reply');
 
 const MAX_TEXT = 1500; // dispatch: the instruction goes in as an argument
 const MAX_SEND = 400; // send: typed, then read back from the screen, which a long text would scroll past
@@ -47,6 +48,8 @@ MAX_SEND = MAX_SEND_N
 MAX_TYPE = MAX_TYPE_N
 LOG_MAX = 1 << 20
 MAX_ASSIST_WINDOWS = 3
+# A written answer to a text box option: longer, it wraps past the lines a menu's options may be apart (parse_menu).
+MAX_WRITE = 400
 QUIET_S = 180
 # Word edges are ASCII ones: Hangul counts as a word character for \b, so "main에" or "sudo로" would slip through.
 # The text is NFKC-normalised first (full-width letters). False refusals ("배포하지 마세요") are accepted: the user
@@ -351,9 +354,13 @@ def type_in(req):
 # (❯) is on and, for the guards, everything from the last message or tool line of Claude above the block (a line
 # starting with ●) to the footer ('guard'; None when no such line is in the capture: the block may run past it). Not
 # from the block's own rule: a rule can also be part of the command or plan it asks about.
-MENU_FOOT = re.compile(r'Enter to select|^\s*Esc to cancel')
+MENU_FOOT = re.compile(r'Enter to (?:select|submit)|^\s*Esc to cancel|to navigate\b.*\besc to cancel', re.I)
 MENU_OPT = re.compile(r'^\s{0,4}(?:❯\s*)?(\d{1,2})\.\s+(.*)$')
-MENU_TYPING = re.compile(r'^(Type something[.…]?|Chat about this|Other)$')
+MENU_TYPING = re.compile(r'^(Type something(?: else)?[.…]?|Chat about this|Other)$')
+# The typing options that are a text box in place (Claude Code 2.1.347, seen live): the cursor on one takes every key
+# as text, a digit too; what is typed shows as the option's label (wrapping onto the lines under it) and Enter answers
+# with it. 'Chat about this' is not one: it leaves the question for the conversation.
+MENU_WRITE = re.compile(r'^(Type something(?: else)?[.…]?|Other)$')
 MENU_BOX = re.compile(r'^(\[[ x×✔]\]|[☐☒✔◻◼])\s')
 MENU_TICKED = re.compile(r'^(\[[x×✔]\]|[☒✔◼])\s')
 # A multi-select's own Submit line, under its last checkbox: not a numbered option, not a hint (❯ on it: the cursor).
@@ -446,6 +453,50 @@ def menu_blocked(guard):
     return bool(BLOCK.search(clean(guard)) or BLOCK.search(clean(re.sub(r'\n[\s│]*', '', guard))))
 
 
+def working(screen):
+    """Claude Code at work: its footer, the last lines of the screen, offers 'esc to interrupt'."""
+    return any('esc to interrupt' in l.lower() for l in [x for x in screen.split('\n') if x.strip()][-4:])
+
+
+def stop(req):
+    """Stops the Claude working in a pane, as Esc at the PC does: only while its screen shows it at work and no menu
+    is open there (Esc would answer the menu instead)."""
+    pane = req.get('pane', '')
+    if req.get('mode') == 'auto':  # the person's own tap only, never the assistant's
+        return 'manualonly', {}
+    if not re.fullmatch(r'%\d+', pane):
+        return 'badrequest', {}
+    code, out = tmux('display', '-p', '-t', pane, '#{pane_id}\t#{pane_pid}\t#{pane_current_command}\t#{pane_in_mode}\t#{window_id}\t#{synchronize-panes}')
+    if code or out.count('\t') != 5:
+        return 'nopane', {}
+    _, shell, command, in_mode, window, sync = out.rstrip('\n').split('\t')
+    if sync == '1':
+        return 'sync', {}
+    if command != 'claude':
+        return 'noclaude', {}
+    pid, why = pick_claude(int(shell))
+    if not pid:
+        return why, {}
+    if in_mode == '1':
+        return 'copymode', {}
+
+    def screen():  # None: the pane could not be read
+        c, s = tmux('capture-pane', '-p', '-J', '-t', pane)
+        return None if c else s
+    s = screen()
+    if s is None:
+        return 'nopane', {}
+    if parse_menu(s) is not None:
+        return 'dialog', {}
+    if not working(s):
+        return 'idle', {}
+    s = screen()  # once more right before the key: a menu that opened meanwhile is answered at the PC, not by Esc
+    if s is None or parse_menu(s) is not None or not working(s):
+        return 'changed', {}
+    tmux('send-keys', '-t', pane, 'Escape')
+    return None, {'stopped': wait(lambda: (lambda x: x is not None and not working(x))(screen()), 5)}
+
+
 def choose(req):
     """Answers the choice menu open in a Claude pane with option n, while it is still the menu the phone showed: the
     same title, question and option labels in order (req title, question, labels)."""
@@ -494,8 +545,11 @@ def choose(req):
     opt = next((o for o in m['options'] if o['n'] == n), None)
     if opt is None or opt['label'] != label or m['title'] != title or m['question'] != question or [o['label'] for o in m['options']] != labels:
         return 'changed', {}
-    if opt.get('typing'):
-        return 'typing', {}
+    answer = req.get('text') or ''
+    if opt.get('typing') or answer:  # a written answer: the person's own, into a text box option only
+        if not answer or not opt.get('typing') or not MENU_WRITE.match(opt['label']) or req.get('mode') == 'auto':
+            return 'typing', {}
+        return write_in(pane, n, m, menu, same, still, answer)
     if req.get('mode') == 'auto':  # the person's own pick is their approval; the assistant's is not
         if opt.get('pc'):
             return 'persist', {}
@@ -505,9 +559,22 @@ def choose(req):
             return 'blocked', {}
     if not still(m['cursor']):
         return 'changed', {}
+    if not off_box(pane, m, menu, same):
+        return 'notsent', {}
     tmux('send-keys', '-t', pane, str(n))
-    time.sleep(0.4)
-    after = menu()
+    after = m
+    for _ in range(8):  # until the screen shows the digit: the cursor on n, the menu gone or changed
+        time.sleep(0.2)
+        after = menu()
+        if after is not False and (not same(after, m) or after['cursor'] == n):
+            break
+    if after and after['title'] == m['title'] and after['question'] == m['question'] and \
+            [o['n'] for o in after['options']] == [o['n'] for o in m['options']] and \
+            sum(a['label'] != b['label'] for a, b in zip(after['options'], m['options'])) == 1:
+        # The same menu with one label changed: the digit was written into a text box with text in it (the cursor
+        # rested there, which off_box cannot tell by its label). Taken out again; nothing is answered.
+        tmux('send-keys', '-t', pane, 'BSpace')
+        return 'notsent', {}
     if same(after, m):  # the digit only moved the cursor (or nothing yet): Enter, on that option only
         if after is False or after['cursor'] != n:
             return 'notsent', {}
@@ -522,6 +589,70 @@ def choose(req):
         tmux('send-keys', '-t', pane, 'BSpace')
         return 'notsent', {}
     return None, {}
+
+
+def in_box(m):
+    """The cursor rests on a text box option (MENU_WRITE): a digit would be written into it, not move the cursor."""
+    o = next((o for o in m['options'] if o['n'] == m['cursor']), None)
+    return bool(o and o.get('typing') and MENU_WRITE.match(o['label']))
+
+
+def off_box(pane, m, menu, same):
+    """Takes the cursor out of a text box option it rests on with ↑ (m's cursor then one up), so a digit moves it.
+    False when the screen does not show that."""
+    if not in_box(m):
+        return True
+    if type(m['cursor']) is not int or m['cursor'] < 2:
+        return False
+    tmux('send-keys', '-t', pane, 'Up')
+    if not wait(lambda: (lambda x: bool(x) and same(x, m) and x['cursor'] == m['cursor'] - 1)(menu()), 2):
+        return False
+    m['cursor'] -= 1
+    return True
+
+
+def write_in(pane, n, m, menu, same, still, text):
+    """Option n, a text box (MENU_WRITE), answered with text: the cursor taken there (its digit), the text typed and
+    read back as the option's label (with the lines it wraps onto), the other options as they were, then Enter, and
+    the menu checked gone. A text that does not read back is taken out again and nothing is answered."""
+    if m['cursor'] != n:
+        if in_box(m) or not still(m['cursor']):  # a digit would go into the other box
+            return 'changed', {}
+        tmux('send-keys', '-t', pane, str(n))
+        if not wait(lambda: (lambda x: bool(x) and same(x, m) and x['cursor'] == n)(menu()), 2):
+            return 'notsent', {}
+    elif not still(n):
+        return 'changed', {}
+    others = [o for o in m['options'] if o['n'] != n]
+
+    def shown():  # the menu with the text in option n, everything else as it was; None: not (yet)
+        x = menu()
+        if not x or x['title'] != m['title'] or x['question'] != m['question'] or x['cursor'] != n or len(x['options']) != len(m['options']):
+            return None
+        o = x['options'][n - 1]
+        return x if [y for y in x['options'] if y['n'] != n] == others and norm(o['label'] + o['hint']) == norm(text) else None
+
+    def erase():
+        x = menu()
+        if x and x['title'] == m['title'] and x['question'] == m['question'] and x['cursor'] == n:  # still in the box
+            tmux('send-keys', '-t', pane, 'End')
+            tmux('send-keys', '-t', pane, *(['BSpace'] * (len(text) + 8)))
+        elif x is None:  # the menu closed first: the text went into Claude's input box; out only if it ends with it
+            now = box_all_now(pane)
+            if now is not None and now.rstrip().endswith(text):
+                tmux('send-keys', '-t', pane, 'End')
+                tmux('send-keys', '-t', pane, *(['BSpace'] * len(text)))
+    # '--': a text starting with '-' is not an option of send-keys; a final ';' is a tmux command separator, doubled.
+    tmux('send-keys', '-t', pane, '-l', '--', text + (';' if text.endswith(';') else ''))
+    if not wait(lambda: shown() is not None, 3):
+        erase()
+        return 'unverified', {}
+    if shown() is None:
+        return 'changed', {}
+    tmux('send-keys', '-t', pane, 'Enter')
+    if not wait(lambda: shown() is None and menu() is not False, 3):
+        return 'notsent', {}
+    return None, {'written': True}
 
 
 def bare(label):
@@ -556,6 +687,8 @@ def choose_many(req, pane, ns, m, menu):
     cursor, last = m['cursor'], boxes[-1]['n']
     if cursor != 'submit' and (type(cursor) is not int or cursor > last):
         return 'changed', {}
+    if cursor != 'submit' and m['options'][cursor - 1].get('typing'):  # a text box may take the digits as text
+        return 'typing', {}
     state = {'m': m}
 
     def key(k, cur=None, tick=None):  # k only while the screen is as the last key left it; then until it shows cur and tick
@@ -642,17 +775,19 @@ def main(b64):
     entry = {'at': int(time.time() * 1000), 'verb': verb, 'mode': mode, 'text': req['text'][:MAX_TEXT],
              'pane': req.get('pane'), 'session': req.get('session'), 'dir': req.get('dir'), 'kind': req.get('kind'),
              'label': str(req.get('label', ''))[:80]}
-    if verb == 'choose':  # nothing is typed: the option's label stands for the text
-        entry.update({'n': req.get('n'), 'text': str(req.get('label', ''))[:200]})
+    if verb == 'choose':  # the option's label stands for the text, unless a written answer (a text box option) goes in
+        entry.update({'n': req.get('n'), 'text': req['text'][:MAX_TEXT] if req['text'] else str(req.get('label', ''))[:200]})
         if req.get('ns') is not None:
             entry['ns'] = req.get('ns')
-    why = (None if verb in ('send', 'dispatch', 'choose', 'type') else 'badrequest') or \
-        (None if verb == 'choose' else text_blocker(req['text'], MAX_SEND if verb == 'send' else MAX_TEXT, mode == 'auto') if verb != 'type' else
+    if verb == 'stop':
+        entry['text'] = '작업 중지'
+    why = (None if verb in ('send', 'dispatch', 'choose', 'type', 'stop') else 'badrequest') or \
+        (('long' if len(req['text']) > MAX_WRITE else None) if verb == 'choose' else None if verb == 'stop' else text_blocker(req['text'], MAX_SEND if verb == 'send' else MAX_TEXT, mode == 'auto') if verb != 'type' else
          'empty' if not req['text'] else 'long' if len(req['text']) > MAX_TYPE else None if req['text'].startswith('!') else 'badrequest')
     extra = {}
     if not why:
         try:
-            why, extra = {'send': send, 'dispatch': dispatch, 'choose': choose, 'type': type_in}[verb](req)
+            why, extra = {'send': send, 'dispatch': dispatch, 'choose': choose, 'type': type_in, 'stop': stop}[verb](req)
         except Exception as e:
             why, extra = 'failed', {'error': type(e).__name__ + ': ' + str(e)[:200]}
     entry.update(extra)
@@ -669,12 +804,14 @@ if __name__ == '__main__':
 
 const SESSION_RE = /^[A-Za-z0-9_-]{1,80}$/; // tmux makes '.' and ':' in a session name '_'
 
-// The script for one request: { verb: 'send', pane, text, mode?, label? }, { verb: 'dispatch', session, dir, kind,
-// text, mode?, label? } or { verb: 'choose', pane, n, label, title, question, labels } (the option's label and the
+// The script for one request: { verb: 'send', pane, text, mode?, label? }, a manual Codex send with
+// { kind: 'codex', session, window, windowId } added, { verb: 'dispatch', session, dir, kind,
+// text, mode?, label? }, { verb: 'stop', pane } (Esc to the Claude at work there) or { verb: 'choose', pane, n, label, title, question, labels } (the option's label and the
 // menu's title, question and every option label, as the phone showed them); a multi-select's answer has ns (the
 // options to leave ticked, then Submit) instead of n, and label the chosen labels joined. Checked here as well, so a malformed one never leaves the PC. Prints one WA_ACT line.
 function script(req) {
   const r = { ...req, mode: req.mode === 'auto' ? 'auto' : 'manual', text: String(req.text || '') };
+  const codexReply = r.verb === 'send' && r.kind === 'codex';
   if (r.verb === 'choose') {
     if (!/^%\d+$/.test(String(r.pane))) throw new Error('pane id must look like %12');
     if (r.ns !== undefined) {
@@ -686,8 +823,14 @@ function script(req) {
     // The menu the phone showed, compared whole on the server.
     if (typeof r.title !== 'string' || r.title.length > 200 || typeof r.question !== 'string' || r.question.length > 2000) throw new Error('bad menu');
     if (!Array.isArray(r.labels) || !r.labels.length || r.labels.length > 9 || !r.labels.every((x) => typeof x === 'string' && x.length <= 200)) throw new Error('bad menu');
+  } else if (r.verb === 'stop') {
+    if (!/^%\d+$/.test(String(r.pane))) throw new Error('pane id must look like %12');
   } else if (r.verb === 'send') {
     if (!/^%\d+$/.test(String(r.pane))) throw new Error('pane id must look like %12');
+    if (codexReply && (req.mode !== 'manual' || r.onTyped !== undefined || !SESSION_RE.test(String(r.session)) ||
+      !Number.isInteger(r.window) || r.window < 0 || r.window >= 10000 || !/^@\d+$/.test(String(r.windowId)))) {
+      throw new Error('bad Codex reply target');
+    }
     if (r.onTyped !== undefined && !(['clear', 'submit'].includes(r.onTyped) && r.mode === 'manual' && typeof r.expect === 'string' && r.expect.length <= 4000)) {
       throw new Error('bad onTyped');
     }
@@ -700,12 +843,14 @@ function script(req) {
     if (!KINDS.includes(r.kind)) throw new Error('unknown agent');
     if (typeof r.dir !== 'string' || !r.dir.startsWith('/') || !remote.isSafeName(r.dir)) throw new Error('bad folder');
   } else throw new Error('unknown action');
-  if (r.verb !== 'choose' && !r.text.trim()) throw new Error('지시가 비었습니다');
+  if (r.verb !== 'choose' && r.verb !== 'stop' && !r.text.trim()) throw new Error('지시가 비었습니다');
   const limit = r.verb === 'send' ? MAX_SEND : r.verb === 'type' ? MAX_TYPE : MAX_TEXT;
   if (r.text.length > limit) throw new Error(`지시가 너무 깁니다 (${limit}자까지)`);
   const b64 = Buffer.from(JSON.stringify(r), 'utf8').toString('base64');
+  const entry = "if __name__ == '__main__':\n    main(REQ)";
   const py = PY.replace('AGENT_JSON', () => JSON.stringify(JSON.stringify(remote.AGENT_COMMANDS)))
-    .replace('MAX_TEXT_N', () => String(MAX_TEXT)).replace('MAX_SEND_N', () => String(MAX_SEND)).replace('MAX_TYPE_N', () => String(MAX_TYPE)).replace('main(REQ)', () => `main('${b64}')`);
+    .replace('MAX_TEXT_N', () => String(MAX_TEXT)).replace('MAX_SEND_N', () => String(MAX_SEND)).replace('MAX_TYPE_N', () => String(MAX_TYPE))
+    .replace(entry, () => codexReply ? CODEX_REPLY_PY + entry.replace('main(REQ)', `main_codex('${b64}')`) : entry.replace('REQ', `'${b64}'`));
   return `(command -v python3 >/dev/null 2>&1 || { echo 'WA_ACT {"ok":false,"reason":"nopython"}'; exit 0; }\n` +
     `python3 - <<'WA_PY'\n${py}\nWA_PY\nexit 0)\n`;
 }
@@ -723,6 +868,12 @@ const REASONS = {
   blocked: '배포, 운영, main 머지, sudo, docker 같은 일은 비서가 맡기지 않습니다',
   nopane: '그 창을 찾지 못했습니다',
   noclaude: '그 창에서 Claude가 돌고 있지 않습니다',
+  nocodex: '그 창에서 Codex가 실행 중인지 확인해 주세요',
+  codexbusy: 'Codex가 작업 중입니다. 작업이 끝나면 다시 보내 주세요',
+  codexdialog: '작업 창에서 Codex 입력 상태를 확인해 주세요',
+  codexdraft: 'Codex 입력창에 쓰던 글이 있습니다. 작업 창에서 확인해 주세요',
+  codexpending: '이 Codex 창에 메시지를 보내는 중입니다',
+  codexunverified: '메시지 전송을 확인하지 못했습니다. 작업 창의 입력 상태를 확인해 주세요',
   ambiguous: '그 창에 Claude가 여러 개 있어 어느 쪽인지 모릅니다',
   nosession: 'Claude의 세션 기록을 찾지 못했습니다',
   busy: 'Claude가 아직 일하는 중입니다',
@@ -738,22 +889,27 @@ const REASONS = {
   failed: '실행 중 오류가 났습니다',
   nomenu: '화면에 선택 창이 없습니다',
   changed: '선택 창이 바뀌었습니다. 다시 확인해 주세요',
-  typing: '글을 써야 하는 항목은 PC에서 답해 주세요',
+  typing: '이 항목은 폰에서 글로 답할 수 없습니다. PC에서 답해 주세요',
   multi: '여러 개를 고르는 창은 PC에서 답해 주세요',
   persist: '다시 묻지 않게 하는 항목은 PC에서 골라 주세요',
   toolong: '확인할 내용이 길어 PC에서 답해 주세요',
   nocmd: '그 명령이 그 칸 화면에서 보이지 않아 넣지 않았습니다',
+  idle: 'Claude가 지금 일하고 있지 않습니다',
+  manualonly: '중지는 사람이 직접 눌러야 합니다',
 };
 
 // What a logged entry means, for the page.
 function describe(r) {
   if (r.ok) {
     if (r.verb === 'type') return '입력창에 넣었습니다. 확인하고 Enter를 누르세요';
-    if (r.verb === 'choose') return `폰에서 선택: ${r.label || r.text || ''}`;
+    if (r.verb === 'choose') return r.written ? `폰에서 입력: ${r.text || ''}` : `폰에서 선택: ${r.label || r.text || ''}`;
+    if (r.verb === 'stop') return r.stopped ? '작업을 멈췄습니다' : '멈추라고 보냈습니다 (멈춘 것을 아직 확인하지 못했습니다)';
     if (r.verb === 'send' && r.submitted) return r.started ? 'PC 입력창의 글을 보냈습니다' : 'PC 입력창의 글을 보냈습니다 (Claude가 받았는지 아직 확인하지 못했습니다)';
+    if (r.verb === 'send' && r.kind === 'codex' && !r.started) return '보냈습니다 (Codex가 받았는지 아직 확인하지 못했습니다)';
     return r.verb === 'send' ? (r.started ? '보냈습니다' : '보냈습니다 (Claude가 받았는지 아직 확인하지 못했습니다)')
       : `새 창 #${r.window}에 맡겼습니다${r.started ? '' : ' (시작을 아직 확인하지 못했습니다)'}`;
   }
+  if (r.kind === 'codex' && r.reason === 'leading') return '슬래시 명령이나 터미널 단축키는 작업 창에서 입력해 주세요';
   // A clicked '!' command on the PC: the box it was to go into is the PC's own, and nothing is ever sent.
   const own = r.verb === 'type' && { typed: '입력창에 쓰던 글이 있어 넣지 않았습니다', unverified: '넣은 글이 화면에서 확인되지 않아 지웠습니다' }[r.reason];
   return (own || REASONS[r.reason] || r.reason || '실패했습니다') + (r.error ? `: ${r.error}` : '');

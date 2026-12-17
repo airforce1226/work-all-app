@@ -13,9 +13,10 @@ const PS = [
   '$wl=(@(netsh wlan show interfaces) -join "`n")',
   // UTF-8 out: a Korean network name would otherwise come in the console code page (cp949).
   '[Console]::OutputEncoding=[Text.Encoding]::UTF8',
+  '$hidden=@(Get-NetAdapter | Where-Object { [string]$_.InterfaceDescription -match "^Tailscale\\b" } | ForEach-Object { [int]$_.ifIndex })',
   '$m=@{}',
   "Get-NetRoute -DestinationPrefix '0.0.0.0/0' | ForEach-Object { $v=[int]$_.RouteMetric+[int]$_.InterfaceMetric; if(-not $m.ContainsKey([int]$_.InterfaceIndex) -or $m[[int]$_.InterfaceIndex] -gt $v){ $m[[int]$_.InterfaceIndex]=$v } }",
-  '$r=@(Get-NetConnectionProfile | ForEach-Object { $i=[int]$_.InterfaceIndex; [pscustomobject]@{ name=[string]$_.Name; alias=[string]$_.InterfaceAlias; ' +
+  '$r=@(Get-NetConnectionProfile | Where-Object { [int]$_.InterfaceIndex -notin $hidden } | ForEach-Object { $i=[int]$_.InterfaceIndex; [pscustomobject]@{ name=[string]$_.Name; alias=[string]$_.InterfaceAlias; ' +
     "metric=$(if($m.ContainsKey($i)){$m[$i]}else{999999}); ip=@(Get-NetIPAddress -InterfaceIndex $i -AddressFamily IPv4 | Where-Object { $_.AddressState -eq 'Preferred' } | ForEach-Object { [string]$_.IPAddress }) } })",
   // The Wi-Fi adapters (IANA ifType 71), connected or not: their names can open the Wi-Fi switcher (lib/wifi.js).
   // Virtual ones (Mobile Hotspot, Wi-Fi Direct: also ifType 71) are left out; `-ne $true` keeps an adapter whose
@@ -26,6 +27,7 @@ const PS = [
 
 const IPV4 = /^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)$/;
 const text = (v, max = 80) => (typeof v === 'string' ? v.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, max) : '');
+const tailscaleAdapter = (alias) => /^tailscale(?:\d+| tunnel)?$/i.test(text(alias));
 
 // netsh's message when Windows 11 withholds WLAN data from apps without location access. Its text is
 // localized, the Settings URI in it is not. netsh's data lines pad the key before the colon (`SSID 1 : x`,
@@ -87,6 +89,7 @@ function parse(out) {
   }
   if (!Array.isArray(rows)) rows = rows && typeof rows === 'object' ? [rows] : [];
   const list = rows
+    .filter((r) => !tailscaleAdapter(r?.alias))
     .map((r) => ({
       name: text(r && Object.hasOwn(ssids, String(r.alias)) ? ssids[r.alias] : '') || text(r && r.name), alias: text(r && r.alias),
       ips: (Array.isArray(r && r.ip) ? r.ip : [r && r.ip]).filter((x) => typeof x === 'string' && IPV4.test(x) && !x.startsWith('169.254.')),
@@ -97,7 +100,9 @@ function parse(out) {
     .map(({ name, alias, ips }) => (wifi.has(alias) ? { name, alias, ips, wifi: true } : { name, alias, ips }));
   // While no Wi-Fi adapter is connected, each one is listed last without an address, so the switcher can still be
   // opened from it. Once one is connected, a second adapter (a USB dongle beside the built-in one) is left out.
-  if (!list.some((r) => r.wifi)) for (const alias of wifi) list.push({ name: '', alias, ips: [], wifi: true });
+  if (!list.some((r) => r.wifi)) for (const alias of wifi) {
+    if (!tailscaleAdapter(alias)) list.push({ name: '', alias, ips: [], wifi: true });
+  }
   return list;
 }
 
@@ -105,6 +110,7 @@ function parse(out) {
 function fromInterfaces(ifaces = os.networkInterfaces()) {
   const out = [];
   for (const [alias, list] of Object.entries(ifaces || {})) {
+    if (tailscaleAdapter(alias)) continue;
     const ips = (list || []).filter((a) => a && (a.family === 'IPv4' || a.family === 4) && !a.internal && IPV4.test(a.address) && !a.address.startsWith('169.254.')).map((a) => a.address);
     if (ips.length) out.push({ name: '', alias: text(alias), ips });
   }

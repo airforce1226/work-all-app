@@ -5,6 +5,8 @@
 //   POST /api/organizations/<org>/reset_rate_limits {program: cedar_ember, grant_id, request_id}.
 // - Codex (per CODEX_HOME): the official `codex app-server` over stdio (newline-delimited JSON-RPC):
 //   initialize, account/rateLimits/read (rateLimitResetCredits), account/rateLimitResetCredit/consume.
+// - A shared login (a setup-token, which the usage call refuses): the official CLI's rate_limit_event of a tiny
+//   claude -p, at most every 10 minutes per folder through a cache file (shared_read).
 // Everything runs on the server in python3 over an ssh exec of its own: tokens are read there, never leave it
 // and are never on a command line. An OAuth token is never refreshed here (a rotated refresh token would log
 // out the Claude that holds it): an expired one is reported and skipped. Each line out is
@@ -60,6 +62,11 @@ def claude_token(folder):
     tok = o.get('accessToken') if isinstance(o, dict) else None
     if not isinstance(tok, str) or not tok:
         return None, 'nologin'
+    if o.get('refreshToken') is None and o.get('scopes') == ['user:inference']:
+        # The work server's shared login (server/wa-shared-login) or another setup-token: it only runs Claude,
+        # the usage and coupon calls refuse it, and every account would ask with the same token. Its numbers
+        # come from the status line and from shared_probe.
+        return tok, 'shared'
     exp = o.get('expiresAt')
     # Within a minute of its end counts as expired too: the request would race the expiry.
     if isinstance(exp, (int, float)) and exp <= (time.time() + 60) * 1000:
@@ -118,8 +125,142 @@ def call(method, path, token, body, timeout):
         return e.code, None
 
 
+# A shared login's limits, as the official CLI reports them: claude -p with a one-character prompt prints a
+# rate_limit_event line (stream-json) with the status and the windows; a rejected one spends nothing. Kept in
+# ~/.cache/work-all/shared-limit-<folder>.json (0600) for SHARED_EVERY seconds, and while rejected until its
+# resetsAt, so app windows, the phone and the mobile runtime of this account share one probe. A flock keeps a
+# second reader waiting for the first probe instead of starting its own. No hooks, settings, tools or MCP
+# servers of the folder are loaded. ~/.claude goes without CLAUDE_CONFIG_DIR (with it, Claude would create
+# ~/.claude/.claude.json, which wa-shared-login takes for a personal login). -> {'state': 'shared', ...}; a
+# failed probe adds nothing.
+SHARED_EVERY = 1200  # every account probes its own copy of the same login: not more often
+STARTED = time.time()  # the read bounds itself at 40 s from here (the end of this script)
+PROBES = set()  # probe process groups still running: ended before the script exits
+PROBE_TIMEOUT = 30  # the read bounds itself at 40 s
+if re.match(r'^[1-9]$', os.environ.get('WA_LIMITS_TEST_PROBE_S', '')):
+    PROBE_TIMEOUT = int(os.environ['WA_LIMITS_TEST_PROBE_S'])  # tests: a probe that hangs ends sooner
+CACHE_DIR = os.path.join(HOME, '.cache', 'work-all')
+
+
+def shared_probe(folder):
+    exe = shutil.which('claude')
+    if not exe:
+        return None
+    env = {k: v for k, v in os.environ.items() if not k.startswith(('CLAUDE', 'ANTHROPIC_'))}
+    env['DISABLE_AUTOUPDATER'] = '1'
+    if folder != '.claude':
+        env['CLAUDE_CONFIG_DIR'] = os.path.join(HOME, folder)
+    try:
+        p = subprocess.Popen([exe, '-p', '--no-session-persistence', '--setting-sources', '', '--strict-mcp-config', '--tools', '',
+                              '--model', 'haiku', '--output-format', 'stream-json', '--verbose', '.'],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, cwd=CACHE_DIR,
+                             start_new_session=True)
+    except Exception:
+        return None
+    PROBES.add(p.pid)
+    try:
+        out, _ = p.communicate(timeout=PROBE_TIMEOUT)
+    except Exception:
+        out = None
+    finally:
+        PROBES.discard(p.pid)
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except Exception:
+            pass
+        try:
+            p.wait(2)
+        except Exception:
+            pass
+    info = None
+    for line in (out or b'')[:4 << 20].splitlines():
+        if b'rate_limit_event' not in line:
+            continue
+        try:
+            d = json.loads(line)
+        except Exception:
+            continue
+        if isinstance(d, dict) and d.get('type') == 'rate_limit_event' and isinstance(d.get('rate_limit_info'), dict):
+            info = d['rate_limit_info']
+    if not info or info.get('status') not in ('allowed', 'allowed_warning', 'rejected'):
+        return None
+    num = lambda x: x if isinstance(x, (int, float)) and not isinstance(x, bool) else None
+    wins = {}
+    uw = info.get('unifiedWindows')
+    for k, w in (uw.items() if isinstance(uw, dict) else []):
+        if isinstance(k, str) and re.match(r'^[a-z0-9_]{1,40}$', k) and isinstance(w, dict):
+            wins[k] = {'utilization': num(w.get('utilization')), 'resetsAt': num(w.get('resetsAt')), 'status': str(w.get('status'))[:20]}
+    t = info.get('rateLimitType')
+    return {'status': info['status'], 'resetsAt': num(info.get('resetsAt')),
+            'type': t if isinstance(t, str) and re.match(r'^[a-z0-9_]{1,40}$', t) else None, 'windows': wins}
+
+
+def shared_read(folder, tok):
+    import fcntl
+    key = hashlib.sha256(tok.encode()).hexdigest()[:16]  # a new token in the folder is probed afresh
+    path = os.path.join(CACHE_DIR, 'shared-limit-%s.json' % folder[1:])
+
+    def cached(now):
+        try:
+            c = read_json(path, 1 << 16)
+        except Exception:
+            return None
+        ok = isinstance(c, dict) and c.get('key') == key and isinstance(c.get('next'), (int, float)) and isinstance(c.get('at'), (int, float))
+        return c if ok and now < c['next'] and c['at'] <= now + 300 else None
+
+    def answer(c):
+        r = {'state': 'shared'}
+        if c and isinstance(c.get('probe'), dict):
+            r.update({'at': c['at'], 'probe': c['probe']})
+        return r
+
+    now = time.time()
+    c = cached(now)
+    if c:
+        return answer(c)
+    try:
+        os.makedirs(CACHE_DIR, mode=0o700, exist_ok=True)
+        lock = os.fdopen(os.open(path[:-5] + '.lock', os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), 'a')
+    except Exception:
+        return {'state': 'shared'}
+    try:
+        # Waiting for another reader's probe, but never past the point where a probe of our own could still end in time.
+        end = min(now + PROBE_TIMEOUT + 3, STARTED + 40 - PROBE_TIMEOUT - 2)
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.time() > end:
+                    return {'state': 'shared'}
+                time.sleep(0.3)
+        now = time.time()
+        c = cached(now)  # another reader may have probed meanwhile
+        if c:
+            return answer(c)
+        probe = shared_probe(folder)
+        now = time.time()
+        nxt = now + SHARED_EVERY
+        if probe and probe['status'] == 'rejected' and probe.get('resetsAt') and probe['resetsAt'] > now:
+            nxt = min(probe['resetsAt'], now + 8 * 86400)  # not asked again before it opens
+        c = {'key': key, 'at': now, 'next': nxt, 'probe': probe}
+        try:
+            tmp = '%s.%d.tmp' % (path, os.getpid())
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, 'w') as f:
+                json.dump(c, f)
+            os.replace(tmp, path)
+        except Exception:
+            pass
+        return answer(c)
+    finally:
+        lock.close()
+
+
 def claude_read(folder):
     tok, why = claude_token(folder)
+    if why == 'shared':
+        return shared_read(folder, tok)
     if why:
         return {'state': why}
     try:
@@ -349,18 +490,26 @@ def main():
         kind, _, folder = a.partition(':')
         if kind in ('claude', 'codex') and DIR_RE.match(folder) and (kind, folder) not in items:
             items.append((kind, folder))
-    if any(k == 'claude' for k, _ in items):
+    if mode == 'shared':
+        # Only the shared logins among the Claude folders (the mobile runtime: no usage API call).
+        items = [it for it in items if it[0] == 'claude']
+    elif any(k == 'claude' for k, _ in items):
         cli_version()
     done = set()
 
     def run(kind, folder):
         try:
-            r = claude_read(folder) if kind == 'claude' else codex_read(folder)
+            if mode == 'shared':
+                tok, why = claude_token(folder)
+                r = shared_read(folder, tok) if why == 'shared' else None
+            else:
+                r = claude_read(folder) if kind == 'claude' else codex_read(folder)
         except Exception as e:
             r = {'state': 'error', 'error': short(e)}
         with lock:
             done.add((kind, folder))
-        emit('WA_LIVE', kind, folder, r)
+        if r is not None:
+            emit('WA_LIVE', kind, folder, r)
 
     threads = [threading.Thread(target=run, args=it, daemon=True) for it in items]
     for t in threads:
@@ -374,6 +523,11 @@ def main():
     for kind, folder in late:
         emit('WA_LIVE', kind, folder, {'state': 'error', 'error': 'timeout'})
     sys.stdout.flush()
+    for pid in list(PROBES):  # a probe still running at the 40 s mark must not outlive the read
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except Exception:
+            pass
     os._exit(0)
 
 
@@ -394,6 +548,12 @@ const checkAgent = (kind, dir) => {
 function readScript(items) {
   const args = [...new Set(items.map(({ kind, dir }) => `${kind}:${checkAgent(kind, dir)}`))];
   return wrap(['read', ...args].map((a) => `'${a}'`).join(' '));
+}
+
+// The shared logins' limits only (shared_read): Claude folders whose token is no setup-token give no line.
+function sharedScript(items) {
+  const args = [...new Set(items.filter((x) => x.kind === 'claude').map(({ kind, dir }) => `${kind}:${checkAgent(kind, dir)}`))];
+  return wrap(['shared', ...args].map((a) => `'${a}'`).join(' '));
 }
 
 // Uses one coupon: Claude grant id, Codex credit id (null: the next one, when the service gave no details).
@@ -469,14 +629,33 @@ function claudeData(u, at) {
   return { fiveHour: lim(u.five_hour, 300), weekly: lim(u.seven_day, 10080), buckets, at, model: null };
 }
 
+// A shared login's probe (shared_probe: the CLI's rate_limit_event) -> the card shape of claudeData, plus
+// limited { resetsAt } while the service refuses it. utilization is 0-1 there. A rejected window the event names
+// without its numbers counts as used up.
+const SHARED_WINDOWS = { five_hour: ['fiveHour', 300], seven_day: ['weekly', 10080] };
+function sharedData(p, at) {
+  if (!p || typeof p !== 'object' || !['allowed', 'allowed_warning', 'rejected'].includes(p.status)) return { data: null, limited: null };
+  const data = { fiveHour: null, weekly: null, buckets: [], at, model: null };
+  const wins = p.windows && typeof p.windows === 'object' ? p.windows : {};
+  for (const [k, [field, win]] of Object.entries(SHARED_WINDOWS)) {
+    const w = wins[k];
+    const u = w ? num(w.utilization) : null;
+    if (u !== null) data[field] = { used: Math.max(0, Math.min(100, u * 100)), resetsAt: epochMs(w.resetsAt), windowMinutes: win };
+    else if (p.status === 'rejected' && p.type === k) data[field] = { used: 100, resetsAt: epochMs(p.resetsAt), windowMinutes: win };
+  }
+  const limited = p.status === 'rejected' ? { resetsAt: epochMs(p.resetsAt) } : null;
+  return { data: data.fiveHour || data.weekly ? data : null, limited };
+}
+
 function codexData(rl, at) {
   if (!rl || typeof rl !== 'object') return null;
   const lim = (x) => (x && num(x.usedPercent) !== null ? { used: x.usedPercent, resetsAt: epochMs(x.resetsAt), windowMinutes: num(x.windowDurationMins) } : null);
   return { primary: lim(rl.primary), secondary: lim(rl.secondary), plan: text(rl.planType, 40), at };
 }
 
-// -> { 'kind\tfolder': { state, error, data, coupons, at, authChanged } }. state: 'ok', 'expired' (the Claude
-// access token is past its time or within a minute of it), 'nologin', 'auth' (refused), 'missing' (no codex),
+// -> { 'kind\tfolder': { state, error, data, coupons, at, authChanged, limited } }. state: 'ok', 'expired' (the Claude
+// access token is past its time or within a minute of it), 'nologin', 'shared' (a setup-token such as the work
+// server's shared login: not asked; data and limited { resetsAt } from the CLI probe when it answered), 'auth' (refused), 'missing' (no codex),
 // 'refresh' (Codex would refresh its login first: not asked), 'unreadable', 'error'. authChanged: the Codex
 // folder's auth.json changed during the read.
 function parseRead(out) {
@@ -489,7 +668,8 @@ function parseRead(out) {
     if (!d || typeof d !== 'object') continue;
     const at = epochMs(d.at);
     const e = { state: typeof d.state === 'string' ? d.state : 'error', error: text(d.error) || (num(d.http) ? `HTTP ${d.http}` : null), data: null, coupons: null, at,
-      authChanged: d.authChanged === true };
+      authChanged: d.authChanged === true, limited: null };
+    if (e.state === 'shared' && f[1] === 'claude') Object.assign(e, sharedData(d.probe, at));
     if (e.state === 'ok') {
       if (f[1] === 'claude') {
         const u = d.usage && typeof d.usage === 'object' ? d.usage : {};
@@ -553,6 +733,7 @@ const CLAIM_TEXT = {
 const COMMON_TEXT = {
   expired: '로그인 만료: 그 계정의 Claude를 한 번 실행하면 갱신됩니다', nologin: '그 계정은 로그인되어 있지 않습니다',
   unreadable: '그 계정의 로그인 파일을 읽지 못했습니다',
+  shared: '공용 로그인은 쿠폰을 쓸 수 없습니다',
   noanswer: '응답을 받지 못했습니다. 쓰였을 수도 있으니 ↻로 남은 쿠폰을 확인하세요',
 };
 
@@ -573,4 +754,4 @@ function parseClaim(out, kind) {
   return { result, ok: result === 'reset', message, resetsLeft, cooldownUntil: d ? epochMs(d.cooldownUntil) : null, authChanged: !!(d && d.authChanged === true) };
 }
 
-module.exports = { PY, READ_TIMEOUT_MS, CLAIM_TIMEOUT_MS, GRANT_RE, CREDIT_RE, readScript, claimScript, parseRead, parseClaim, storeLive, pickData, liveNote, claudeCoupons, codexCoupons };
+module.exports = { PY, READ_TIMEOUT_MS, CLAIM_TIMEOUT_MS, GRANT_RE, CREDIT_RE, readScript, sharedScript, claimScript, sharedData, parseRead, parseClaim, storeLive, pickData, liveNote, claudeCoupons, codexCoupons };

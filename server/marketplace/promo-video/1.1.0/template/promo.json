@@ -1,0 +1,11 @@
+{
+  "slug": "example-홍보영상",
+  "version": "1.0",
+  "brand": { "product": "Example Service", "badge": "팀 이름 · 대외비", "url": "example.test", "mark": "assets/mark.svg" },
+  "voice": "ko-KR-SunHiNeural",
+  "rate": "-5%",
+  "clips": { "new": "clips/new" },
+  "clip_labels": { "new": "새로 녹화" },
+  "card_min": { "title": 5.8, "end": 7.5, "ch1": 3.6 },
+  "loud_cards": ["title", "end"]
+}

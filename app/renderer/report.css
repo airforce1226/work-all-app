@@ -1,0 +1,39 @@
+/* 오류 신고 (report.js). The button is the theme's danger red, solid with white text, so it reads on a dark and a
+   light background alike. */
+.report-btn { display: block; width: 100%; margin: 0 0 8px; padding: 5px 10px; border: 1px solid #b62324; border-radius: 4px;
+  background: var(--danger, #d1242f); color: #fff; font-family: inherit; font-size: 12px; font-weight: 600; text-align: center; cursor: pointer; }
+.report-btn:hover { background: #e5534b; }
+.report-btn:focus-visible { outline: 2px solid #fff; outline-offset: 1px; }
+.report-btn[hidden] { display: none; }
+
+.modal.report-dialog { width: min(640px, 94%); max-height: 92vh; overflow-y: auto; }
+.modal.report-dialog textarea { width: 100%; resize: vertical; min-height: 90px; background: #2d2d30; color: var(--text); border: 1px solid #3c3c3c;
+  border-radius: 4px; padding: 7px 9px; font: inherit; }
+.modal.report-dialog textarea:focus { outline: none; border-color: #007fd4; }
+.modal .report-checks { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 4px 0 6px; }
+.modal .report-checks .check { margin-top: 6px; }
+.modal .report-warn { margin: 0 0 6px; color: var(--warning, #d29922); font-size: 12px; }
+.modal .report-warn[hidden] { display: none; }
+.modal button.link { background: none; color: #3794ff; padding: 6px 2px; }
+.modal .report-view { margin: 6px 0 8px; padding: 8px 10px; border: 1px solid #3c3c3c; border-radius: 6px; background: #1e1e1e; }
+.modal .report-view h3 { margin: 8px 0 4px; font-size: 12px; color: var(--muted); }
+.modal .report-view h3:first-child { margin-top: 0; }
+.report-pre { margin: 0; padding: 6px 8px; max-height: 180px; overflow: auto; background: #181818; border-radius: 4px; font: 11.5px Consolas, Menlo, "D2Coding", monospace;
+  white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.report-pre.report-log { max-height: 260px; }
+.report-shot { display: block; max-width: 100%; max-height: 50vh; border: 1px solid #3c3c3c; border-radius: 4px; }
+.modal .result { min-height: 20px; white-space: pre-line; margin: 6px 0; }
+.modal .result.ok { color: var(--claude); }
+.modal .result.error { color: var(--error); }
+.modal .result.busy { color: var(--muted); }
+.modal.report-file { width: min(900px, 94%); max-height: 92vh; overflow-y: auto; }
+.modal.report-file .report-pre.report-log { max-height: 70vh; }
+.modal.report-file .report-shot { max-height: 75vh; margin: 0 auto 10px; }
+
+.report-list { display: flex; flex-direction: column; gap: 10px; margin: 6px 0; }
+.report-item { padding: 8px 10px; border: 1px solid #3c3c3c; border-left: 3px solid var(--error); border-radius: 6px; }
+.report-item.acked { border-left-color: #3c3c3c; opacity: .8; }
+.report-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
+.report-new { padding: 0 6px; border-radius: 8px; background: var(--error); color: #fff; font-size: 11px; font-weight: 600; }
+.report-text { margin: 6px 0; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; user-select: text; }
+.report-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 4px; }

@@ -380,7 +380,7 @@ test('usageView: per account the card rows (Claude 5시간, 주간, per model; C
   assert.strictEqual(v.accounts[1].plan, 'plus');
   assert.deepStrictEqual(v.accounts[2].limits, [], 'an account that was not read shows its error only');
   assert.strictEqual(v.accounts[2].main, false);
-  assert.deepStrictEqual(P.usageView(null), { at: null, accounts: [] });
+  assert.deepStrictEqual(P.usageView(null), { at: null, aiFlow: null, accounts: [] });
 });
 
 test('mrs, usage and switch ops: passed on, modes checked, one switch at a time, unknown without a handler', async (t) => {
@@ -461,6 +461,252 @@ test('pane-name op: the request passed on as strings, the answer as is, an error
   ws2.send(JSON.stringify({ t: 'req', id: 1, op: 'pane-name', session: 'alpha', window: 2, pane: '%5', name: 'x' }));
   assert.deepStrictEqual(await ws2.next(), { t: 'res', id: 1, ok: false, error: 'unknown' });
   ws2.close();
+});
+
+test('favorite op: the key as a string and on as a boolean passed on, the answer as is, an error as its message, unknown without a handler', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-phone-'));
+  const asked = [];
+  const link = makeLink(dir, { favorite: async (q) => { asked.push(q); if (q.key === 'gone') throw new Error('그 프로젝트를 찾지 못했습니다'); return true; } });
+  t.after(async () => { await link.stop(); rmTree(dir); });
+  const st = await link.start();
+  const { k, id, qr } = await pairNew(link, st.port);
+  const ws = await connect(st.port, qr, k, id);
+  await ws.next(); // state
+  ws.send(JSON.stringify({ t: 'req', id: 1, op: 'favorite', key: 'alpha', on: true }));
+  assert.deepStrictEqual(await ws.next(), { t: 'res', id: 1, ok: true, data: true });
+  assert.deepStrictEqual(asked.shift(), { key: 'alpha', on: true });
+  ws.send(JSON.stringify({ t: 'req', id: 2, op: 'favorite', key: 5, on: 'yes' }));
+  await ws.next();
+  assert.deepStrictEqual(asked.shift(), { key: '', on: false }, 'a key that is no string goes as empty, on only when true');
+  ws.send(JSON.stringify({ t: 'req', id: 3, op: 'favorite', key: 'gone', on: false }));
+  assert.deepStrictEqual(await ws.next(), { t: 'res', id: 3, ok: false, error: '그 프로젝트를 찾지 못했습니다' });
+  ws.close();
+
+  const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-phone-'));
+  const old = makeLink(dir2);
+  t.after(async () => { await old.stop(); rmTree(dir2); });
+  const st2 = await old.start();
+  const p2 = await pairNew(old, st2.port);
+  const ws2 = await connect(st2.port, p2.qr, p2.k, p2.id);
+  await ws2.next();
+  ws2.send(JSON.stringify({ t: 'req', id: 1, op: 'favorite', key: 'alpha', on: true }));
+  assert.deepStrictEqual(await ws2.next(), { t: 'res', id: 1, ok: false, error: 'unknown' });
+  ws2.close();
+});
+
+test('pc-update op: restart passed on as a boolean, open as its strings, the answer as is, an error as its message, one at a time per phone, unknown without a handler', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-phone-'));
+  const asked = [];
+  let release;
+  const link = makeLink(dir, { pcUpdate: async (q) => {
+    asked.push(q);
+    if (!q.restart) throw new Error('새 버전이 없습니다');
+    await new Promise((r) => { release = r; });
+    return { ok: true, build: 42 };
+  } });
+  t.after(async () => { await link.stop(); rmTree(dir); });
+  const st = await link.start();
+  const { k, id, qr } = await pairNew(link, st.port);
+  const ws = await connect(st.port, qr, k, id);
+  await ws.next(); // state
+  ws.send(JSON.stringify({ t: 'req', id: 1, op: 'pc-update', restart: 'yes' }));
+  assert.deepStrictEqual(await ws.next(), { t: 'res', id: 1, ok: false, error: '새 버전이 없습니다' });
+  assert.deepStrictEqual(asked.shift(), { restart: false, open: [] }, 'restart only when true, no open list as none');
+  ws.send(JSON.stringify({ t: 'req', id: 2, op: 'pc-update', restart: true, open: ['SSH 탭', 3] }));
+  while (!release) await new Promise((r) => setTimeout(r, 10));
+  ws.send(JSON.stringify({ t: 'req', id: 3, op: 'pc-update', restart: true }));
+  assert.deepStrictEqual(await ws.next(), { t: 'res', id: 3, ok: false, error: '이미 업데이트하는 중입니다' }, 'a second one while the first runs');
+  release();
+  assert.deepStrictEqual(await ws.next(), { t: 'res', id: 2, ok: true, data: { ok: true, build: 42 } });
+  assert.deepStrictEqual(asked, [{ restart: true, open: ['SSH 탭'] }]);
+  ws.close();
+
+  const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-phone-'));
+  const old = makeLink(dir2);
+  t.after(async () => { await old.stop(); rmTree(dir2); });
+  const st2 = await old.start();
+  const p2 = await pairNew(old, st2.port);
+  const ws2 = await connect(st2.port, p2.qr, p2.k, p2.id);
+  await ws2.next();
+  ws2.send(JSON.stringify({ t: 'req', id: 1, op: 'pc-update', restart: true }));
+  assert.deepStrictEqual(await ws2.next(), { t: 'res', id: 1, ok: false, error: 'unknown' });
+  ws2.close();
+});
+
+test('pcUpdateOpen: only what is open, in words; SSH tabs counted', () => {
+  assert.deepStrictEqual(P.pcUpdateOpen({ local: 0, ssh: 0, rdp: 0, transfer: 0, deploy: 0, unsaved: 0 }), []);
+  assert.deepStrictEqual(P.pcUpdateOpen({ local: 1, ssh: 2, rdp: 1, transfer: 1, deploy: 1, unsaved: 3 }),
+    ['내 PC 터미널', 'SSH 탭 2개', '원격 데스크톱', '파일 전송', '배포', '저장 안 한 문서']);
+  assert.deepStrictEqual(P.pcUpdateOpen({ ssh: 1 }), ['SSH 탭']);
+  assert.deepStrictEqual(P.pcUpdateOpen(), []);
+});
+
+test('pcUpdateRefusal and pcUpdateFailure: a deploy, a running update, nothing newer and a failed install refused in words', () => {
+  assert.strictEqual(P.pcUpdateRefusal({ dev: false, updating: false, deploys: 0 }), null);
+  assert.strictEqual(P.pcUpdateRefusal({ dev: false, updating: true, deploys: 1 }), '배포 중에는 다시 시작할 수 없습니다');
+  assert.strictEqual(P.pcUpdateRefusal({ dev: false, updating: true, deploys: 0 }), '이미 업데이트하는 중입니다');
+  assert.strictEqual(P.pcUpdateRefusal({ dev: true, updating: false, deploys: 0 }), '개발 실행에서는 업데이트하지 않습니다');
+  // A transfer always refuses it, whatever the phone confirmed.
+  assert.strictEqual(P.pcUpdateRefusal({ dev: false, updating: false, deploys: 0, transfers: 1, open: ['파일 전송'], confirmed: ['파일 전송'] }),
+    '파일 전송 중에는 다시 시작할 수 없습니다');
+  // What the phone confirmed may still be open; anything opened since refuses it, naming all that is open.
+  assert.strictEqual(P.pcUpdateRefusal({ dev: false, updating: false, deploys: 0, open: ['SSH 탭'], confirmed: ['SSH 탭', '원격 데스크톱'] }), null);
+  assert.strictEqual(P.pcUpdateRefusal({ dev: false, updating: false, deploys: 0, open: ['내 PC 터미널', 'SSH 탭'], confirmed: ['SSH 탭'] }),
+    '그 사이 열린 것이 있어 다시 시작하지 않았습니다. 닫히는 것: 내 PC 터미널, SSH 탭');
+  assert.strictEqual(P.pcUpdateRefusal({ dev: false, updating: false, deploys: 0, open: ['SSH 탭 2개'], confirmed: ['SSH 탭'] }),
+    '그 사이 열린 것이 있어 다시 시작하지 않았습니다. 닫히는 것: SSH 탭 2개');
+  assert.strictEqual(P.pcUpdateFailure(null), '새 버전이 없습니다');
+  assert.strictEqual(P.pcUpdateFailure({ state: 'none' }), '새 버전이 없습니다');
+  assert.strictEqual(P.pcUpdateFailure({ state: 'failed', error: 'tar 오류' }), '설치하지 못했습니다: tar 오류');
+  assert.strictEqual(P.pcUpdateFailure({ state: 'installed', build: 5 }, false), '설치했지만 다시 시작해도 새 버전으로 바뀌지 않습니다');
+  assert.strictEqual(P.pcUpdateFailure({ state: 'installed', build: 5 }, true), null);
+});
+
+test('main.js PC 업데이트: the op wired, the state carries pcUpdate, the gates run before the install and the restart waits for the answer', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+  assert.match(src, /new PhoneLink\(\{[^}]*pcUpdate: phoneUpdate,/);
+  assert.match(src, /pcUpdate: \{ build: build\.build, available: updateAvailable \|\| null, open: require\('\.\/lib\/phone'\)\.pcUpdateOpen\(autoUpdateOpen\(\)\), busy: updating \}/);
+  const fn = src.slice(src.indexOf('async function phoneUpdate('), src.indexOf('\n}\n', src.indexOf('async function phoneUpdate(')));
+  assert.match(fn, /pcUpdateRefusal\(\{ dev: !build\.build, updating, deploys: deploying\(\)\.length, transfers: transfersPending,\n    open: P\.pcUpdateOpen\(autoUpdateOpen\(\)\), confirmed: open \|\| \[\] \}\)/);
+  assert.ok(fn.indexOf('pcUpdateRefusal') < fn.indexOf('updating = true'), 'refused before it marks itself updating');
+  assert.match(fn, /log\('update: restart requested from the phone'\)/);
+  assert.match(fn, /if \(!updateAvailable\) await checkForUpdate\(\);/);
+  assert.match(fn, /const selected = r\.state === 'installed' && bootPicks\(r\.build\);/);
+  assert.match(fn, /setTimeout\(relaunchApp, 1000\)/);
+  assert.ok(fn.indexOf('pcUpdateFailure(r, selected)') < fn.indexOf('setTimeout(relaunchApp'), 'no restart before the install is known good');
+});
+
+test('projectOrder: the phone\'s keys take their own places in the current order, the others stay; unknown keys ignored, known ones missing appended', () => {
+  // The phone lists A, B and C only (X and Y have no AI windows) and swaps B and C.
+  assert.deepStrictEqual(P.projectOrder(['C', 'B'], ['A', 'B', 'C', 'X', 'Y'], ['A', 'X', 'B', 'Y', 'C']), ['A', 'X', 'C', 'Y', 'B']);
+  assert.deepStrictEqual(P.projectOrder(['A', 'C', 'B'], ['A', 'B', 'C', 'X', 'Y'], ['A', 'X', 'B', 'Y', 'C']), ['A', 'X', 'C', 'Y', 'B']);
+  assert.deepStrictEqual(P.projectOrder(['b', 'x', 'a', 'b'], ['a', 'b', 'c', 'd'], ['d', 'c', 'a', 'b']), ['d', 'c', 'b', 'a']);
+  assert.deepStrictEqual(P.projectOrder([], ['a', 'b'], []), ['a', 'b']);
+  assert.deepStrictEqual(P.projectOrder(['b'], ['a', 'b'], ['gone']), ['a', 'b']);
+  // A key the current order lacks is appended, then it moves like the others.
+  assert.deepStrictEqual(P.projectOrder(['c', 'a'], ['a', 'b', 'c'], ['a', 'b']), ['c', 'b', 'a']);
+});
+
+test('existsPath: a pasted shell word made plain; only absolute paths without .. or control characters', () => {
+  assert.strictEqual(P.existsPath('/home/u/screenshots/a.png'), '/home/u/screenshots/a.png');
+  assert.strictEqual(P.existsPath(P.shellWord("/home/u/screenshots/it's (2).png")), "/home/u/screenshots/it's (2).png");
+  assert.strictEqual(P.existsPath(' /home/u/a.png '), '/home/u/a.png');
+  for (const bad of ['screenshots/a.png', '~/a.png', '/home/u/../../etc/passwd', '/home/u/a\n.png', '', 7, null]) {
+    assert.strictEqual(P.existsPath(bad), null, String(bad));
+  }
+});
+
+test('exists op: valid paths passed on (at most 10), invalid ones false without asking, the answer as booleans, unknown without a handler', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-phone-'));
+  const asked = [];
+  const link = makeLink(dir, { exists: async (q) => { asked.push(q); return q.paths.map((p) => p.endsWith('a.png')); } });
+  t.after(async () => { await link.stop(); rmTree(dir); });
+  const st = await link.start();
+  const { k, id, qr } = await pairNew(link, st.port);
+  const ws = await connect(st.port, qr, k, id);
+  await ws.next(); // state
+  ws.send(JSON.stringify({ t: 'req', id: 1, op: 'exists', paths: ['/h/a.png', 'rel.png', "'/h/b c.png'", '/h/../a.png', 5, '/h/x/a.png'] }));
+  assert.deepStrictEqual(await ws.next(), { t: 'res', id: 1, ok: true, data: [true, false, false, false, false, true] });
+  assert.deepStrictEqual(asked.shift(), { paths: ['/h/a.png', '/h/b c.png', '/h/x/a.png'] });
+  ws.send(JSON.stringify({ t: 'req', id: 2, op: 'exists', paths: Array.from({ length: 12 }, (_, i) => `/h/${i}a.png`) }));
+  assert.strictEqual((await ws.next()).data.length, 10);
+  assert.strictEqual(asked.shift().paths.length, 10, 'at most ten');
+  ws.send(JSON.stringify({ t: 'req', id: 3, op: 'exists', paths: ['nope'] }));
+  assert.deepStrictEqual(await ws.next(), { t: 'res', id: 3, ok: true, data: [false] });
+  assert.strictEqual(asked.length, 0, 'none valid: the server is not asked');
+  ws.close();
+
+  const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-phone-'));
+  const old = makeLink(dir2);
+  t.after(async () => { await old.stop(); rmTree(dir2); });
+  const st2 = await old.start();
+  const p2 = await pairNew(old, st2.port);
+  const ws2 = await connect(st2.port, p2.qr, p2.k, p2.id);
+  await ws2.next();
+  ws2.send(JSON.stringify({ t: 'req', id: 1, op: 'exists', paths: ['/h/a.png'] }));
+  assert.deepStrictEqual(await ws2.next(), { t: 'res', id: 1, ok: false, error: 'unknown' });
+  ws2.close();
+});
+
+test('main.js exists: the op wired to filesExist over ssh', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+  assert.match(src, /upload: phoneUpload, exists: phoneExists \}\);/);
+  assert.match(src, /function phoneExists\(\{ paths \}\) \{\n  tmuxOnly\(\);\n  return require\('\.\/lib\/files'\)\.filesExist\(sshPath\(\), hub\.profile, paths\);/);
+});
+
+test('order op: string keys passed on (others dropped), the answer as is, an error as its message, unknown without a handler', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-phone-'));
+  const asked = [];
+  const link = makeLink(dir, { order: async (q) => { asked.push(q); if (q.keys[0] === 'busy') throw new Error('잠시 뒤 다시 시도해 주세요'); return true; } });
+  t.after(async () => { await link.stop(); rmTree(dir); });
+  const st = await link.start();
+  const { k, id, qr } = await pairNew(link, st.port);
+  const ws = await connect(st.port, qr, k, id);
+  await ws.next(); // state
+  ws.send(JSON.stringify({ t: 'req', id: 1, op: 'order', keys: ['beta', 3, 'alpha', null] }));
+  assert.deepStrictEqual(await ws.next(), { t: 'res', id: 1, ok: true, data: true });
+  assert.deepStrictEqual(asked.shift(), { keys: ['beta', 'alpha'] });
+  ws.send(JSON.stringify({ t: 'req', id: 2, op: 'order', keys: 'alpha' }));
+  await ws.next();
+  assert.deepStrictEqual(asked.shift(), { keys: [] }, 'keys that are no list go as none');
+  ws.send(JSON.stringify({ t: 'req', id: 3, op: 'order', keys: ['busy'] }));
+  assert.deepStrictEqual(await ws.next(), { t: 'res', id: 3, ok: false, error: '잠시 뒤 다시 시도해 주세요' });
+  ws.close();
+
+  const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-phone-'));
+  const old = makeLink(dir2);
+  t.after(async () => { await old.stop(); rmTree(dir2); });
+  const st2 = await old.start();
+  const p2 = await pairNew(old, st2.port);
+  const ws2 = await connect(st2.port, p2.qr, p2.k, p2.id);
+  await ws2.next();
+  ws2.send(JSON.stringify({ t: 'req', id: 1, op: 'order', keys: ['alpha'] }));
+  assert.deepStrictEqual(await ws2.next(), { t: 'res', id: 1, ok: false, error: 'unknown' });
+  ws2.close();
+});
+
+test('state push: an order change alone reaches a connected phone with order and favorites at the top of the state', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-phone-'));
+  let order = null; // as main.js phoneOrder: null until the page sends it
+  const link = makeLink(dir, { getState: async () => ({ projects: [{ key: 'a', name: 'a' }, { key: 'b', name: 'b' }], ...(order ? { order: order.order, favorites: order.favorites } : {}) }) });
+  t.after(async () => { await link.stop(); rmTree(dir); });
+  const st = await link.start();
+  const { k, id, qr } = await pairNew(link, st.port);
+  const ws = await connect(st.port, qr, k, id);
+  const first = await ws.next();
+  assert.strictEqual(first.t, 'state');
+  assert.ok(!('order' in first.state), 'no order before the page sent one');
+  order = { order: ['b', 'a'], favorites: ['b'] }; // wa:phone-order, the tree unchanged
+  link.changed();
+  const next = await ws.next();
+  assert.strictEqual(next.t, 'state');
+  assert.deepStrictEqual(next.state.order, ['b', 'a']);
+  assert.deepStrictEqual(next.state.favorites, ['b']);
+  ws.close();
+});
+
+test('main.js and the page: the sidebar order and 즐겨찾기 go to the phone state, a star from the phone back to the page', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+  assert.match(src, /new PhoneLink\(\{[^}]*favorite: phoneFavorite,/);
+  assert.match(src, /ipcMain\.on\('wa:phone-order', /);
+  assert.match(src, /\.\.\.\(phoneOrder \? \{ order: phoneOrder\.order, favorites: phoneOrder\.favorites \} : \{\}\)/);
+  assert.match(src, /function phoneFavorite\(\{ key, on \}\) \{\n  if \(!\(last\.tree \|\| \[\]\)\.some\(\(p\) => p\.key === key\)\) throw new Error/);
+  assert.match(src, /send\('wa:phone-favorite', \{ key, on \}\)/);
+  assert.match(src, /new PhoneLink\(\{[^}]*order: phoneOrderSet,/);
+  assert.match(src, /function phoneOrderSet\(\{ keys \}\) \{[\s\S]{0,200}throw new Error\('잠시 뒤 다시 시도해 주세요'\)[\s\S]{0,200}projectOrder\(keys, known, phoneOrder\.order\);\n  send\('wa:phone-project-order', phoneOrder\.order\);/);
+  assert.match(src, /send\('wa:phone-order-ask'\)/);
+  assert.match(src, /ipcMain\.on\('wa:phone-order', \(_e, x\) => \{[\s\S]{0,300}if \(phone\) phone\.changed\(\);/, 'an order change alone pushes the state');
+  // A page reloading has not subscribed yet: a star is refused until it sends its order again.
+  assert.match(src, /if \(!phoneOrder \|\| !phoneOrderLive \|\| !win \|\| win\.isDestroyed\(\)\) throw new Error\('잠시 뒤 다시 시도해 주세요'\)/);
+  assert.match(src, /for \(const ev of \['did-start-loading', 'render-process-gone'\]\) win\.webContents\.on\(ev, \(\) => \{ phoneOrderLive = false; \}\);/);
+  const pre = fs.readFileSync(path.join(__dirname, '..', 'preload.js'), 'utf8');
+  assert.match(pre, /phoneOrder: \(x\) => ipcRenderer\.send\('wa:phone-order', x\)/);
+  assert.match(pre, /onPhoneFavorite: \(fn\) => on\('wa:phone-favorite', fn\)/);
+  const ren = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'renderer.js'), 'utf8');
+  assert.match(ren, /const shown = ordered\(tree\);[\s\S]{0,200}if \(loaded\) sendPhoneOrder\(shown\);/);
+  assert.match(ren, /wa\.onPhoneProjectOrder\(\(keys\) => \{ save\('wa\.projectOrder', keys\); save\('wa\.projectSort', 'custom'\);/);
+  assert.match(ren, /wa\.onPhoneOrderAsk\(\(\) => \{ phoneOrderSent = ''; if \(loaded\) sendPhoneOrder\(ordered\(tree\)\); \}\);/);
+  assert.match(ren, /wa\.onPhoneFavorite\(\(\{ key, on \}\) => \{ if \(favorites\.has\(key\) !== !!on\) toggle\(favorites, key, 'wa\.favorites'\); \}\);/);
 });
 
 test('main.js: pane names go to the renderer (wa:pane-name) and the phone (paneName, agents[].name) through hub.setPaneName', () => {
@@ -565,7 +811,7 @@ test('group-mrs op: the view bounded, a hash and same while unchanged, refresh p
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-phone-'));
   const asked = [];
   let view = { group: 'g', at: 5, connected: true, note: null, error: null,
-    items: [{ title: 't', draft: true, ref: 'g/p!1', author: 'a', assignees: ['담당', 7], mergeStatus: 'Not Ok', created: 1, updated: 2, target: 'main', defaultTarget: true, pipeline: 'weird', url: 'https://x/1', extra: 'no' }] };
+    items: [{ title: 't', draft: true, renovate: 'yes', ref: 'g/p!1', author: 'a', assignees: ['담당', 7], mergeStatus: 'Not Ok', created: 1, updated: 2, target: 'main', defaultTarget: true, pipeline: 'weird', url: 'https://x/1', extra: 'no' }] };
   const link = makeLink(dir, { groupMrs: async ({ refresh }) => { asked.push(refresh); return view; } });
   t.after(async () => { await link.stop(); rmTree(dir); });
   const st = await link.start();
@@ -576,18 +822,18 @@ test('group-mrs op: the view bounded, a hash and same while unchanged, refresh p
   const a = (await ws.next()).data;
   assert.strictEqual(asked.shift(), true);
   assert.strictEqual(typeof a.h, 'string');
-  assert.deepStrictEqual(a.items[0], { title: 't', draft: true, ref: 'g/p!1', author: 'a', assignees: ['담당', '7'], mergeStatus: null, created: 1, updated: 2, target: 'main', defaultTarget: true, pipeline: null, url: 'https://x/1' });
+  assert.deepStrictEqual(a.items[0], { title: 't', draft: true, renovate: false, ref: 'g/p!1', author: 'a', assignees: ['담당', '7'], mergeStatus: null, created: 1, updated: 2, target: 'main', defaultTarget: true, pipeline: null, url: 'https://x/1' });
   assert.deepStrictEqual([a.group, a.at, a.connected], ['g', 5, true]);
   assert.deepStrictEqual(a.merged, [], 'a PC view without merged: an empty list');
   ws.send(JSON.stringify({ t: 'req', id: 2, op: 'group-mrs', since: a.h }));
   assert.deepStrictEqual((await ws.next()).data, { h: a.h, same: true });
   assert.strictEqual(asked.shift(), false);
-  view = { ...view, merged: [{ title: 'm', ref: 'g/p!2', author: 'b', mergeStatus: 'mergeable', mergedAt: 9, target: 'main', pipeline: 'running', url: 'https://x/p/3', merged: false }] };
+  view = { ...view, merged: [{ title: 'm', renovate: true, ref: 'g/p!2', author: 'b', mergeStatus: 'mergeable', mergedAt: 9, target: 'main', pipeline: 'running', url: 'https://x/p/3', merged: false }] };
   ws.send(JSON.stringify({ t: 'req', id: 4, op: 'group-mrs', since: a.h }));
   const b = (await ws.next()).data;
   assert.notStrictEqual(b.h, a.h);
   assert.deepStrictEqual(b.items, a.items, 'items unchanged: the open MRs');
-  assert.deepStrictEqual([b.merged[0].merged, b.merged[0].mergedAt, b.merged[0].pipeline, b.merged[0].url, b.merged[0].mergeStatus, b.merged[0].assignees], [true, 9, 'running', 'https://x/p/3', 'mergeable', []]);
+  assert.deepStrictEqual([b.merged[0].merged, b.merged[0].mergedAt, b.merged[0].pipeline, b.merged[0].url, b.merged[0].mergeStatus, b.merged[0].assignees, b.merged[0].renovate], [true, 9, 'running', 'https://x/p/3', 'mergeable', [], true]);
   asked.shift();
   view = { group: 'g', at: null, connected: false, note: '연결하면 보입니다', items: [] };
   ws.send(JSON.stringify({ t: 'req', id: 3, op: 'group-mrs', since: a.h }));
@@ -779,42 +1025,108 @@ test('앱 설치 QR: a 128-bit link for the cached APK, ten minutes, three downl
   assert.strictEqual(link.install, null);
 });
 
-test('아이폰 설치: the manifest names the IPA under the https base; the IPA as bytes; nothing else, nothing without one', async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-phone-ios-'));
-  const ipaFile = path.join(dir, 'work-all-10.ipa');
-  const bytes = Buffer.from('ipa bytes'.repeat(100));
-  fs.writeFileSync(ipaFile, bytes);
-  let ipa = { file: ipaFile, version: '0.1.10', bundleId: 'kr.workall.app' };
-  const lines = [];
-  const link = makeLink(dir, { ipa: () => ipa, log: (l) => lines.push(l) });
-  // The handler over plain HTTP (the TLS part is Node's): the base is what the certificate's name makes it.
-  const http = require('http');
-  const srv = http.createServer((req, res) => link.iosHttp(req, res, 'https://pc.example.ts.net:47862'));
-  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
-  t.after(async () => { srv.close(); await link.stop(); rmTree(dir); });
-  const base = `http://127.0.0.1:${srv.address().port}`;
-  const m = await fetch(base + '/ios/manifest.plist');
-  assert.strictEqual(m.status, 200);
-  assert.strictEqual(m.headers.get('content-type'), 'text/xml; charset=utf-8');
-  const x = await m.text();
-  assert.match(x, /<string>https:\/\/pc\.example\.ts\.net:47862\/ios\/work-all\.ipa<\/string>/);
-  assert.match(x, /<key>bundle-version<\/key><string>0\.1\.10<\/string>/);
-  const f = await fetch(base + '/ios/work-all.ipa');
-  assert.strictEqual(f.status, 200);
-  assert.strictEqual(f.headers.get('content-length'), String(bytes.length));
-  assert.deepStrictEqual(Buffer.from(await f.arrayBuffer()), bytes);
-  assert.ok(lines.some((l) => /ios ipa to /.test(l)));
-  const h = await fetch(base + '/ios/manifest.plist', { method: 'HEAD' });
-  assert.strictEqual(h.status, 200);
-  for (const p of ['/ios/', '/ios/work-all.apk', '/app.apk', '/ios/manifest.plist?x', '/']) assert.strictEqual((await fetch(base + p)).status, 404, p);
-  assert.strictEqual((await fetch(base + '/ios/manifest.plist', { method: 'POST' })).status, 405);
-  fs.rmSync(ipaFile);
-  assert.strictEqual((await fetch(base + '/ios/work-all.ipa')).status, 404, 'a file replaced meanwhile');
-  ipa = null;
-  assert.strictEqual((await fetch(base + '/ios/manifest.plist')).status, 404, 'no IPA yet');
-  // Without the link, or without a certificate, there is no HTTPS server.
-  assert.strictEqual(await link.serveIos({ cert: 'x', key: 'y', name: 'pc.example.ts.net' }), false);
-  await link.start();
-  assert.strictEqual(await link.serveIos(null), false);
-  assert.deepStrictEqual([link.status().ios, link.iosBase()], [null, null]);
+test('/app.apk goes only to an address with a signed-in phone socket open', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-phone-apk-'));
+  const apkFile = path.join(dir, 'work-all-9.apk');
+  fs.writeFileSync(apkFile, 'apk bytes');
+  const link = makeLink(dir, { apk: () => apkFile });
+  t.after(async () => { await link.stop(); rmTree(dir); });
+  const st = await link.start();
+  const base = `http://127.0.0.1:${st.port}`;
+  assert.strictEqual((await fetch(base + '/app.apk')).status, 404, 'nobody signed in: the same 404 as a wrong path');
+  const { k, id, qr } = await pairNew(link, st.port);
+  const ws = await connect(st.port, qr, k, id);
+  await ws.next(); // the first state: signed in
+  const r = await fetch(base + '/app.apk');
+  assert.strictEqual(r.status, 200);
+  assert.strictEqual(await r.text(), 'apk bytes');
+  ws.close();
+  await ws.closed;
+  await new Promise((res) => setTimeout(res, 50));
+  assert.strictEqual(link.status().connected.length, 0);
+  assert.strictEqual((await fetch(base + '/app.apk')).status, 200, 'just reconnecting (back from the lock screen): still served');
+  link.recent.get('127.0.0.1').at -= 11 * 60 * 1000;
+  assert.strictEqual((await fetch(base + '/app.apk')).status, 404, 'ten minutes after the socket closed: no more');
+  const ws2 = await connect(st.port, qr, k, id);
+  await ws2.next();
+  link.removeDevice(id);
+  assert.strictEqual((await fetch(base + '/app.apk')).status, 404, 'a removed device: no more');
+});
+
+test('pendingScript reveal: 답할 것 scrolls a hidden question into sight; without reveal (the sidebar) nothing is sent', (t) => {
+  const { execFileSync } = require('child_process');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-phone-pend-'));
+  t.after(() => rmTree(dir));
+  fs.writeFileSync(path.join(dir, 'tmux'), `#!/bin/sh
+case "$1" in
+  capture-pane) if [ -f "${dir}/scrolled" ]; then cat "${dir}/end"; else cat "${dir}/screen"; fi;;
+  send-keys) echo "$*" >> "${dir}/sent"; touch "${dir}/scrolled";;
+esac
+`, { mode: 0o755 });
+  const run = (opts) => execFileSync('sh', ['-c', P.pendingScript(['%12'], 'n1', 80, opts)], { env: { ...process.env, PATH: `${dir}:${process.env.PATH}` }, encoding: 'utf8' });
+  fs.writeFileSync(path.join(dir, 'end'), '● 배포할까요?\n❯ 1. 지금 배포\n  2. 나중에\n');
+  fs.writeFileSync(path.join(dir, 'screen'), 'talk\n  Called 2 tools Waiting for your answer (ctrl+End) ↓\n\n');
+  assert.doesNotMatch(run({}), /지금 배포/);
+  assert.ok(!fs.existsSync(path.join(dir, 'sent')), 'the sidebar never scrolls the PC view');
+  const caps = P.pendingCaptures(run({ reveal: true }), 'n1');
+  assert.match(caps.get('%12'), /❯ 1\. 지금 배포/);
+  assert.strictEqual(fs.readFileSync(path.join(dir, 'sent'), 'utf8'), 'send-keys -t %12 C-End\n');
+});
+
+test('screenScript: a question hidden under Claude\'s scrolled view is scrolled into sight (C-End), nothing else is sent', (t) => {
+  const { execFileSync } = require('child_process');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-phone-scr-'));
+  t.after(() => rmTree(dir));
+  const fake = path.join(dir, 'tmux');
+  // A fake tmux: capture-pane prints the screen file (after C-End: the end file), send-keys is logged.
+  fs.writeFileSync(fake, `#!/bin/sh
+case "$1" in
+  capture-pane) if [ -f "${dir}/scrolled" ]; then cat "${dir}/end"; else cat "${dir}/screen"; fi;;
+  send-keys) echo "$*" >> "${dir}/sent"; touch "${dir}/scrolled";;
+esac
+`, { mode: 0o755 });
+  const run = () => execFileSync('sh', ['-c', P.screenScript('%12')], { env: { ...process.env, PATH: `${dir}:${process.env.PATH}` }, encoding: 'utf8' });
+  fs.writeFileSync(path.join(dir, 'end'), '● 배포할까요?\n❯ 1. 지금 배포\n  2. 나중에\n');
+  fs.writeFileSync(path.join(dir, 'screen'), 'some talk\n\n  Called 2 tools, ran 1 shell comma Waiting for your answer (ctrl+End) ↓\n\n');
+  assert.match(run(), /❯ 1\. 지금 배포/, 'the question as the phone gets it');
+  assert.strictEqual(fs.readFileSync(path.join(dir, 'sent'), 'utf8'), 'send-keys -t %12 C-End\n');
+  fs.rmSync(path.join(dir, 'scrolled'));
+  fs.rmSync(path.join(dir, 'sent'));
+  fs.writeFileSync(path.join(dir, 'screen'), 'Waiting for your answer (ctrl+End) in the talk\n✻ Working…\n');
+  assert.match(run(), /Working/);
+  assert.ok(!fs.existsSync(path.join(dir, 'sent')), 'only on the last line: nothing sent');
+});
+
+test('AI Flow ops: pane-add and chat-start carry provider and model, the ai-flow ops reach their handlers or say unknown', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-phone-'));
+  const asked = [];
+  const link = makeLink(dir, {
+    paneAdd: async (q) => { asked.push(['pane', q]); return '%7'; },
+    chatStart: async (q) => { asked.push(['chat', q]); return { key: 'alpha', session: 'alpha', window: 3 }; },
+    aiFlowStatus: () => ({ linked: false, origin: 'https://flow.example.test', canLink: true, canUnlink: false, pairing: null, error: null }),
+    aiFlowModels: async () => [{ alias: 'sonnet', displayName: 'Claude Sonnet', clients: ['claude'] }],
+    aiFlowLink: async ({ origin }) => ({ code: 'ABCD-EFGH', url: `${origin}/me/code-agents?code=ABCD-EFGH` }),
+  });
+  t.after(async () => { await link.stop(); rmTree(dir); });
+  const st = await link.start();
+  const { k, id, qr } = await pairNew(link, st.port);
+  const ws = await connect(st.port, qr, k, id);
+  await ws.next(); // state
+  const ask = async (n, op, extra = {}) => { ws.send(JSON.stringify({ t: 'req', id: n, op, ...extra })); return ws.next(); };
+  assert.deepStrictEqual((await ask(1, 'pane-add', { session: 'alpha', window: 1, kind: 'claude', provider: 'ai-flow', model: 'sonnet' })).data, { pane: '%7' });
+  await ask(2, 'pane-add', { session: 'alpha', window: 1, kind: 'codex', provider: 'nope', model: 'sonnet' });
+  await ask(3, 'chat-start', { kind: 'claude', key: 'alpha', provider: 'ai-flow', model: 'a b' });
+  await ask(4, 'chat-start', { kind: 'codex', key: 'alpha' });
+  assert.deepStrictEqual(asked, [
+    ['pane', { session: 'alpha', window: 1, kind: 'claude', provider: 'ai-flow', model: 'sonnet' }],
+    ['pane', { session: 'alpha', window: 1, kind: 'codex' }],
+    ['chat', { kind: 'claude', key: 'alpha', provider: 'ai-flow', model: '' }],
+    ['chat', { kind: 'codex', key: 'alpha' }],
+  ]);
+  assert.strictEqual((await ask(5, 'ai-flow')).data.canLink, true);
+  assert.deepStrictEqual((await ask(6, 'ai-flow-models')).data, { models: [{ alias: 'sonnet', name: 'Claude Sonnet', clients: ['claude'] }] });
+  assert.deepStrictEqual((await ask(7, 'ai-flow-link', { origin: 'https://flow.example.test' })).data,
+    { code: 'ABCD-EFGH', url: 'https://flow.example.test/me/code-agents?code=ABCD-EFGH', warning: null });
+  const old = await ask(8, 'ai-flow-unlink');
+  assert.deepStrictEqual([old.ok, old.error], [false, 'unknown'], 'a PC without the handler says unknown');
 });

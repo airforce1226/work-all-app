@@ -14,7 +14,8 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-act-'));
 test.after(() => rmTree(tmp));
 const pyOf = (req) => /<<'WA_PY'\n([\s\S]*)\nWA_PY/.exec(act.script(req))[1];
 const pyFile = path.join(tmp, 'wa_act.py');
-fs.writeFileSync(pyFile, pyOf({ verb: 'send', pane: '%1', text: 'x' }));
+const CODEX_REPLY = { verb: 'send', kind: 'codex', mode: 'manual', session: 'alpha', window: 0, windowId: '@0', pane: '%0', text: '한국어 답장' };
+fs.writeFileSync(pyFile, pyOf(CODEX_REPLY));
 
 // Calls one function of the executor's python with JSON arguments; returns its JSON result.
 function py(fn, ...args) {
@@ -73,6 +74,146 @@ test('parse: messages for done and refused requests', () => {
   assert.match(act.parse('WA_ACT {"ok":false,"reason":"blocked"}').message, /비서가 맡기지 않습니다/);
   assert.match(act.parse('WA_ACT {"ok":false,"reason":"failed","error":"OSError: x"}').message, /오류가 났습니다: OSError: x/);
   assert.throws(() => act.parse('nothing'), /알아보지 못했습니다/);
+});
+
+const CODEX_PROMPT = '\x1b[1m›\x1b[0m ';
+const CODEX_PLACEHOLDER = '\x1b[2mAsk Codex to do anything\x1b[0m';
+const CODEX_FOOTER = '  gpt-6.2-sol high · ~/project/alpha';
+
+test('Codex replies require an exact manual pane target and never take over a draft', () => {
+  assert.doesNotThrow(() => act.script(CODEX_REPLY));
+  for (const fields of [{ mode: 'auto' }, { mode: undefined }, { windowId: undefined }, { window: '-1' }, { session: 'alpha;' }, { onTyped: 'submit', expect: 'draft' }]) {
+    assert.throws(() => act.script({ ...CODEX_REPLY, ...fields }), /Codex reply target/);
+  }
+  assert.deepStrictEqual(py('codex_box', [CODEX_PROMPT + CODEX_PLACEHOLDER, '', CODEX_FOOTER].join('\n'), 2, 0), [[], null]);
+  assert.deepStrictEqual(py('codex_box', [CODEX_PROMPT + CODEX_PLACEHOLDER, '', '  gpt-6.2-sol · ~'].join('\n'), 2, 0), [[], null]);
+  assert.deepStrictEqual(py('codex_box', [CODEX_PROMPT + '첫 줄', '', '  next', '', CODEX_FOOTER].join('\n'), 6, 2), [['첫 줄', '', 'next'], null]);
+  assert.deepStrictEqual(py('codex_box', [CODEX_PROMPT + CODEX_PLACEHOLDER, '', CODEX_FOOTER].join('\n'), 2, 2), [null, 'codexdialog'], 'the cursor is outside the editor');
+  assert.deepStrictEqual(py('codex_box', ['• Working (1s • esc to interrupt)', '', CODEX_PROMPT + CODEX_PLACEHOLDER, '', CODEX_FOOTER].join('\n'), 2, 2), [null, 'codexbusy']);
+  assert.deepStrictEqual(py('codex_box', [CODEX_PROMPT + ' 1. Yes', '  2. No', '', '  Press enter to confirm or esc to cancel'].join('\n'), 2, 0), [null, 'codexdialog']);
+  assert.strictEqual(py('codex_rows_match', ['line one uses most of the space', 'for this width.', '한국어', '', 'last'], 'line one uses most of the space for this width.\n한국어\n\nlast', 37), true);
+  assert.strictEqual(py('codex_rows_match', ['first', 'line'], 'first line', 80), false, 'a new actual line is different from a visual wrap');
+  assert.strictEqual(py('codex_rows_match', ['one more', 'line'], 'one more\n\nline', 80), false);
+});
+
+test('Codex’s live framed editor is ready only inside both full-width rules', () => {
+  const width = 120;
+  const frame = '\x1b[38;5;244m' + '─'.repeat(width) + '\x1b[0m';
+  const input = '\x1b[1m\x1b[39m›\x1b[0m ' + CODEX_PLACEHOLDER;
+  const rows = ['', frame, input, frame, CODEX_FOOTER, '  ← for agents · ? for shortcuts'];
+  assert.deepStrictEqual(py('codex_box', rows.join('\n'), 2, 2, width), [[], null]);
+  assert.deepStrictEqual(py('codex_box', rows.join('\n'), 2, 4, width), [null, 'codexdialog']);
+  assert.deepStrictEqual(py('codex_box', rows.join('\n'), 2, 2, width + 1), [null, 'codexdialog']);
+  const menu = [...rows.slice(0, -1), '  Press enter to confirm or esc to cancel'];
+  assert.deepStrictEqual(py('codex_box', menu.join('\n'), 2, 2, width), [null, 'codexdialog']);
+});
+
+const CODEX_STUB = String.raw`
+import os, sys, tty
+boxed = sys.argv[1].startswith('boxed-')
+mode = sys.argv[1].removeprefix('boxed-')
+line = 'keep this draft' if mode == 'draft' else ''
+screen = mode
+tty.setraw(0)
+sys.stdout.write('\x1b[?2004h')
+
+def draw():
+    rows = ['• Working (1s • esc to interrupt)', ''] if screen == 'busy' else []
+    border = '\x1b[38;5;244m' + '─' * os.get_terminal_size(0).columns + '\x1b[0m'
+    if screen == 'approval':
+        rows += ['  Would you like to run the following command?', '', '\x1b[1;7m› 1. Yes, proceed\x1b[0m', '  2. No', '', '  Press enter to confirm or esc to cancel']
+        x, y = 2, 2
+    else:
+        if boxed:
+            rows += ['', border]
+        parts = line.split('\n')
+        first = parts[0] if line else '\x1b[2mAsk Codex to do anything\x1b[0m'
+        x, y = 2 + len(parts[-1]), len(rows) + len(parts) - 1
+        prompt = '\x1b[1m\x1b[39m›\x1b[0m ' if boxed else '\x1b[1m›\x1b[0m '
+        rows += [prompt + first] + [('  ' + p if p else '') for p in parts[1:]]
+        rows += [border if boxed else '', '  gpt-6.2-sol high · ~/project/alpha', '  ← for agents · ? for shortcuts']
+    sys.stdout.write('\x1b[2J\x1b[H' + '\r\n'.join(rows) + '\x1b[%d;%dH' % (y + 1, x + 1))
+    sys.stdout.flush()
+
+draw()
+while True:
+    key = os.read(0, 1)
+    if key == b'\x1b':
+        start = b''.join(os.read(0, 1) for _ in range(5))
+        if start != b'[200~':
+            continue
+        paste = bytearray()
+        while not paste.endswith(b'\x1b[201~'):
+            paste.extend(os.read(0, 1))
+        line += paste[:-6].decode('utf-8')
+        if mode == 'morph':
+            screen = 'approval'
+    elif key in (b'\r', b'\n'):
+        with open(os.path.expanduser('~/codex-submitted'), 'a') as log:
+            log.write(line + '\n===\n')
+        line = ''
+    draw()
+`;
+
+test('Codex replies on a private tmux: paste multiline once and keep every guarded pane untouched', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-act-codex-'));
+  const H = (...x) => path.join(home, ...x);
+  const env = { ...process.env, WA_TEST_HOME: home };
+  const sh = (script) => execFileSync(path.join(__dirname, 'fake-ssh'), ['-T', 'tester@localhost', 'sh'], { input: script, env, encoding: 'utf8' });
+  t.after(() => {
+    if (fs.existsSync(H('tmux'))) { try { sh('tmux kill-server 2>/dev/null; true'); } catch { /* gone */ } }
+    rmTree(home);
+  });
+  fs.copyFileSync(fs.realpathSync(execFileSync('sh', ['-c', 'command -v python3'], { encoding: 'utf8' }).trim()), H('codex'));
+  fs.chmodSync(H('codex'), 0o755);
+  fs.mkdirSync(H('old'));
+  fs.copyFileSync(H('codex'), H('old', 'codex'));
+  fs.writeFileSync(H('stub.py'), CODEX_STUB);
+  sh(`tmux new-session -d -s alpha -x 90 -y 24 -c "$HOME" 'bash --noprofile --norc'`);
+  const run = (req) => act.parse(sh(act.script(req)));
+  const [rootPane, rootId, rootIndex] = sh("tmux display -p -t '=alpha:' '#{pane_id} #{window_id} #{window_index}'").trim().split(' ');
+  const rootWindow = Number(rootIndex);
+  const root = { ...CODEX_REPLY, pane: rootPane, windowId: rootId, window: rootWindow };
+  assert.strictEqual(run(root).reason, 'nocodex');
+  assert.strictEqual(run({ ...root, window: rootWindow + 1 }).reason, 'nopane');
+  assert.strictEqual(run({ ...root, windowId: '@9999' }).reason, 'nopane');
+  assert.strictEqual(run({ ...root, text: '  ／model' }).reason, 'leading');
+  const readyText = '첫 줄 한국어\n\nsecond line; $(not a command)';
+  const attached = H('screen.jpg');
+  fs.writeFileSync(attached, 'fixture');
+  let submitted = '';
+  for (const [i, fixture] of ['ready', 'draft', 'busy', 'approval', 'morph', 'boxed-ready', 'boxed-draft', 'boxed-busy', 'boxed-morph', 'old-ready'].entries()) {
+    const old = fixture === 'old-ready';
+    const state = fixture.replace(/^(boxed|old)-/, '');
+    const window = rootWindow + i + 1;
+    sh(`tmux new-window -d -t alpha:${window} '"$HOME/${old ? 'old/' : ''}codex" "$HOME/stub.py" ${old ? 'ready' : fixture}'`);
+    const [pane, windowId] = sh(`tmux display -p -t '=alpha:${window}' '#{pane_id} #{window_id}'`).trim().split(' ');
+    const text = fixture === 'boxed-ready' ? attached + '\n\n' + readyText : readyText;
+    const request = { ...CODEX_REPLY, pane, window, windowId, text };
+    for (let attempt = 0; attempt < 30; attempt++) {
+      if (sh(`tmux capture-pane -p -t '${pane}'`).includes(state === 'approval' ? 'confirm' : 'gpt-6.2-sol')) break;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    if (old) fs.unlinkSync(H('old', 'codex'));
+    if (fixture === 'ready') {
+      sh(`tmux set-option -w -t '${pane}' synchronize-panes on`);
+      assert.strictEqual(run(request).reason, 'sync');
+      sh(`tmux set-option -w -t '${pane}' synchronize-panes off`);
+      sh(`tmux copy-mode -t '${pane}'`);
+      assert.strictEqual(run(request).reason, 'copymode');
+      sh(`tmux send-keys -X -t '${pane}' cancel`);
+    }
+    if (state === 'ready') {
+      const reply = run(request);
+      assert.deepStrictEqual([reply.ok, reply.started], [true, true], reply.message);
+      submitted += readyText + (fixture === 'boxed-ready' ? ' ' + attached : '') + '\n===\n';
+    } else {
+      const expected = { draft: 'codexdraft', busy: 'codexbusy', approval: 'codexdialog', morph: 'codexunverified' };
+      assert.strictEqual(run(request).reason, expected[state], fixture);
+      if (state === 'draft') assert.match(sh(`tmux capture-pane -p -t '${pane}'`), /keep this draft/);
+    }
+    assert.strictEqual(fs.readFileSync(H('codex-submitted'), 'utf8'), submitted, fixture);
+  }
 });
 
 // The stub claude: a python binary copied under the name claude (comm and pane_current_command say claude). Like
@@ -260,7 +401,9 @@ test('script: choose takes a pane, an option number 1..9, its label and the menu
 // 'tick': a multi-select as Claude Code 2.1 draws it (seen live): options '[ ] x' / '[✔] x', a digit ticks or unticks
 // its option and leaves the cursor, ↓ goes through the options to the Submit line under them, Enter ticks the option
 // under the cursor or, on Submit, answers with the ticked labels ('ticked: a, b'); then 'Chat about this' below a rule.
-// stuck: its digits tick nothing.
+// stuck: its digits tick nothing. A 'move' menu's 'Type something…' option is a text box as in Claude Code 2.1.347 (seen
+// live): with the cursor on it every key but ↑/↓, Backspace and Enter is written into it (a digit too), the text shows
+// as its label, and Enter answers 'typed: <text>'; deaf: it shows nothing written. ↑/↓ move the cursor.
 // takes keys; it looks for a new menu.json five times a second. 'vanish': the menu closes just before the digit
 // arrives, which then goes into the input box.
 const MENU_STUB = String.raw`
@@ -270,7 +413,9 @@ os.makedirs(os.path.join(cfg, 'sessions'), exist_ok=True)
 json.dump({'pid': os.getpid(), 'sessionId': 's2', 'status': 'idle'}, open(os.path.join(cfg, 'sessions', '%d.json' % os.getpid()), 'w'))
 MJ = os.path.expanduser('~/menu.json')
 rule = '─' * 40
-menu, cur, line, ticked = None, 1, '', set()
+menu, cur, line, ticked, box = None, 1, '', set(), b''
+def writes(i):
+    return menu.get('digit', 'move') == 'move' and menu['options'][i - 1].startswith('Type something')
 def draw():
     out = [] if menu and menu.get('bare') else ['● 물어볼 것이 있습니다.', '']
     if menu and menu.get('digit') == 'tick':
@@ -280,7 +425,8 @@ def draw():
         out += [('❯' if cur == k + 1 else ' ') + '    Submit', rule, '%s %d. Chat about this' % ('❯' if cur == k + 2 else ' ', k + 1), '', 'Enter to select · ↑/↓ to navigate · Esc to cancel']
     elif menu:
         out += [rule] + menu['head'] + ['']
-        out += ['%s %d. %s' % ('❯' if i + 1 == cur else ' ', i + 1, o) for i, o in enumerate(menu['options'])]
+        shown = box.decode('utf-8', 'ignore') if not menu.get('deaf') else ''
+        out += ['%s %d. %s' % ('❯' if i + 1 == cur else ' ', i + 1, shown if writes(i + 1) and shown else o) for i, o in enumerate(menu['options'])]
         if not menu.get('nofoot'):  # the review screen of a multi-question AskUserQuestion has none
             out += ['', 'Enter to select · ↑/↓ to navigate · Esc to cancel']
     else:
@@ -296,7 +442,7 @@ tty.setraw(0)
 draw()
 while True:
     if menu is None and os.path.exists(MJ):
-        menu, cur, ticked = json.load(open(MJ)), 1, set()
+        menu, cur, ticked, box = json.load(open(MJ)), 1, set(), b''
         draw()
     if not select.select([0], [], [], 0.2)[0]:
         continue
@@ -328,7 +474,23 @@ while True:
             os.remove(MJ)
         draw()
         continue
-    if c.isdigit() and 1 <= int(c) <= len(menu['options']):
+    if c == b'\x1b':
+        c += os.read(0, 2)
+        if c[-1:].isdigit():  # End as ESC [ 4 ~
+            c += os.read(0, 1)
+        if c == b'\x1b[A':
+            cur = max(cur - 1, 1)
+        elif c == b'\x1b[B':
+            cur = min(cur + 1, len(menu['options']))
+    elif writes(cur) and c in (b'\r', b'\n'):
+        open(os.path.expanduser('~/stub-chosen'), 'a').write('typed: ' + box.decode('utf-8', 'ignore') + '\n')
+        menu = None
+        os.remove(MJ)
+    elif writes(cur) and c == b'\x7f':
+        box = box.decode('utf-8', 'ignore')[:-1].encode()
+    elif writes(cur):
+        box += c
+    elif c.isdigit() and 1 <= int(c) <= len(menu['options']):
         if menu.get('digit') == 'vanish':
             menu, line = None, line + c.decode()
             os.remove(MJ)
@@ -436,6 +598,13 @@ test('choose on a private tmux: guards first, the option pressed, the menu check
   const one = many([3]);
   assert.ok(one.ok, one.message);
   assert.match(read('stub-chosen'), /ticked: 알림\n$/);
+  await show(MULTI);
+  sh(`tmux send-keys -t '${pane}' Down Down Down`); // the cursor rests on the Type something box: digits may go in as text
+  await until(() => /❯ 4\./.test(capture()));
+  seen = P.menuOf(sh(`tmux capture-pane -p -J -t '${pane}' -S -80`));
+  assert.strictEqual(many([1]).reason, 'typing', 'not ticked from a text box: at the PC');
+  assert.ok(/❯ 4\. \[ \] Type something\s*$/m.test(capture()), 'nothing pressed');
+  await answer('Down Enter');
   await show({ ...MULTI, stuck: true });
   assert.strictEqual(many([2]).reason, 'notsent', 'a box that does not tick: stopped before Submit');
   assert.ok(/❯ 1\. \[ \] 로그인/.test(capture()) && !/ticked: 검색/.test(read('stub-chosen')), 'nothing answered, the cursor not moved');
@@ -449,14 +618,41 @@ test('choose on a private tmux: guards first, the option pressed, the menu check
   await show({ head: [' Bash command', '', '   ls', '', ' Do you want to proceed?'], options: ['Yes', 'No'], digit: 'vanish' });
   assert.strictEqual(pick(1).reason, 'notsent', 'the menu went before the key, which went into the input box');
   await until(() => /^❯ \s*$/m.test(capture()));
+  // A text box option: its digit takes the cursor there, the text goes in and reads back, then Enter answers.
+  await show(ASK);
+  assert.strictEqual(pick(3, { text: '418', mode: 'auto' }).reason, 'typing', 'the assistant on its own writes no answer');
+  assert.strictEqual(pick(1, { text: '418' }).reason, 'typing', 'a text goes into a text box option only');
+  const w = pick(3, { text: '-418 찻주전자;' });
+  assert.ok(w.ok, w.message);
+  assert.strictEqual(w.message, '폰에서 입력: -418 찻주전자;');
+  assert.match(read('stub-chosen'), /typed: -418 찻주전자;\n$/, 'a leading - and a final ; written as they are');
+  await show(ASK);
+  sh(`tmux send-keys -t '${pane}' Down Down`); // the cursor rests in the box: a digit would be written into it
+  await until(() => /❯ 3\./.test(capture()));
+  seen = P.menuOf(sh(`tmux capture-pane -p -J -t '${pane}' -S -80`));
+  const off = pick(1);
+  assert.ok(off.ok, off.message);
+  assert.match(read('stub-chosen'), /\n400 Bad Request\n$/, '↑ out of the box first, then the digit moved the cursor');
+  await show(ASK);
+  sh(`tmux send-keys -t '${pane}' Down Down abc`); // the person writes in the box at the PC
+  await until(() => /❯ 3\. abc/.test(capture()));
+  seen = P.menuOf(sh(`tmux capture-pane -p -J -t '${pane}' -S -80`));
+  assert.strictEqual(pick(1).reason, 'notsent', 'the digit went into their text: not taken for an answer');
+  assert.ok(/❯ 3\. abc\s*$/m.test(capture()), 'and taken out of it again');
+  await answer('Enter');
+  assert.match(read('stub-chosen'), /typed: abc\n$/);
+  await show({ ...ASK, deaf: true });
+  assert.strictEqual(pick(3, { text: '418' }).reason, 'unverified', 'a text that does not show: not answered');
+  assert.ok(/응답 코드/.test(capture()), 'the menu is still there');
+  await answer('Up Enter');
   await show({ ...ASK, digit: 'none' });
   assert.strictEqual(pick(1).reason, 'notsent', 'keys that do nothing: refused, not assumed');
   assert.ok(/응답 코드/.test(capture()), 'and the menu is still there');
 
   const log = read('.work-all/assistant/actions.jsonl').trim().split('\n').map((l) => JSON.parse(l));
   assert.deepStrictEqual(log.map((e) => `${e.verb} ${e.ok ? 'ok' : e.reason}`), ['choose noclaude', 'choose nomenu', 'choose changed', 'choose changed', 'choose changed',
-    'choose changed', 'choose typing', 'choose copymode', 'choose ok', 'choose persist', 'choose ok', 'choose blocked', 'choose ok', 'choose toolong', 'choose multi', 'choose typing', 'choose multi', 'choose changed', 'choose ok', 'choose ok', 'choose notsent',
-    'choose ok', 'choose notsent', 'choose notsent']);
+    'choose changed', 'choose typing', 'choose copymode', 'choose ok', 'choose persist', 'choose ok', 'choose blocked', 'choose ok', 'choose toolong', 'choose multi', 'choose typing', 'choose multi', 'choose changed', 'choose ok', 'choose ok', 'choose typing', 'choose notsent',
+    'choose ok', 'choose notsent', 'choose typing', 'choose typing', 'choose ok', 'choose ok', 'choose notsent', 'choose unverified', 'choose notsent']);
   assert.deepStrictEqual([log[8].n, log[8].text, log[8].label], [2, '422 Unprocessable Entity', '422 Unprocessable Entity']);
 });
 
@@ -591,4 +787,16 @@ test('type on a private tmux: a clicked ! command goes into the empty box of the
   sh(`tmux send-keys -t '${left}' Enter`);
   await until(() => read('stub-sent'));
   assert.strictEqual(read('stub-sent'), '!echo hi; there\n', 'the person\'s Enter runs it in shell mode');
+});
+
+test('stop: only a pane id; Esc only while the footer offers esc to interrupt; its words', () => {
+  assert.doesNotThrow(() => act.script({ verb: 'stop', pane: '%3' }));
+  assert.throws(() => act.script({ verb: 'stop', pane: 'alpha:1' }), /pane id/);
+  const footer = (s) => ['● 고치는 중입니다.', '✻ Perusing… (2m 11s)', '─'.repeat(40), '❯ ', '─'.repeat(40), `  ⏵⏵ auto mode on (shift+tab to cycle)${s}`, '', ''].join('\n');
+  assert.strictEqual(py('working', footer(' · esc to interrupt')), true);
+  assert.strictEqual(py('working', footer('')), false, 'a finished turn');
+  assert.strictEqual(py('working', require('./menu-fixtures').find((f) => f.name === 'no menu: the input box').screen), false);
+  assert.deepStrictEqual(py('stop', { verb: 'stop', pane: '%3', mode: 'auto' }), ['manualonly', {}], 'never the assistant\'s own');
+  assert.strictEqual(act.describe({ ok: true, verb: 'stop', stopped: true }), '작업을 멈췄습니다');
+  assert.match(act.describe({ ok: false, verb: 'stop', reason: 'idle' }), /일하고 있지 않습니다/);
 });

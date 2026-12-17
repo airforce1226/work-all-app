@@ -1,0 +1,54 @@
+{
+  "format": 1,
+  "skills": [
+    {
+      "id": "secure",
+      "version": "1.0.0",
+      "name": "Secure",
+      "description": "Review and harden a web project with evidence from its code, configuration, and tests.",
+      "agents": [
+        "claude",
+        "codex"
+      ],
+      "files": {
+        "SKILL.md": "2de85c6c1b8104f6ea10dc793e9c3ff3ab050a3b562f1d88b5e292cd7ad996a9",
+        "references/controls.md": "e7dc0b480ef2fadb8c07711d792b9de0b06e900fb01f20dc9ae53fd66670e14d",
+        "references/report.md": "8292a38e06ebcd6d022208a54a912c6c7832c742f31b744fe46137a4607f7f5a"
+      }
+    },
+    {
+      "id": "promo-video",
+      "version": "1.1.0",
+      "name": "Promo video",
+      "description": "Plan and produce a narrated promo or intro video for a web service: scenario review against the current code, Korean TTS narration, recordings against a mock backend, animated cards, subtitles and music. Shared runtime and team library of past videos, clips and recording kits.",
+      "agents": [
+        "claude",
+        "codex"
+      ],
+      "files": {
+        "SKILL.md": "321bdea8deb98ddd9385ae6fb56176873498426b61914eea718eb8dbb855fd37",
+        "references/pipeline.md": "fcbbbbe6f5cb9b3f3006e4eb1e9d88e57b6f9afa5fa38ffbc7b245bb9858f8c8",
+        "references/recording.md": "97a0c10effc8d497334aacf81e90fb560a6d620efeb903b9f3cb4d3740012b4f",
+        "references/review-checklist.md": "6465f37e31fc487d62741030a8ba7300a67addec4c563ca51ae603f75306904c",
+        "scripts/bgm.py": "04329c2136d8898c47e4c563255c23689d6c1c8b3ecb9da6b577271ee8947187",
+        "scripts/check.py": "186be86fe586b7bb816116dca828bb28d259b58828fc660e68c4cc4ca085df3f",
+        "scripts/common.py": "4bd2c78a124c80cbb966a4238413e7db75230a4de47a9f6f3c751c808939564d",
+        "scripts/compose.py": "d7708bc9679a0b2d3c9a54a9818a8a3b821be199b2d00b6b82d5311c14bd4652",
+        "scripts/gfx.mjs": "be980c95989e78fc94b60f45f0b2355c627ea42e1046c347aa4dbff75601f38b",
+        "scripts/library.py": "f882e649a691b9135ed0c4685e63d4c1a310a23ff495f43b368c5418e34956a4",
+        "scripts/mix.py": "1152b0e2af7a9cd79bb2aee6d0db1119a20d10880bd3de9a8f64a4f8d9a60027",
+        "scripts/promo.sh": "79d9ff89122f107dae8bf131c3ed73ca2fda3a15976e0ea7829b4d9ea0bde951",
+        "scripts/setup.sh": "9676beb66ae2e2e292591d19385ba21103eea43036b770bf89aa30945b363953",
+        "scripts/storyboard.py": "53d1bcb61237a7d2f2eed407a6e5750db18cfd3dec574c8d2272d75ec27e73dd",
+        "scripts/tts.py": "8929a18cd34dcb18d2d2e2dee5e601f3bbaddaa8bb20d5e6c22e605c1a0cec83",
+        "template/assets/README.txt": "b8ac6646a7512fe56456c88d71565faca292c823f08bf462442a822d8359050c",
+        "template/cards.mjs": "2c1ead9cfc7ab610195917b40e7cb0ddb44b1deb59043c5807a22da933e240e9",
+        "template/clips/README.txt": "7efd6c03dd5194b12a0d98732129e43d05fe5f2ad5e02477dfc8340227d03e2d",
+        "template/narr.py": "b095f6fcc6446c2e0a572a0e173e936f499ad3cbe79ffbc1a0ff5ff8b0c47574",
+        "template/promo.json": "b592666db6bc49d1e6a036e5c533778db14870fe82c5f1056756758c18871ad8",
+        "template/scenes.py": "6e6e412fb9b50e41f974d978b8b7a578134815a9982c3871debef387a2c49f31",
+        "template/storyboard.md.tmpl": "2a66cddfd8968e03efbc5f2f95fe9045d5c85ef07285a6a4aa723e38f0e686c6"
+      }
+    }
+  ]
+}

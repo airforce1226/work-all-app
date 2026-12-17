@@ -176,12 +176,35 @@ printf "admin@192.0.2.51's password: "; IFS= read -rs pw; echo; exit 255
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('the 도구 list offers btop and local; an old ssh tool setting is ignored', () => {
-  assert.deepStrictEqual(config.enabledTools(config.newProfile({ host: 'h', user: 'u' })), ['btop', 'local']);
-  assert.deepStrictEqual(config.enabledTools({ tabs: { btop: true, shell: true, local: true, tmux: true } }), ['btop', 'local']);
+test('the 도구 list offers btop only when turned on and local unless turned off; an old ssh tool setting is ignored', () => {
+  assert.deepStrictEqual(config.enabledTools(config.newProfile({ host: 'h', user: 'u' })), ['local'], 'a new profile: 서버 모니터링 off');
+  assert.deepStrictEqual(config.enabledTools({ tabs: { btop: true, shell: true, local: true, tmux: true } }), ['btop', 'local'], 'saved on stays on');
   assert.deepStrictEqual(config.enabledTools({ tabs: { btop: false, shell: true } }), ['local']);
-  assert.deepStrictEqual(config.enabledTools(null), ['btop', 'local']);
+  assert.deepStrictEqual(config.enabledTools({ tabs: { local: false } }), [], 'btop never saved: off');
+  assert.deepStrictEqual(config.enabledTools(null), ['local']);
   assert.ok(!('shell' in config.newProfile({ host: 'h', user: 'u' }).tabs));
+});
+
+test('서버 모니터링 goes off once for a profile saved while it was on by default; turned on again it stays on', () => {
+  const cfg = { profiles: [
+    { name: 'old', tabs: { btop: true, local: false, tmux: true }, btopAtStart: true },
+    { name: 'bare' },
+    config.newProfile({ name: 'new', host: 'h', user: 'u' }),
+    null,
+  ] };
+  assert.strictEqual(config.monitorOffOnce(cfg), true);
+  assert.deepStrictEqual(cfg.profiles[0], { name: 'old', tabs: { btop: false, local: false, tmux: true }, btopAtStart: false, monitorOff: 1 },
+    'off, the other tools kept');
+  assert.deepStrictEqual(cfg.profiles[1], { name: 'bare', tabs: { btop: false }, btopAtStart: false, monitorOff: 1 });
+  assert.strictEqual(cfg.profiles[2].btopAtStart, undefined, 'a profile made off is left as it is');
+  assert.deepStrictEqual(config.enabledTools(cfg.profiles[0]), []);
+  cfg.profiles[0].tabs.btop = true; // turned on again in 설정
+  cfg.profiles[0].btopAtStart = true;
+  assert.strictEqual(config.monitorOffOnce(cfg), false, 'nothing changes the second time');
+  assert.deepStrictEqual(config.enabledTools(cfg.profiles[0]), ['btop']);
+  assert.strictEqual(cfg.profiles[0].btopAtStart, true);
+  assert.strictEqual(config.monitorOffOnce({}), false);
+  assert.strictEqual(config.monitorOffOnce(null), false);
 });
 
 // What the test script prints on a server set up by server/bootstrap.sh (an account in wa-admin).

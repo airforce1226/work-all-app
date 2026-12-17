@@ -4,7 +4,7 @@ const assert = require('node:assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { LocalSetup, STEPS, MESSAGES, bundleVersion, needsRebootstrap, serverBundleDir } = require('../lib/localsetup');
+const { LocalSetup, STEPS, MESSAGES, bundleVersion, needsRebootstrap, serverBundleDir, agentsFor, aiConnectDue } = require('../lib/localsetup');
 
 const u16 = (s) => Buffer.from(s, 'utf16le');
 const VERSION = u16('WSL 버전: 2.4.8.0\r\n커널 버전: 5.15.167.4-1\r\nWSLg 버전: 1.0.65\r\nWindows 버전: 10.0.19045.5131\r\n');
@@ -192,7 +192,7 @@ test('bundle helpers', (t) => {
   assert.strictEqual(bundleVersion(d), '');
   fs.writeFileSync(path.join(d, 'VERSION'), 'layout=1\nrelease=20261205\n');
   assert.strictEqual(bundleVersion(d), '20261205');
-  assert.deepStrictEqual(STEPS, ['check', 'wsl', 'reboot', 'distro', 'user', 'bootstrap', 'memory', 'done']);
+  assert.deepStrictEqual(STEPS, ['check', 'wsl', 'reboot', 'distro', 'user', 'bootstrap', 'agents', 'memory', 'done']);
 });
 
 test('wsl.exe UTF-16 errors from an in-distro call are decoded: notfound with readable detail', async (t) => {
@@ -290,6 +290,26 @@ test('a vanished distro at the user step moves the setup back to the distro step
   assert.ok(r2.calls.some((c) => c.args[0] === '--install'));
 });
 
+test('the distro gone a second time before a restart asks for the restart; after a restart the first message again', async (t) => {
+  const BOOT = 1_700_000_000_000;
+  const VANISH = [...OK_WSL, [/^-l -v$/, { out: LIST }], [/id -u/, NOTFOUND]];
+  const m = make(t, VANISH, { bootTime: BOOT });
+  await m.setup.next();
+  let s = await m.setup.next({ password: 'longenough1' });
+  assert.deepStrictEqual([s.step, s.error.code, s.error.message], ['distro', 'notfound', MESSAGES.notfound]);
+  // the retry in the same Windows session (a later app start differs by a moment): installed, started, gone again
+  const again = new LocalSetup({ ...m.opts, run: fake(VANISH).run, bootTime: BOOT + 1500 });
+  await again.next();
+  s = await again.next({ password: 'longenough1' });
+  assert.deepStrictEqual([s.step, s.error.code, s.error.message], ['distro', 'notfound', MESSAGES.notfoundAgain]);
+  assert.match(s.error.message, /PC를 다시 시작한 뒤/);
+  // after the restart the retry is worth a try again
+  const restarted = new LocalSetup({ ...m.opts, run: fake(VANISH).run, bootTime: BOOT + 3 * 60 * 60 * 1000 });
+  await restarted.next();
+  s = await restarted.next({ password: 'longenough1' });
+  assert.deepStrictEqual([s.step, s.error.code, s.error.message], ['distro', 'notfound', MESSAGES.notfound]);
+});
+
 test('a vanished distro at the bootstrap step moves the setup back to the distro step too', async (t) => {
   const m = make(t, [...AT_USER, [/wslpath/, NOTFOUND]]);
   await m.setup.next();
@@ -363,7 +383,7 @@ test('--status failing but --version answering counts as installed (wsl step and
   assert.deepStrictEqual([rs.step, rs.needs], ['user', 'password']);
 });
 
-test('reboot step: virtualization or a missing feature after a restart is shown; before the restart it still asks for one', async (t) => {
+test('reboot step: virtualization after a restart is shown, a missing feature asks for the elevated install again; before the restart it still asks for one', async (t) => {
   const virt = [[/^--status$/, { code: 1, out: u16('Please enable virtualization in the BIOS. HCS_E_HYPERV_NOT_INSTALLED') }], [/^--version$/, { code: 1 }]];
   const feat = [[/^--status$/, { code: 1, out: u16('WSL_E_WSL_OPTIONAL_COMPONENT_REQUIRED') }], [/^--version$/, { code: 1 }]];
   const installedAt = 5000000;
@@ -371,7 +391,8 @@ test('reboot step: virtualization or a missing feature after a restart is shown;
     const after = make(t, h, { bootTime: installedAt + 60000 });
     fs.writeFileSync(after.opts.stateFile, JSON.stringify({ step: 'reboot', user: 'leejh', installedAt }));
     const s = await new LocalSetup(after.opts).next();
-    assert.deepStrictEqual([s.step, s.needs, s.error && s.error.code], ['reboot', null, code]);
+    if (code === 'feature') assert.deepStrictEqual([s.step, s.needs, s.error.code, stateOf(after).admin], ['wsl', 'admin', 'feature', true]);
+    else assert.deepStrictEqual([s.step, s.needs, s.error && s.error.code], ['reboot', null, code]);
     const before = make(t, h, { bootTime: installedAt - 60000 });
     fs.writeFileSync(before.opts.stateFile, JSON.stringify({ step: 'reboot', user: 'leejh', installedAt }));
     const b = await new LocalSetup(before.opts).next();
@@ -519,4 +540,210 @@ test('distroGone: after a failed unregister, 처음부터 다시 still resets wh
   for (const step of ['check', 'wsl', 'reboot']) assert.strictEqual(L.distroGone({ list: list([], -1), step }), true, step);
   for (const step of ['distro', 'user', 'bootstrap', 'memory', 'done']) assert.strictEqual(L.distroGone({ list: list([], -1), step }), false, step);
   assert.strictEqual(L.distroGone({ list: null, step: 'reboot' }), true);
+});
+
+// --- Claude Code + superpowers in the internal build (agents) ---
+const AGENTS = ['claude', 'superpowers'];
+const isAgentRun = (c) => c.args.join(' ').includes('/srv/work-all/agent/setup.sh');
+
+test('agents: after bootstrap the Linux user runs setup.sh claude superpowers without logins, then memory and done', async (t) => {
+  const m = make(t, AT_USER, { agents: AGENTS });
+  await m.setup.next();
+  const s = await m.setup.next({ password: 'longenough1' });
+  assert.strictEqual(s.step, 'done');
+  const run = m.calls.find(isAgentRun);
+  assert.deepStrictEqual(run.args, ['-d', 'work-all', '-u', 'leejh', '-e', 'env', 'WA_AGENT_NO_LOGIN=1', 'bash', '-lc', 'bash /srv/work-all/agent/setup.sh claude superpowers']);
+  assert.strictEqual(run.timeoutMs, 15 * 60 * 1000);
+  const names = m.calls.map((c) => c.args.join(' '));
+  assert.ok(names.findIndex((n) => n.includes('bootstrap.sh')) < m.calls.indexOf(run), 'after the server side is installed');
+  assert.match(fs.readFileSync(m.opts.wslconfigPath, 'utf8'), /autoMemoryReclaim/, 'memory still runs after');
+});
+
+test('agents failing: the step stays agents with code agents and the output tail; the next run tries again', async (t) => {
+  const m = make(t, [...AT_USER, [/agent\/setup\.sh/, { code: 1, out: Buffer.from('== Claude Code 설치\n!! Claude Code 설치에 실패했습니다\n') }]], { agents: AGENTS });
+  await m.setup.next();
+  const s = await m.setup.next({ password: 'longenough1' });
+  assert.strictEqual(s.step, 'agents');
+  assert.strictEqual(s.error.code, 'agents');
+  assert.strictEqual(s.error.message, MESSAGES.agents);
+  assert.strictEqual(MESSAGES.agents, 'Claude Code를 설치하지 못했습니다. 인터넷 연결을 확인하고 다시 하세요');
+  assert.match(s.error.detail, /설치에 실패했습니다/);
+  assert.strictEqual(stateOf(m).step, 'agents');
+  const r2 = fake(AT_USER);
+  const again = new LocalSetup({ ...m.opts, run: r2.run, agents: AGENTS });
+  const s2 = await again.next();
+  assert.deepStrictEqual([s2.step, s2.error], ['done', null]);
+  assert.strictEqual(r2.calls.filter(isAgentRun).length, 1);
+  assert.ok(!r2.calls.some((c) => c.args.includes('/root/work-all-server/bootstrap.sh')), 'bootstrap is not run again');
+});
+
+test('agents: a vanished distro goes back to the distro step', async (t) => {
+  const m = make(t, [...AT_USER, [/agent\/setup\.sh/, NOTFOUND]], { agents: AGENTS });
+  await m.setup.next();
+  const s = await m.setup.next({ password: 'longenough1' });
+  assert.deepStrictEqual([s.step, s.error.code], ['distro', 'notfound']);
+});
+
+test('no agents (the public build): no setup.sh call; an old state file at memory goes on to done', async (t) => {
+  const m = make(t, AT_USER);
+  await m.setup.next();
+  const s = await m.setup.next({ password: 'longenough1' });
+  assert.strictEqual(s.step, 'done');
+  assert.ok(!m.calls.some(isAgentRun));
+  const o = make(t, [], { agents: AGENTS });
+  fs.writeFileSync(o.opts.stateFile, JSON.stringify({ step: 'memory', user: 'leejh' }));
+  const old = new LocalSetup(o.opts);
+  assert.strictEqual(old.status().step, 'memory');
+  assert.strictEqual((await old.next()).step, 'done');
+  assert.ok(!o.calls.some(isAgentRun), 'a setup past bootstrap before this step existed is not sent back');
+});
+
+test('agents: only plain tool names reach the shell line', async (t) => {
+  assert.throws(() => make(t, AT_USER, { agents: ['claude; rm -rf ~'] }), /agents/);
+});
+
+test('agentsFor: Claude Code with superpowers in the internal build, nothing in the public one', () => {
+  assert.deepStrictEqual(agentsFor('internal'), ['claude', 'superpowers']);
+  assert.deepStrictEqual(agentsFor('external'), []);
+  assert.deepStrictEqual(agentsFor(undefined), []);
+});
+
+test('aiConnectDue: the AI 연결 screen once, for a local profile of the internal build', () => {
+  assert.strictEqual(aiConnectDue({ edition: 'internal', local: true, ui: {} }), true);
+  assert.strictEqual(aiConnectDue({ edition: 'internal', local: true, ui: null }), true);
+  assert.strictEqual(aiConnectDue({ edition: 'internal', local: true, ui: { aiConnectShown: true } }), false);
+  assert.strictEqual(aiConnectDue({ edition: 'internal', local: false, ui: {} }), false, 'a work-server profile');
+  assert.strictEqual(aiConnectDue({ edition: 'external', local: true, ui: {} }), false, 'the public build');
+});
+
+test('root commands in the distro go through /usr/bin/env with the sbin folders on PATH (useradd, chpasswd)', async (t) => {
+  const m = make(t, [...OK_WSL, [/^-l -v$/, { out: LIST }], [/id -u/, { code: 1 }]]);
+  const s = new LocalSetup(m.opts);
+  s.state.step = 'user';
+  await s.next({ password: 'longenough1' });
+  const add = m.calls.find((c) => c.args.includes('useradd'));
+  assert.deepStrictEqual(add.args.slice(0, 7), ['-d', 'work-all', '-u', 'root', '-e', '/usr/bin/env', 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin']);
+  assert.strictEqual(add.args[7], 'useradd');
+});
+
+test('a useradd that WSL cannot start fails the user step and the next try runs it again', async (t) => {
+  const ENOENT = { code: 1, out: Buffer.from('<3>WSL (561 - Relay) ERROR: CreateProcessCommon:818: execvpe(useradd) failed: No such file or directory\n') };
+  const m = make(t, [...OK_WSL, [/^-l -v$/, { out: LIST }], [/id -u/, { code: 1 }], [/useradd/, ENOENT]]);
+  const s = new LocalSetup(m.opts);
+  s.state.step = 'user';
+  const st = await s.next({ password: 'longenough1' });
+  assert.strictEqual(st.step, 'user');
+  assert.strictEqual(st.needs, 'password');
+  assert.strictEqual(st.error.code, 'failed');
+  const r2 = fake([[/id -u/, { code: 1 }]]);
+  s._run = r2.run; // 다시 시도 on the same screen, with WSL able to start it now
+  const st2 = await s.next({ password: 'longenough1' });
+  assert.strictEqual(st2.error, null);
+  assert.ok(r2.calls.some((c) => c.args.includes('useradd')));
+  assert.ok(r2.calls.some((c) => c.args.includes('chpasswd')));
+});
+
+test('a listed distro that does not start asks for the restart before it, and shows an error after it instead of the password again', async (t) => {
+  const installedAt = 5000000;
+  const probe = /^-d work-all -u root -e \/usr\/bin\/env PATH=\S+ true$/;
+  const listed = [...OK_WSL, [/^-l -v$/, { out: LIST }], [probe, NOTFOUND]];
+  // right after the elevated WSL install, no restart yet: the restart, not the password screen
+  const b = make(t, listed, { bootTime: installedAt - 1000 });
+  fs.writeFileSync(b.opts.stateFile, JSON.stringify({ step: 'distro', user: 'leejh', installedAt }));
+  const logs = [];
+  const bs = await new LocalSetup({ ...b.opts, log: (l) => logs.push(l) }).next();
+  assert.deepStrictEqual([bs.step, bs.needs, bs.error], ['reboot', 'reboot', null]);
+  assert.match(logs.join('\n'), /work-all is listed but does not start \(exit 1\): WSL_E_DISTRO_NOT_FOUND.*wsl -l -v: .*work-all.*wsl --version: WSL/);
+  // 다시 확인 without restarting: still the restart (no password screen, no install)
+  const again = await new LocalSetup(b.opts).next();
+  assert.deepStrictEqual([again.step, again.needs], ['reboot', 'reboot']);
+  assert.ok(!b.calls.some((c) => c.args[0] === '--install'));
+  // after the restart (or with no elevated install): an error with its output, kept at the distro step
+  for (const extra of [{ bootTime: installedAt + 1000 }, {}]) {
+    const a = make(t, listed, extra);
+    fs.writeFileSync(a.opts.stateFile, JSON.stringify({ step: 'distro', user: 'leejh', ...(extra.bootTime ? { installedAt } : {}) }));
+    const as = await new LocalSetup(a.opts).next();
+    assert.deepStrictEqual([as.step, as.needs, as.error.code], ['distro', null, 'unusable']);
+    assert.strictEqual(as.error.message, MESSAGES.unusable);
+    assert.match(as.error.detail, /work-all\s+Stopped[\s\S]*WSL_E_DISTRO_NOT_FOUND/);
+    assert.strictEqual(stateOf(a).step, 'distro');
+  }
+});
+
+test('a just installed distro is started before the password is asked; a known failure keeps its own code', async (t) => {
+  const probe = /^-d work-all -u root -e \/usr\/bin\/env PATH=\S+ true$/;
+  const ok = make(t, [...OK_WSL, [/^-l -v$/, { out: LIST_NONE }]]);
+  const s = await ok.setup.next();
+  assert.deepStrictEqual([s.step, s.needs], ['user', 'password']);
+  const i = ok.calls.findIndex((c) => c.args[0] === '--install');
+  assert.ok(i >= 0 && probe.test(ok.calls[i + 1].args.join(' ')), 'started right after the install');
+  const virt = make(t, [...OK_WSL, [/^-l -v$/, { out: LIST_NONE }], [probe, { code: 1, out: u16('HCS_E_HYPERV_NOT_INSTALLED') }]]);
+  const v = await virt.setup.next();
+  assert.deepStrictEqual([v.step, v.error.code], ['distro', 'virtualization']);
+});
+
+test('the WSL feature off at the account step goes back to the elevated install, not the password screen again', async (t) => {
+  const installedAt = 5000000;
+  const FEATURE = { code: 1, out: u16('WSL_E_WSL_OPTIONAL_COMPONENT_REQUIRED') };
+  const at = (extra, state) => {
+    const m = make(t, [...OK_WSL, [/^-l -v$/, { out: LIST }], [/id -u/, FEATURE], [/useradd/, FEATURE]], extra);
+    fs.writeFileSync(m.opts.stateFile, JSON.stringify({ step: 'user', user: 'leejh', ...state }));
+    return m;
+  };
+  // after a restart (or with no elevated install recorded): needs admin at the wsl step, with the feature message
+  for (const [extra, state] of [[{ bootTime: installedAt + 1000 }, { installedAt }], [{}, {}]]) {
+    const m = at(extra, state);
+    const s = await new LocalSetup(m.opts).next({ password: 'longenough1' });
+    assert.deepStrictEqual([s.step, s.needs, s.error.code], ['wsl', 'admin', 'feature']);
+    assert.strictEqual(stateOf(m).admin, true);
+    assert.ok(!m.calls.some((c) => c.args.includes('useradd')), 'no account made while WSL cannot start');
+    // the admin button: the elevated install runs again, and with no restart since it, the restart is asked for
+    const r = fake([...OK_WSL, [/^-l -v$/, { out: LIST }], [/ true$/, FEATURE]]);
+    const elevated = [];
+    const s2 = await new LocalSetup({ ...m.opts, run: r.run, bootTime: installedAt + 1000, elevate: async (f, a) => { elevated.push(a); return { code: 0 }; } }).next();
+    assert.deepStrictEqual(elevated, [['--install', '--no-distribution']]);
+    assert.deepStrictEqual([s2.step, s2.needs, s2.error], ['reboot', 'reboot', null]);
+  }
+  // before the restart the elevated install needs: the restart
+  const b = at({ bootTime: installedAt - 1000 }, { installedAt });
+  const bs = await new LocalSetup(b.opts).next({ password: 'longenough1' });
+  assert.deepStrictEqual([bs.step, bs.needs, bs.error], ['reboot', 'reboot', null]);
+});
+
+test('a feature still off after the elevated install and a restart is a matter for the administrator, not another round', async (t) => {
+  const FEATURE = { code: 1, out: u16('WSL_E_WSL_OPTIONAL_COMPONENT_REQUIRED') };
+  const probe = / true$/;
+  const m = make(t, [...OK_WSL, [/^-l -v$/, { out: LIST }], [probe, FEATURE]], { bootTime: Date.now() - 3600000 });
+  let s = await m.setup.next(); // no elevated install recorded: straight to the admin button
+  assert.deepStrictEqual([s.step, s.needs, s.error.code], ['wsl', 'admin', 'feature']);
+  s = await m.setup.next(); // the elevated install ran now: the restart
+  assert.deepStrictEqual([s.step, s.needs], ['reboot', 'reboot']);
+  assert.strictEqual(m.elevated.length, 1);
+  // after the restart the feature is still off: the administrator's message, kept at the distro step, no second UAC
+  const after = new LocalSetup({ ...m.opts, bootTime: Date.now() + 1000 });
+  s = await after.next();
+  assert.deepStrictEqual([s.step, s.needs, s.error.code], ['distro', null, 'featureBlocked']);
+  assert.match(s.error.message, /담당자/);
+  assert.strictEqual(m.elevated.length, 1);
+  assert.strictEqual((await after.next()).error.code, 'featureBlocked');
+});
+
+test('the distro install answering a missing feature after a restart offers the elevated install; a probe that times out is unusable', async (t) => {
+  const m = make(t, [...OK_WSL, [/^-l -v$/, { out: LIST_NONE }], [/^--install/, { code: 1, out: u16('WSL_E_WSL_OPTIONAL_COMPONENT_REQUIRED') }]]);
+  const s = await m.setup.next();
+  assert.deepStrictEqual([s.step, s.needs, s.error.code], ['wsl', 'admin', 'feature']);
+  const to = make(t, [...OK_WSL, [/^-l -v$/, { out: LIST }], [/ true$/, { code: -1, out: Buffer.from('timed out') }]]);
+  const ts = await to.setup.next();
+  assert.deepStrictEqual([ts.step, ts.needs, ts.error.code], ['distro', null, 'unusable']);
+  // installed answering exists (listed only after) is started before the password too
+  const ex = make(t, [...OK_WSL, [/^-l -v$/, { out: LIST_NONE }], [/^--install/, { code: 1, out: u16('ERROR_ALREADY_EXISTS') }], [/ true$/, NOTFOUND]]);
+  assert.strictEqual((await ex.setup.next()).error.code, 'unusable');
+});
+
+test('useradd output that mentions a restart stays a failure of the account step (the distro already started)', async (t) => {
+  const m = make(t, [...OK_WSL, [/^-l -v$/, { out: LIST }], [/id -u/, { code: 1 }], [/useradd/, { code: 1, out: Buffer.from('useradd: cannot lock /etc/passwd; try again later or reboot\n') }]]);
+  const s = new LocalSetup(m.opts);
+  s.state.step = 'user';
+  const st = await s.next({ password: 'longenough1' });
+  assert.deepStrictEqual([st.step, st.needs, st.error.code], ['user', 'password', 'reboot']);
 });

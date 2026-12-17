@@ -92,11 +92,11 @@ test('switchScript validates its target and parse names the reason', () => {
   assert.throws(() => sw.switchScript('p', 1, '../x', 'check'), /config folder/);
   assert.throws(() => sw.switchScript('p', 1, '.claude', 'check'), /config folder/, 'the default is the empty folder');
   assert.throws(() => sw.switchScript('p', 1, '', 'rm'), /unknown mode/);
-  assert.match(sw.switchScript('p', 3, '.claude-2', 'fresh'), /'\.claude-2' 'fresh' <<'WA_PY'/);
+  assert.match(sw.switchScript('p', 3, '.claude-2', 'fresh'), /'\.claude-2' 'fresh' 'claude' <<'WA_PY'/);
   assert.throws(() => sw.switchScript('p', 3, '.claude-2', 'other'), /unknown mode/);
   const s = sw.switchScript('p', 3, '.claude-2', 'switch');
   assert.match(s, /^\(command -v python3/);
-  assert.match(s, /python3 - '=p:3' '\.claude-2' 'switch' <<'WA_PY'\n/);
+  assert.match(s, /python3 - '=p:3' '\.claude-2' 'switch' 'claude' <<'WA_PY'\n/);
   assert.match(s, /\nWA_PY\nexit 0\)\n$/, 'a subshell that always ends 0 and with a newline');
   assert.deepStrictEqual(sw.parse('WA_SWITCH\tcurrent\t.claude\nWA_SWITCH\terr\tbusy\n'),
     { ok: false, current: '.claude', reason: 'busy', message: sw.REASONS.busy, line: null, started: false, force: false, nudge: null });
@@ -104,8 +104,9 @@ test('switchScript validates its target and parse names the reason', () => {
     { ok: true, current: '.claude', reason: null, message: null, line: 'claude --resume x', started: true, force: false, nudge: null });
   assert.match(sw.parse('WA_SWITCH\terr\tnoshell\tclaude --resume x').message, /직접 입력하세요: claude --resume x$/);
   assert.strictEqual(sw.parse('garbage').reason, 'failed');
-  assert.match(sw.switchScript('p', 3, '.claude-2', 'force'), /'\.claude-2' 'force' <<'WA_PY'/);
-  assert.match(sw.switchScript('p', 3, '.claude-2', 'check', '%12'), /python3 - '%12' '\.claude-2' 'check' <<'WA_PY'/, 'a pane the phone names');
+  assert.match(sw.switchScript('p', 3, '.claude-2', 'force'), /'\.claude-2' 'force' 'claude' <<'WA_PY'/);
+  assert.match(sw.switchScript('p', 3, '.claude-2', 'check', '%12'), /python3 - '%12' '\.claude-2' 'check' 'claude' <<'WA_PY'/, 'a pane the phone names');
+  assert.match(sw.switchScript('p', 3, '.codex-2', 'force', null, 'codex'), /'\.codex-2' 'force' 'codex' <<'WA_PY'/);
   assert.match(sw.switchScript('p', 3, '', 'check'), /python3 - '=p:3' '' 'check'/, 'else the window');
   assert.throws(() => sw.switchScript('p', 3, '', 'check', "%1';x"), /pane id/);
   assert.throws(() => sw.switchScript('x;y', 3, '', 'check', '%1'), /tmux session name/, 'the window is checked all the same');
@@ -260,7 +261,15 @@ test('a switch types /exit, copies the conversation once Claude is gone and star
   edit({ tmux: realPane });
   assert.strictEqual((await run('.claude-2', 'check')).ok, true, 'the background claude does not count');
   const qwin = Number((await ch.run("tmux display -p -t '=q:' '#{window_index}'")).out.trim());
-  assert.strictEqual(sw.parse((await ch.run(sw.switchScript('q', qwin, '.claude-2', 'check'))).out).reason, 'noclaude');
+  const checkQ = () => ch.run(sw.switchScript('q', qwin, '.claude-2', 'check')).then((r) => sw.parse(r.out));
+  assert.strictEqual((await checkQ()).reason, 'noclaude');
+  await ch.run(`tmux send-keys -t '=q:${qwin}' 'CLAUDE_CONFIG_DIR="$HOME/.work-all/ai-flow/${'d'.repeat(24)}/claude" "$HOME/stub2/claude" 600' Enter`);
+  let flow = await checkQ();
+  for (let i = 0; flow.reason === 'noclaude' && i < 10; i++) {
+    await pause(100);
+    flow = await checkQ();
+  }
+  assert.strictEqual(flow.reason, 'ai_flow', 'AI Flow cannot switch to a registered subscription');
   await keys("-l 'hello'");
   await until(() => stubLine() === 'hello');
   assert.strictEqual((await run('.claude-2', 'switch')).reason, 'typed');
@@ -400,7 +409,8 @@ test('a switch types /exit, copies the conversation once Claude is gone and star
   assert.deepStrictEqual([forced.ok, forced.started, forced.nudge], [true, true, 'sent'], JSON.stringify(forced));
   assert.strictEqual(escs(), 1, 'one Escape ended the turn');
   assert.deepStrictEqual(log()[9], { cfg: H('.claude-2'), args: [...opts, '--resume', 'sess-1'] });
-  await until(() => sent() === sw.PY.match(/^CONTINUE = '(.*)'$/m)[1] + '\n');
+  const continueText = JSON.parse(sw.PY.match(/^CONTINUE = (.+)$/m)[1]);
+  await until(() => sent() === continueText + '\n');
   assert.match(fs.readFileSync(proj('.claude-2', 'sess-1.jsonl'), 'utf8'), /\{"exit":"\.claude"\}\n$/, 'the conversation is carried');
   await pause(400);
 
@@ -418,4 +428,130 @@ test('a switch types /exit, copies the conversation once Claude is gone and star
   assert.deepStrictEqual([plain.ok, plain.nudge], [true, null], JSON.stringify(plain));
   await until(() => log().length === 12);
   assert.strictEqual(sent().split('\n').length, 3, 'no message after a plain switch');
+});
+
+// A fake codex: `login status` succeeds when the folder has auth.json; `app-server` answers the import of the one
+// session it is given (recording what it read under the isolated HOME), or refuses it while ~/codex-fail exists;
+// anything else is the interactive start, recorded and kept in the foreground.
+const FAKE_CODEX = String.raw`
+import json, os, sys, time
+out = os.environ['WA_FAKE_CODEX_OUT']
+args = sys.argv[1:]
+if args[:2] == ['login', 'status']:
+    sys.exit(0 if os.path.exists(os.path.join(os.environ.get('CODEX_HOME', ''), 'auth.json')) else 1)
+if args[:1] == ['app-server']:
+    for raw in sys.stdin:
+        msg = json.loads(raw)
+        if msg.get('id') == 0:
+            print(json.dumps({'id': 0, 'result': {}}), flush=True)
+        if msg.get('id') == 1:
+            if os.path.exists(os.path.join(out, 'codex-fail')):
+                print(json.dumps({'id': 1, 'error': {'message': 'no'}}), flush=True)
+                continue
+            path = msg['params']['migrationItems'][0]['details']['sessions'][0]['path']
+            with open(os.path.join(out, 'imported.log'), 'a') as f:
+                f.write(json.dumps({'home': os.environ['HOME'], 'codex': os.environ.get('CODEX_HOME'), 'inHome': path.startswith(os.environ['HOME'] + '/.claude/projects/'), 'text': open(path).read()}) + '\n')
+            print(json.dumps({'id': 1, 'result': {'importId': 'imp-1'}}), flush=True)
+            print(json.dumps({'method': 'externalAgentConfig/import/completed', 'params': {'importId': 'imp-1', 'itemTypeResults': [
+                {'itemType': 'SESSIONS', 'successes': [{'source': path, 'target': '01a27274-428f-71a3-a881-42786d57864a'}], 'failures': []}]}}), flush=True)
+    sys.exit(0)
+with open(os.path.join(out, 'codex.log'), 'a') as f:
+    f.write(json.dumps({'codex': os.environ.get('CODEX_HOME', ''), 'args': args}) + '\n')
+time.sleep(60)
+`;
+
+test('a Codex card on a Claude window hands the conversation over: imported into that Codex folder, resumed in the pane', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-handoff-live-'));
+  process.env.WA_TEST_HOME = home;
+  const ch = new ControlChannel(path.join(__dirname, 'fake-ssh'), remote.sshArgs({ ssh: { host: 'localhost', user: 'tester' } }, { tty: false }));
+  t.after(async () => {
+    await ch.run('tmux kill-server 2>/dev/null').catch(() => {});
+    ch.close();
+    rmTree(home);
+  });
+  const H = (...x) => path.join(home, ...x);
+  for (const d of ['bin', 'stub', '.claude', '.codex-2']) fs.mkdirSync(H(d));
+  const python = fs.realpathSync(execFileSync('sh', ['-c', 'command -v python3'], { encoding: 'utf8' }).trim());
+  fs.copyFileSync(python, H('stub', 'claude'));
+  fs.chmodSync(H('stub', 'claude'), 0o755);
+  fs.writeFileSync(H('stub', 'stub.py'), STUB);
+  fs.writeFileSync(H('stub', 'codex.py'), FAKE_CODEX);
+  fs.writeFileSync(H('bin', 'claude'), `#!/bin/sh\nexec "${home}/stub/claude" "${home}/stub/stub.py" "$@"\n`, { mode: 0o755 });
+  fs.writeFileSync(H('bin', 'codex'), `#!/bin/sh\nWA_FAKE_CODEX_OUT="${home}" exec "${python}" "${home}/stub/codex.py" "$@"\n`, { mode: 0o755 });
+  fs.writeFileSync(H('.claude', '.credentials.json'), '{}');
+  const proj = (...x) => H('.claude', 'projects', '-home-x-p', ...x);
+  fs.mkdirSync(proj(), { recursive: true });
+  fs.writeFileSync(proj('sess-1.jsonl'), '{"n":1}\n');
+  const read = (f) => (fs.existsSync(H(f)) ? fs.readFileSync(H(f), 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
+  const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+  const until = async (fn, ms = 10000) => { const end = Date.now() + ms; while (Date.now() < end) { if (fn()) return; await pause(100); } throw new Error('timed out'); };
+  await ch.run(`tmux new-session -d -s p -x 100 -y 20 -c "$HOME" 'bash --noprofile --norc'`);
+  const win = Number((await ch.run("tmux display -p -t '=p:' '#{window_index}'")).out.trim());
+  const pane = `'=p:${win}'`;
+  const run = async (mode, folder = '.codex-2') => sw.parse((await ch.run(sw.switchScript('p', win, folder, mode, null, 'codex'), 90000)).out);
+  const keys = (...k) => ch.run(`tmux send-keys -t ${pane} ${k.join(' ')}`);
+  const startClaude = async (n) => {
+    await keys(`'clear; claude --dangerously-skip-permissions' Enter`);
+    await until(() => read('launched.log').length === n);
+    await pause(400);
+  };
+  await startClaude(1);
+
+  assert.throws(() => sw.switchScript('p', win, '.claude-2', 'check', null, 'codex'), /Codex folder/);
+  assert.throws(() => sw.switchScript('p', win, '.codex', 'check', null, 'gemini'), /unknown agent kind/);
+  assert.strictEqual((await run('check')).reason, 'nocodexlogin', 'a Codex folder without a login refuses');
+  fs.writeFileSync(H('.codex-2', 'auth.json'), '{}');
+  assert.strictEqual((await run('check')).ok, true);
+  assert.deepStrictEqual([read('launched.log').length, read('imported.log').length], [1, 0], 'a check touches nothing');
+
+  // The import fails: Claude starts again on its own account with its conversation, nothing typed for Codex.
+  fs.writeFileSync(H('codex-fail'), '');
+  const failed = await run('switch');
+  fs.rmSync(H('codex-fail'));
+  assert.strictEqual(failed.reason, 'codexkept', JSON.stringify(failed));
+  assert.match(failed.message, /Codex로 대화를 가져오지 못해/);
+  await until(() => read('launched.log').length === 2);
+  assert.deepStrictEqual(read('launched.log')[1].args, ['--dangerously-skip-permissions', '--resume', 'sess-1']);
+  assert.strictEqual(read('codex.log').length, 0);
+  await pause(400);
+
+  // Handed over: Claude ends (its last line is in what Codex imports), Codex resumes the imported thread here.
+  const done = await run('switch');
+  assert.deepStrictEqual([done.ok, done.started], [true, true], JSON.stringify(done));
+  const [imp] = read('imported.log').slice(-1);
+  assert.deepStrictEqual([imp.codex, imp.inHome, imp.home === home], [H('.codex-2'), true, false], 'imported into the card\'s folder from an isolated HOME');
+  assert.match(imp.text, /\{"exit":"\.claude"\}\n$/, 'with Claude\'s own last line');
+  await until(() => read('codex.log').length === 1);
+  assert.deepStrictEqual(read('codex.log')[0], { codex: H('.codex-2'),
+    args: ['resume', '--dangerously-bypass-approvals-and-sandbox', '--cd', home, '01a27274-428f-71a3-a881-42786d57864a'] });
+  assert.strictEqual(done.line, `CODEX_HOME="$HOME/.codex-2" ${H('bin', 'codex')} resume --dangerously-bypass-approvals-and-sandbox --cd ${home} 01a27274-428f-71a3-a881-42786d57864a`, 'the codex binary found, by its path');
+  assert.strictEqual(fs.readFileSync(proj('sess-1.jsonl'), 'utf8'), '{"n":1}\n{"exit":".claude"}\n{"exit":".claude"}\n', 'the Claude transcript stays');
+  await keys('C-c');
+  await pause(500);
+
+  // A Claude at work: refused with force set; forced, it is stopped and Codex gets the go-on prompt. ~/.codex: unset.
+  fs.mkdirSync(H('.codex'));
+  fs.writeFileSync(H('.codex', 'auth.json'), '{}');
+  await startClaude(3);
+  const rec = fs.readdirSync(H('.claude', 'sessions')).map((f) => H('.claude', 'sessions', f)).sort((x, y) => fs.statSync(y).mtimeMs - fs.statSync(x).mtimeMs)[0];
+  fs.writeFileSync(rec, JSON.stringify({ ...JSON.parse(fs.readFileSync(rec, 'utf8')), status: 'busy' }));
+  const busy = await run('switch', '.codex');
+  assert.deepStrictEqual([busy.reason, busy.force], ['busy', true]);
+  const forced = await run('force', '.codex');
+  assert.deepStrictEqual([forced.ok, forced.started], [true, true], JSON.stringify(forced));
+  await until(() => read('codex.log').length === 2);
+  const last = read('codex.log')[1];
+  assert.strictEqual(last.codex, '', 'CODEX_HOME unset for ~/.codex');
+  assert.strictEqual(last.args[last.args.length - 1], sw.CODEX_CONTINUE_TEXT);
+  assert.match(forced.line, /^env -u CODEX_HOME \S+\/bin\/codex resume /);
+  await keys('C-c');
+  await pause(500);
+
+  // Codex ends at once (here it exits on its own): Claude is started again on its own account.
+  fs.writeFileSync(H('stub', 'codex.py'), FAKE_CODEX.replace('time.sleep(60)', 'time.sleep(0.5)'));
+  await startClaude(4);
+  const quick = await run('switch', '.codex');
+  assert.strictEqual(quick.reason, 'codexexit', JSON.stringify(quick));
+  await until(() => read('launched.log').length === 5);
+  assert.deepStrictEqual(read('launched.log')[4].args, ['--dangerously-skip-permissions', '--resume', 'sess-1']);
 });

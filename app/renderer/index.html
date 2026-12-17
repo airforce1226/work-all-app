@@ -8,6 +8,7 @@
 <link rel="stylesheet" href="../node_modules/@xterm/xterm/css/xterm.css">
 <link rel="stylesheet" href="../node_modules/@highlightjs/cdn-assets/styles/github-dark.min.css">
 <link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="report.css">
 </head>
 <body>
 <aside id="side">
@@ -59,7 +60,15 @@
   <h2 id="tools-head" class="with-tools"><span>도구</span><span id="tools-temp"></span><span class="tools-head-btns"><button id="tools-edit" title="도구 표시 설정: 목록에 보일 항목을 고릅니다">⚙</button><button id="right-toggle"></button></span></h2>
   <ul id="tools"></ul>
   <h2 id="usage-head" class="with-tools"><span>사용량</span><span class="usage-tools"><button id="usage-add" title="계정 추가">+</button><button id="usage-refresh" title="새로 읽기"><span>↻</span></button></span></h2>
-  <div id="usage"><div class="muted">불러오는 중입니다</div></div>
+  <div id="usage">
+    <section id="usage-ai-flow" aria-labelledby="usage-ai-flow-name" hidden>
+      <h3 id="usage-ai-flow-title"><span id="usage-ai-flow-name">AI Flow Code Agent</span></h3>
+      <div id="usage-ai-flow-link" hidden></div>
+      <div id="usage-ai-flow-cost" class="flow-monthly-cost" hidden></div>
+      <div id="usage-ai-flow-cards"></div>
+    </section>
+    <div id="usage-accounts"><div class="muted">불러오는 중입니다</div></div>
+  </div>
   <div id="netinfo" title="이 PC의 IP와 연결된 네트워크"></div>
 </aside>
 <div id="drop" hidden><div>놓으면 서버로 보냅니다<small>이미지 → ~/screenshots · 그 밖의 파일과 폴더 → ~/inbox<br>터미널 위에 놓으면 서버 경로를 입력줄에 넣습니다</small></div></div>
@@ -72,6 +81,7 @@
 <script src="theme.js"></script>
 <script src="layout.js"></script>
 <script src="celltabs.js"></script>
+<script src="promptbox.js"></script>
 <script src="attention.js"></script>
 <script src="common.js"></script>
 <script src="ime.js"></script>
@@ -79,12 +89,17 @@
 <script src="links.js"></script>
 <script src="docs.js"></script>
 <script src="agentchat.js"></script>
+<script src="skill-marketplace.js"></script>
 <script src="memguard.js"></script>
 <script src="assistant.js"></script>
 <script src="awake.js"></script>
+<script src="titlebar.js"></script>
 <script src="../node_modules/qrcode-generator/dist/qrcode.js"></script>
 <script src="phone.js"></script>
 <script src="ophosts.js"></script>
+<script src="settingsfind.js"></script>
+<script src="report.js"></script>
+<script src="costfly.js"></script>
 <script src="renderer.js"></script>
 </body>
 </html>

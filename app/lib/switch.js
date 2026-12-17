@@ -11,6 +11,10 @@
 'use strict';
 const remote = require('./remote');
 const { PROC_PY } = require('./agents'); // proc_env, stat, is_claude
+const CONTINUE_TEXT = '계정을 바꿔 다시 시작했습니다. 하던 작업을 이어서 진행하세요.';
+// The first prompt of a Codex that took over a Claude stopped at work (force).
+const CODEX_CONTINUE_TEXT = 'Claude Code에서 넘겨받은 대화입니다. 하던 작업을 이어서 진행하세요. 수정하기 전에 지금 작업 폴더의 상태와 바뀐 내용을 먼저 확인하세요.';
+const CODEX_COMMAND = ['codex', '--dangerously-bypass-approvals-and-sandbox']; // as remote.AGENT_COMMANDS.codex
 
 // Pane helpers shared with lib/assistact.js: Claude's input box on a captured screen, tmux, the claude of a pane, wait.
 const PANE_PY = String.raw`
@@ -107,7 +111,92 @@ SHELLS_OK = {'bash', 'sh', 'zsh', 'dash', 'fish', 'ksh'}
 # Reasons a forced switch passes over (work it stops); every other reason still refuses.
 SOFT = ('busy', 'dialog', 'agents', 'shells', 'background')
 WORKING = ('busy', 'waiting')  # record statuses of a Claude in a turn or at a permission prompt
-CONTINUE = '계정을 바꿔 다시 시작했습니다. 하던 작업을 이어서 진행하세요.'
+CONTINUE = ${JSON.stringify(CONTINUE_TEXT)}
+CODEX_CONTINUE = ${JSON.stringify(CODEX_CONTINUE_TEXT)}
+CODEX_COMMAND = ${JSON.stringify(CODEX_COMMAND)}
+UUID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', re.I)
+
+
+# Claude -> Codex (a Codex card clicked on a Claude window): the conversation is imported into the card's Codex
+# folder by codex app-server (externalAgentConfig/import, as server/codex_fallback.py does) from a copy under an
+# isolated HOME, so the importer sees only this transcript, and Codex resumes the imported thread in the pane.
+def codex_bin():
+    path = os.pathsep.join([os.path.join(HOME, '.local', 'bin'), os.path.join(HOME, '.local', 'share', 'node', 'bin'),
+                            os.environ.get('PATH', '')])
+    return shutil.which('codex', path=path), path
+
+
+def codex_logged_in(codex, env):
+    try:
+        return subprocess.run([codex, 'login', 'status'], env=env, cwd=HOME, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def codex_import(codex, env, src, cwd):
+    """The imported thread's id; raises when Codex did not import the conversation within 30 s."""
+    import select, tempfile
+    with tempfile.TemporaryDirectory(prefix='wa-codex-import-') as home:
+        path = os.path.join(home, '.claude', 'projects', os.path.basename(os.path.dirname(src)), os.path.basename(src))
+        os.makedirs(os.path.dirname(path))
+        shutil.copyfile(src, path)
+        items = [{'cwd': None, 'itemType': 'SESSIONS', 'description': 'Import Claude Code conversation',
+                  'details': {'sessions': [{'path': path, 'cwd': cwd, 'title': None}]}}]
+        messages = [
+            {'id': 0, 'method': 'initialize', 'params': {'clientInfo': {'name': 'work-all', 'version': '1'},
+                                                         'capabilities': {'experimentalApi': True}}},
+            {'method': 'initialized'},
+            {'id': 1, 'method': 'externalAgentConfig/import', 'params': {'source': 'claude-code', 'migrationItems': items}},
+        ]
+        proc = subprocess.Popen([codex, 'app-server'], env=dict(env, HOME=home), cwd=cwd, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        try:
+            proc.stdin.write(''.join(json.dumps(m) + '\n' for m in messages).encode())
+            proc.stdin.flush()
+            deadline, buf, import_id = time.time() + 30, b'', None
+            while time.time() < deadline:
+                if not select.select([proc.stdout], [], [], max(0, deadline - time.time()))[0]:
+                    break
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                if not chunk:
+                    break
+                buf += chunk
+                while b'\n' in buf:
+                    raw, buf = buf.split(b'\n', 1)
+                    try:
+                        msg = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if not isinstance(msg, dict):
+                        continue
+                    if 'error' in msg and msg.get('id') in (0, 1):
+                        raise RuntimeError('import refused')
+                    if msg.get('id') == 1:
+                        import_id = (msg.get('result') or {}).get('importId')
+                    params = msg.get('params') if isinstance(msg.get('params'), dict) else {}
+                    if import_id and msg.get('method') == 'externalAgentConfig/import/completed' and params.get('importId') == import_id:
+                        for group in params.get('itemTypeResults') or []:
+                            for item in (group or {}).get('successes') or []:
+                                thread = (item or {}).get('target')
+                                if (item or {}).get('source') == path and isinstance(thread, str) and UUID.fullmatch(thread):
+                                    return thread
+                        raise RuntimeError('not imported')
+            raise RuntimeError('import timed out')
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+
+
+def codex_prefix(folder_path):
+    """As env_for, for CODEX_HOME: unset for ~/.codex."""
+    real = os.path.realpath(folder_path)
+    if real == os.path.realpath(os.path.join(HOME, '.codex')):
+        return 'env -u CODEX_HOME '
+    if os.path.dirname(real) == os.path.realpath(HOME):
+        return 'CODEX_HOME="$HOME/%s" ' % os.path.basename(real)
+    return 'CODEX_HOME=%s ' % quote(folder_path)
 
 
 def screen_blocker(text):
@@ -262,7 +351,8 @@ def say(*parts):
     sys.stdout.flush()
 
 
-def main(target, folder, mode):
+def main(target, folder, mode, kind='claude'):
+    codex = kind == 'codex'
     code, out = tmux('display', '-p', '-t', target, '#{pane_id}\t#{pane_pid}\t#{pane_current_command}\t#{pane_in_mode}')
     if code or out.count('\t') != 3:
         return say('err', 'nopane')
@@ -273,10 +363,12 @@ def main(target, folder, mode):
     if not pid:
         return say('err', why)
     cur = proc_env(pid, 'CLAUDE_CONFIG_DIR') or os.path.join(HOME, '.claude')
-    dst = os.path.join(HOME, folder) if folder else os.path.join(HOME, '.claude')
+    if is_ai_flow_config(cur, 'claude', HOME):
+        return say('err', 'ai_flow')
+    dst = os.path.join(HOME, folder) if folder else os.path.join(HOME, '.codex' if codex else '.claude')
     real = os.path.realpath(cur)
     say('current', os.path.basename(real) if os.path.dirname(real) == os.path.realpath(HOME) else '')
-    if real == os.path.realpath(dst):
+    if not codex and real == os.path.realpath(dst):
         return say('err', 'same')
     record = os.path.join(cur, 'sessions', '%d.json' % pid)
 
@@ -331,7 +423,12 @@ def main(target, folder, mode):
 
     why, soft, i = blocker()
     force = mode == 'force'
-    if not why and not os.path.isfile(os.path.join(dst, '.credentials.json')):
+    codex_exe = codex_env = None
+    if codex and not why:
+        codex_exe, path = codex_bin()
+        codex_env = dict(os.environ, CODEX_HOME=dst, PATH=path)
+        why = 'nocodex' if not codex_exe else None if codex_logged_in(codex_exe, codex_env) else 'nocodexlogin'
+    if not codex and not why and not os.path.isfile(os.path.join(dst, '.credentials.json')):
         why = 'nologin'
     sid = i['sessionId'] if i else ''
     src = find_transcript(cur, sid) if not why else None
@@ -348,8 +445,8 @@ def main(target, folder, mode):
         if why != 'notranscript':
             return say('err', why)
         why = None
-    target_copy = os.path.join(dst, 'projects', os.path.basename(os.path.dirname(src)), sid + '.jsonl') if src else None
-    if not why and not fresh:
+    target_copy = os.path.join(dst, 'projects', os.path.basename(os.path.dirname(src)), sid + '.jsonl') if src and not codex else None
+    if not why and not fresh and not codex:
         why = copy_blocker(src, target_copy)
     if why:
         return say('err', why)
@@ -373,6 +470,10 @@ def main(target, folder, mode):
     args = resume_args(argv, None if fresh else sid)
     back = command_line(env_for(cur), args)  # the same account again, should the copy fail
     line = command_line(env_for(dst), args)
+    try:
+        cwd = os.readlink('/proc/%d/cwd' % pid)
+    except OSError:
+        cwd = (i or {}).get('cwd') or HOME
 
     # /exit typed, then read back before Enter: only an idle Claude whose input line is exactly that goes.
     # A slow redraw gets a few looks (about 1.5 s) before it counts as not shown.
@@ -403,11 +504,19 @@ def main(target, folder, mode):
     # Claude wrote its last lines on the way out: the copy is made now, still under the prefix rule.
     # Any failure here still ends in the relaunch below (on the original account): nothing is lost.
     try:
-        copy_error = None if fresh else copy_blocker(src, target_copy)
-        if not fresh and not copy_error:
-            copy_session(src, dst, cur, sid)
+        if codex:
+            copy_error = None
+            thread = None if fresh else codex_import(codex_exe, codex_env, src, cwd)
+            # The binary found (as for the login check and the import): the pane's shell may not have it on PATH.
+            run_args = ([codex_exe, 'resume'] + CODEX_COMMAND[1:] + ['--cd', cwd, thread] + ([CODEX_CONTINUE] if stopping else [])
+                        if thread else [codex_exe] + CODEX_COMMAND[1:] + ['--cd', cwd])
+            line = command_line(codex_prefix(dst), run_args)
+        else:
+            copy_error = None if fresh else copy_blocker(src, target_copy)
+            if not fresh and not copy_error:
+                copy_session(src, dst, cur, sid)
     except Exception as e:
-        copy_error = 'copyfailed: %s: %s' % (type(e).__name__, e)
+        copy_error = '%s: %s: %s' % ('importfailed' if codex else 'copyfailed', type(e).__name__, e)
     shell_back = wait(lambda: tmux('display', '-p', '-t', pane, '#{pane_current_command}')[1].strip() in SHELLS_OK, 8)
     run = line if not copy_error else back
     if not shell_back:
@@ -416,9 +525,18 @@ def main(target, folder, mode):
     tmux('send-keys', '-t', pane, '-l', run)
     tmux('send-keys', '-t', pane, 'Enter')
     say('typed', run)
+    if codex and not copy_error:  # the codex launcher may show as node: anything but the shell has started
+        at_shell = lambda: tmux('display', '-p', '-t', pane, '#{pane_current_command}')[1].strip() in SHELLS_OK
+        started = wait(lambda: not at_shell(), 12)
+        time.sleep(2)
+        if started and at_shell():  # Codex ended right away (a bad thread or setting): Claude comes back as it was
+            tmux('send-keys', '-t', pane, '-l', back)
+            tmux('send-keys', '-t', pane, 'Enter')
+            return say('err', 'codexexit')
+        return say('ok', 'started' if started else 'timeout')
     started = wait(lambda: tmux('display', '-p', '-t', pane, '#{pane_current_command}')[1].strip() == 'claude', 12)
     if copy_error:
-        return say('err', 'kept', copy_error)
+        return say('err', 'codexkept' if codex else 'kept', copy_error)
     if stopping and started:
         try:
             said = nudge(dst, int(shell), pane)
@@ -464,7 +582,7 @@ def nudge(folder, shell, pane):
 
 if __name__ == '__main__':
     try:
-        main(sys.argv[1], sys.argv[2], sys.argv[3])
+        main(sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] if len(sys.argv) > 4 else 'claude')
     except Exception as e:
         say('err', 'failed', type(e).__name__ + ': ' + str(e))
 `;
@@ -475,22 +593,27 @@ if __name__ == '__main__':
 // does it also when Claude is at work (a refusal with force set), stopping it first and telling it to go on
 // afterwards. Prints WA_SWITCH<TAB>... lines (parse). Always exits 0: the reasons are in the output.
 // pane: one pane of that window by its id ('%12', the phone's choice among the window's Claudes; the caller checks it
-// is one), else the window's active pane.
-function switchScript(session, window, folder, mode, pane = null) {
+// is one), else the window's active pane. kind 'codex': folder is a Codex folder ('.codex', '.codex-2') and the
+// conversation moves to Codex instead (imported, then resumed there; force sends CODEX_CONTINUE as its first prompt).
+function switchScript(session, window, folder, mode, pane = null, kind = 'claude') {
   let target = remote.checkTarget(session, window);
   if (pane != null) {
     if (!/^%\d+$/.test(String(pane))) throw new Error('pane must be a tmux pane id');
     target = String(pane);
   }
-  if (folder && (!remote.isConfigDir(folder) || folder === remote.DEFAULT_DIRS.claude)) throw new Error('config folder is not a folder name under the home');
+  if (kind === 'codex') {
+    if (!/^\.codex(-[A-Za-z0-9._-]{1,40})?$/.test(folder || '')) throw new Error('config folder is not a Codex folder under the home');
+  } else if (kind !== 'claude') throw new Error('unknown agent kind');
+  else if (folder && (!remote.isConfigDir(folder) || folder === remote.DEFAULT_DIRS.claude)) throw new Error('config folder is not a folder name under the home');
   if (!['check', 'switch', 'fresh', 'force'].includes(mode)) throw new Error('unknown mode');
   return `(command -v python3 >/dev/null 2>&1 || { printf 'WA_SWITCH\\terr\\tnopython\\n'; exit 0; }\n` +
-    `python3 - '${target}' '${folder || ''}' '${mode}' <<'WA_PY'\n${PY}\nWA_PY\nexit 0)\n`;
+    `python3 - '${target}' '${folder || ''}' '${mode}' '${kind}' <<'WA_PY'\n${PY}\nWA_PY\nexit 0)\n`;
 }
 
 const REASONS = {
   nopane: '그 창을 찾지 못했습니다.',
   noclaude: '이 창에서 Claude가 실행 중이 아닙니다.',
+  ai_flow: 'AI Flow Code Agent는 구독 계정으로 전환할 수 없습니다.',
   same: '이 창은 이미 그 계정으로 실행 중입니다.',
   nosession: 'Claude의 세션 기록(sessions/<pid>.json)이 없어 바꾸지 않았습니다.',
   busy: 'Claude가 작업 중입니다. 응답이 끝난 뒤 다시 하세요.',
@@ -514,6 +637,10 @@ const REASONS = {
   noshell: 'Claude는 끝났지만 셸 프롬프트가 돌아오지 않았습니다.',
   nopython: '서버에 python3가 없습니다.',
   failed: '바꾸는 중 오류가 났습니다.',
+  nocodex: '작업 서버에서 Codex를 찾지 못했습니다. Codex를 먼저 설치하세요.',
+  nocodexlogin: '이 Codex 계정은 로그인되어 있지 않습니다. 사용량 카드를 오른쪽 클릭해 먼저 로그인하세요.',
+  codexkept: 'Codex로 대화를 가져오지 못해 Claude를 원래 계정으로 다시 시작했습니다.',
+  codexexit: 'Codex가 시작하자마자 끝나 Claude를 원래 계정으로 다시 시작했습니다. 창에 남은 Codex 오류를 확인하세요.',
 };
 
 const NUDGE = {
@@ -543,11 +670,11 @@ function parse(out) {
         res.message += ' 직접 입력하세요: ' + f[3];
         if (f[4]) res.message += ` (대화 사본을 만들지 못해 원래 계정 명령입니다: ${f[4]})`;
       }
-      if ((res.reason === 'failed' || res.reason === 'kept') && f[3]) res.message += ' (' + (f[3] === 'diverged' ? '대상 계정에 더 긴 대화 사본이 생김' : f[3]) + ')';
+      if ((res.reason === 'failed' || res.reason === 'kept' || res.reason === 'codexkept') && f[3]) res.message += ' (' + (f[3] === 'diverged' ? '대상 계정에 더 긴 대화 사본이 생김' : f[3]) + ')';
     }
   }
   if (!res.ok && !res.reason) { res.reason = 'failed'; res.message = REASONS.failed; }
   return res;
 }
 
-module.exports = { PY, PANE_PY, switchScript, parse, REASONS };
+module.exports = { PY, PANE_PY, switchScript, parse, REASONS, CODEX_CONTINUE_TEXT };

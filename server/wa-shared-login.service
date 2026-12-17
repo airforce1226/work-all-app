@@ -1,0 +1,35 @@
+[Unit]
+Description=Work-All shared Claude and Codex logins (puts them into every work account)
+After=local-fs.target remote-fs.target nss-user-lookup.target network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/wa-shared-login sync
+StateDirectory=wa-shared-login
+StateDirectoryMode=0700
+UMask=0077
+Nice=10
+TimeoutStartSec=10min
+# A Codex refresh holds off SIGTERM until its answer is saved (at most a minute, plus a DNS lookup the resolver
+# gives up on): a stop waits well beyond that before SIGKILL, so a new refresh token is never lost on the way.
+TimeoutStopSec=3min
+# 3: only the shared Codex logins had trouble (the journal says what); the Claude logins were handed out.
+SuccessExitStatus=3
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+# The shared Codex logins are refreshed at auth.openai.com (HTTPS) by the root parent; the children never connect.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+LimitCORE=0

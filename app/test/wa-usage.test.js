@@ -871,7 +871,7 @@ test('--extra-home: a container home inside the account\'s home counts for it; o
 
 test('the server Python scripts parse as Python 3.9 (RHEL 9)', () => {
   const dir = path.join(__dirname, '..', '..', 'server');
-  for (const f of ['wa-usage', 'wa-audit', 'statusline.py', 'toast-log.py']) {
+  for (const f of ['wa-usage', 'wa-audit', 'wa-shared-login', 'statusline.py', 'toast-log.py', 'codex_fallback.py']) {
     const r = spawnSync('python3', ['-I', '-c', 'import ast, sys; ast.parse(open(sys.argv[1], encoding="utf-8").read(), feature_version=(3, 9))',
       path.join(dir, f)], { encoding: 'utf8' });
     assert.strictEqual(r.status, 0, `${f}: ${r.stderr}`);

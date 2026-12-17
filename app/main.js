@@ -19,6 +19,27 @@ let loadedCfg = null; // the whole config.json the profile came from
 let setupMode = false;
 let setupPty = null;
 let last = { tree: null, status: null }; // replayed to the page, which may subscribe after the first poll
+// Context warnings (lib/hub.js 'context-warning') wait here until the page subscribes: the first agent read may end
+// before it does. A reload makes the page subscribe again.
+let contextWarningReady = false;
+// The conversations already warned, per server account, kept in userData so an app start does not warn again for a
+// conversation that stayed above the line: { "<user@host>": [[pane, sessionId], ...] }.
+const warnedFile = () => path.join(app.getPath('userData'), 'context-warnings.json');
+function warnedContexts(profile) {
+  const all = readJsonFile(warnedFile()) || {};
+  const list = all[require('./lib/remote').accountOf(profile)];
+  return new Map((Array.isArray(list) ? list : []).filter((x) => Array.isArray(x) && x.length === 2
+    && /^%\d+$/.test(String(x[0])) && typeof x[1] === 'string').slice(0, 500));
+}
+function saveWarnedContexts(profile, map) {
+  try {
+    const all = readJsonFile(warnedFile()) || {};
+    all[require('./lib/remote').accountOf(profile)] = [...map].slice(0, 500);
+    fs.writeFileSync(warnedFile() + '.tmp', JSON.stringify(all));
+    fs.renameSync(warnedFile() + '.tmp', warnedFile());
+  } catch (err) { log(`context warnings not saved: ${err.message}`); }
+}
+const pendingContextWarnings = [];
 const toasts = new Set(); // a Notification that is garbage-collected loses its click handler
 // 알림 기록: the latest notices of this account, oldest first: agents that ended a turn or ask (notify.log, also
 // while watched) and MR pipelines that ended (lib/mrwatch.js). Kept in this process, so a page reload keeps them.
@@ -37,25 +58,50 @@ const build = versions.readBuild(__dirname); // this app's build; 0 in a dev che
 // The app inside the package (resources\app); this file may run from an installed build instead.
 const bundledDir = app.isPackaged ? path.join(process.resourcesPath, 'app') : __dirname;
 const installed = path.resolve(__dirname) !== path.resolve(bundledDir);
-// The build's edition (lib/edition.js, app/site/edition.json): an internal build knows its work server and
-// offers 관리자에게 계정 요청 through the account-less gate on the first run; without the file, external.
+// The build's edition (lib/edition.js, app/site/edition.json): an internal build knows the company SSO and
+// site, never the work server; without the file, external.
 let editionCache = null;
 const edition = () => editionCache || (editionCache = require('./lib/edition').load(path.join(__dirname, 'site', 'edition.json'),
   (err) => log(`edition.json ignored: ${err.message}`)));
-require('./lib/edition').setAclErrorLog((err) => log(`gate key permissions: ${err.message}`));
+// The work server's address and host keys this PC was given after an SSO login (lib/siteserver.js,
+// userData/site-server.json), or null. Kept once read; whatever saves a new one sets siteServerCache = null.
+let siteServerCache = null;
+const siteServer = () => siteServerCache || (siteServerCache = loadSiteServer());
+// A PC that ran an internal build from before 2026-12-15 and never logged in with SSO since has no
+// site-server.json: it is made once from that build's pinned host keys for the saved profile's server
+// (fromGateHosts). Not after any SSO verdict: a PC sent to local mode keeps no work server.
+function loadSiteServer() {
+  const ss = require('./lib/siteserver');
+  const dir = app.getPath('userData');
+  const s = ss.load(dir);
+  if (s || edition().edition !== 'internal' || ss.loadRoute(dir)) return s;
+  const r = ss.fromGateHosts(dir, [hub && hub.profile, ...((loadedCfg && loadedCfg.profiles) || [])]);
+  if (!r) return null;
+  try { ss.save(dir, r); log(`site server restored from the earlier build's host keys (${r.host}:${r.port})`); } catch (err) { log(`site server not restored: ${err.message}`); }
+  return r;
+}
+// The last SSO verdict of this PC (userData/site-route.json): 'local', 'server' or '' before any SSO login.
+const siteRoute = () => require('./lib/siteserver').loadRoute(app.getPath('userData'));
+const NO_SITE_SERVER = '작업 서버 정보가 없습니다. 설정 > 서버 접속에서 처음 설정으로 돌아가기를 누르고 회사 계정(SSO)으로 다시 로그인하세요';
 
 // 처음 화면 시험 (--first-run-test, started from 설정 > 계정 관리): a second window that starts as a new PC
 // would, without touching this PC's own settings: its userData (config, passwords, requests) and its home (the
 // SSH key and known_hosts it makes) are a temp folder emptied at each start; it never updates or restarts.
 // Set before the single-instance lock, which is per userData, so it runs beside the normal window.
 const firstRunTest = process.argv.includes('--first-run-test');
+// The PC's own folders, read before the test below swaps them: 내 PC에서 쓰기 in the test sets up the real work-all
+// distro, so its disk (--location) and .wslconfig (which WSL reads from the real profile) stay out of the test folder,
+// which is emptied at each start.
+const realLocalAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+const realHomeDir = os.homedir();
 if (firstRunTest) {
   // Not under %TEMP%: its files may carry other accounts' permissions (seen on a domain PC), and Windows ssh then
   // refuses the key files there as "UNPROTECTED PRIVATE KEY FILE". %LOCALAPPDATA% is the user's own, as userData is.
   const base = process.platform === 'win32' && process.env.LOCALAPPDATA ? process.env.LOCALAPPDATA : app.getPath('temp');
-  const dir = path.join(base, 'work-all-first-run-test');
-  fs.rmSync(dir, { recursive: true, force: true });
-  if (base !== app.getPath('temp')) fs.rmSync(path.join(app.getPath('temp'), 'work-all-first-run-test'), { recursive: true, force: true }); // older builds' place
+  // Emptied at each start; a file still locked (a test window still closing) gives a fresh folder beside it.
+  const { freshTestDir, tryRemove } = require('./lib/testdir');
+  const dir = freshTestDir(base, 'work-all-first-run-test');
+  if (base !== app.getPath('temp')) tryRemove(path.join(app.getPath('temp'), 'work-all-first-run-test')); // older builds' place
   const home = path.join(dir, 'home');
   // Windows expands the user's known folders (AppData, Desktop, Downloads …) from %USERPROFILE% and refuses
   // one that does not exist ("Failed to get 'appData' path"), so the test home gets them all first.
@@ -83,6 +129,12 @@ app.on('second-instance', () => { if (win) { if (win.isMinimized()) win.restore(
 function send(channel, ...args) {
   if (win && !win.isDestroyed()) win.webContents.send(channel, ...args);
 }
+
+ipcMain.on('wa:context-warning-ready', (e) => {
+  if (!win || e.sender !== win.webContents) return;
+  contextWarningReady = true;
+  for (const c of pendingContextWarnings.splice(0)) send('wa:context-warning', c);
+});
 
 // To every btop window.
 function sendBtop(channel, ...args) {
@@ -140,6 +192,7 @@ ipcMain.handle('wa:set-language', (_e, pref) => {
   const v = require('./lib/lang').normPref(pref);
   if (!v) throw new Error('알 수 없는 언어입니다');
   fs.writeFileSync(langFile(), JSON.stringify({ lang: v }));
+  accountSaved();
   const lang = require('./lib/lang').resolve(v, systemLanguages());
   return { pref: v, lang, changed: lang !== language().lang };
 });
@@ -173,6 +226,7 @@ function startHub() {
   loadError = null;
   setupMode = false;
   last = { tree: null, status: null };
+  pendingContextWarnings.length = 0;
   deployAccess.docker = null; // asked again on the new hub's first good poll
   forgetDeployConnection(); // the GitLab connection was the previous account's (savedDeploy is per account)
   mrConnectTried = null; // 내 MR may connect with the saved token again (mrStart)
@@ -185,12 +239,23 @@ function startHub() {
     const loaded = loadProfile(process.argv, ownConfigPath());
     configFile = loaded.file;
     loadedCfg = loaded.cfg;
+    // 서버 모니터링 off once (lib/config.js monitorOffOnce); only the app's own file is written, never the launcher's.
+    if (require('./lib/config').monitorOffOnce(loadedCfg) && path.resolve(configFile) === path.resolve(ownConfigPath())) {
+      try {
+        require('./lib/config').saveOwn(ownConfigPath(), loadedCfg.profiles, loadedCfg.defaultProfile || loaded.profile.name,
+          { autoUpdate: loadedCfg.autoUpdate !== false, ui: loadedCfg.ui || {} });
+        log('settings: server monitoring turned off once');
+      } catch (err) { log(`settings: server monitoring off not saved: ${err.message}`); }
+    }
+    const server = userMode() === 'tmux' && startupServer(loaded.profile);
     hub = new Hub(loaded.profile, { sshPath: sshPath(), wslPath: wslPath(), autoCompact: ((loadedCfg && loadedCfg.ui) || {}).autoCompact,
-      server: userMode() === 'tmux' }); // throws on an invalid host/user/port
+      contextWarnings: warnedContexts(loaded.profile),
+      server: userMode() === 'tmux', ...(server ? { probeConnection: () => require('./lib/startup-vpn').reachable(server), connectTimeout: 3 } : {}) });
   } catch (err) {
     if (err instanceof SetupNeeded) setupMode = true;
     else loadError = err.message;
     agentChatKeepRuns();
+    phoneHubChanged();
     return;
   }
   agentChatKeepRuns(); // a save of the same account keeps its 대화형 runs
@@ -205,7 +270,10 @@ function startHub() {
   hub.on('status', (s) => {
     last.status = s;
     send('wa:status', s);
+    if (s.ok && hub === h) stageStartupUpdate();
     if (s.ok) probeDocker(hub);
+    // 계정 데이터, then 모니터's server list from it: once per connection (and every 30 s, startAccountPoll).
+    if (s.ok && hub === h && btopSynced !== h) { btopSynced = h; syncAccount(h); startAccountPoll(h); }
     if (s.ok && assist.first !== hub) { assist.first = hub; setTimeout(runAssistant, 3000); } // 비서: the first read, once per connection
     if (s.ok && isLocalHub(h) && hub === h) localRebootstrap(h).catch((err) => log(`local bootstrap: ${err.message}`));
     if (!s.ok && s.error === 'nokey') repairKey(hub.profile); // the next poll connects with the key
@@ -216,7 +284,7 @@ function startHub() {
   hub.on('log', log);
   if (deployKey() !== alertsKey) { alerts.length = 0; alertsKey = deployKey(); } // 알림 기록 is per account
   hub.on('notify', (e) => {
-    addAlert({ kind: 'agent', app: e.app, session: e.session, window: e.window, event: e.event, body: String(e.body || '').slice(0, 200) });
+    addAlert({ kind: 'agent', app: e.app, session: e.session, window: e.window, pane: e.pane, event: e.event, body: String(e.body || '').slice(0, 200) });
     if (e.watching || (hub.profile.notify && hub.profile.notify.enabled === false) || !Notification.isSupported()) return;
     const where = e.window == null ? e.session : `${e.session} #${e.window}`;
     const n = toast({ title: `${e.app} · ${where}`, body: e.body }, true);
@@ -227,9 +295,15 @@ function startHub() {
       if (!win) return;
       if (win.isMinimized()) win.restore();
       win.focus();
-      send('wa:goto', e.session, e.window);
+      if (hub === h) send('wa:goto', e.session, e.window, e.pane, e.app);
     });
     n.show();
+  });
+  hub.on('context-warnings', (map) => saveWarnedContexts(h.profile, map));
+  hub.on('context-warning', (c) => {
+    log(`context warning ${c.session}:${c.window} pane ${c.pane} ${c.used} tokens`);
+    if (contextWarningReady) send('wa:context-warning', c);
+    else pendingContextWarnings.push(c);
   });
   // Automatic /compact (lib/compact.js): a flash in the page, a toast when the window is not in front.
   hub.on('compact', (c) => {
@@ -249,13 +323,14 @@ function startHub() {
       if (!win) return;
       if (win.isMinimized()) win.restore();
       win.focus();
-      send('wa:goto', c.session, c.window);
+      if (hub === h) send('wa:goto', c.session, c.window, c.pane, 'Claude');
     });
     n.show();
   });
   // The SSH-session user (ui.mode 'ssh') never touches the server's tmux: no window list, `work all`,
-  // notify watcher or auto compact. The hub still carries the profile for updates, files and chat.
+  // notify watcher or auto compact. The hub still carries the profile for updates and files.
   if (userMode() === 'tmux') hub.start(); else mrStart();
+  phoneHubChanged(); // the phone link was the previous connection's
 }
 
 const userMode = () => (((loadedCfg && loadedCfg.ui) || {}).mode === 'ssh' ? 'ssh' : 'tmux');
@@ -284,8 +359,9 @@ function splashSay(text) {
 
 // Where updates for `profile` in `mode` come from (lib/update.js channelOf): GitHub through Electron's net.fetch
 // (Chromium's network stack: the system proxy, redirects followed), or the work server over the profile's ssh.
+// relay: AI Flow's relay for the company site when it cannot be reached (outside the company network; updateRelay).
 function updateSource(profile, mode) {
-  return { channel: require('./lib/update').channelOf(profile, mode), fetch: (url, init) => net.fetch(url, init), sshPath: sshPath(), profile };
+  return { channel: require('./lib/update').channelOf(profile, mode), fetch: (url, init) => net.fetch(url, init), sshPath: sshPath(), profile, relay: updateRelay };
 }
 
 function runUpdate(profile, mode, onStep, extra = {}) {
@@ -303,9 +379,22 @@ function noteCheck(channel, r) {
   lastCheck = { at: new Date().toISOString(), channel, state: r.state, build: r.build, stage: r.stage, error: r.error };
 }
 
+const openMainFirst = () => platform.isWindows && edition().edition === 'internal';
+const startupServer = (profile) => openMainFirst() && !!siteServer() && require('./lib/startup-vpn').target({ edition: 'internal', server: siteServer() }, profile);
+
+let startupUpdateChecked = false;
+function stageStartupUpdate() {
+  if (!openMainFirst() || startupUpdateChecked || !hub || updating) return false;
+  if (userMode() === 'tmux' && startupServer(hub.profile) && !last.status?.ok) return false;
+  startupUpdateChecked = true;
+  updating = true;
+  maybeUpdate(true).catch((err) => log('startup update: ' + err.message)).finally(() => { updating = false; });
+  return true;
+}
+
 // Before anything else: a newer build on the server is downloaded, installed and started right away.
 // Returns true when the app is restarting. Any failure just starts the current build.
-async function maybeUpdate() {
+async function maybeUpdate(stageOnly = false) {
   // Dev checkouts never update; --bundled (after a bad build) must not reinstall and restart either.
   if (firstRunTest || process.argv.includes('--no-update') || process.argv.includes('--bundled') || !build.build) return false;
   let loaded;
@@ -315,8 +404,11 @@ async function maybeUpdate() {
   const channel = require('./lib/update').channelOf(loaded.profile, mode);
   const say = (step, n, total) => splashSay(step === 'check' ? '업데이트 확인 중입니다'
     : step === 'download' ? `업데이트 받는 중입니다 (${Math.round((n / (total || 1)) * 100)}%)` : '업데이트를 설치하는 중입니다');
-  // GitHub gets a short wait here: a blocked network must not hold the splash (the background check tries again).
-  const extra = channel === 'github' ? { manifestTimeoutMs: 8000 } : {};
+  // GitHub and the company site get a short wait here: a blocked network must not hold the splash (the background
+  // check tries again).
+  // A site that did not answer in that time is not followed by another 8 s on AI Flow's relay here (relayAfterTimeout):
+  // the background check a few seconds later tries the relay. A site that cannot be reached at all goes on to it.
+  const extra = channel !== 'server' ? { manifestTimeoutMs: 8000, relayAfterTimeout: false } : {};
   let r = await runUpdate(loaded.profile, mode, say, extra);
   // The work server refused the key: register it again with the stored password and check once more.
   if (channel === 'server' && r.state === 'failed' && /Permission denied/i.test(r.detail || '') && storedPassword(loaded.profile)) {
@@ -329,6 +421,13 @@ async function maybeUpdate() {
   // install it again.
   const next = versions.pick(bundledDir);
   if (versions.readBuild(next).build !== r.build) { log(`update: ${r.build} installed but not selected by boot`); return false; }
+  if (stageOnly) {
+    autoReady = r.build;
+    updateAvailable = r.build;
+    send('wa:update-available', r.build);
+    if (phone) phone.changed();
+    return false;
+  }
   splashSay('새 버전으로 다시 시작합니다');
   await new Promise((res) => setTimeout(res, 400)); // let the message paint
   app.relaunch();
@@ -348,19 +447,42 @@ function visibleBounds(b) {
   return visible ? b : null;
 }
 
+let mainFrameless = false; // the main window was made without the system frame (제목 표시줄 자동 숨김)
 function createWindow() {
   const b = savedBounds('mainBounds');
+  // 제목 표시줄 자동 숨김: no system frame, the page draws the bar (lib/titlebar.js, renderer/titlebar.js).
+  mainFrameless = require('./lib/titlebar').frameless(process.platform, readJsonFile(uiFile()));
   win = new BrowserWindow({
     ...(b ? { x: b.x, y: b.y, width: b.width, height: b.height } : { width: 1400, height: 900 }),
+    ...(mainFrameless ? { frame: false } : {}),
     backgroundColor: '#1e1e1e', show: false, icon: path.join(__dirname, 'assets', 'work-all.ico'),
     title: 'work-all', webPreferences: webPreferences(path.join(__dirname, 'preload.js')),
   });
+  win.on('maximize', () => send('wa:window-maximized', true)); // the bar's 최대화 / 이전 크기
+  win.on('unmaximize', () => send('wa:window-maximized', false));
+  if (mainFrameless) {
+    // A window that is not maximized has its resize edge along the top, where the page gets no mouse events, so the
+    // page's thin strip is hard to hit. Main watches the cursor too: resting a moment in the top 10 px of the focused
+    // window that is not maximized, or on its top edge, brings the bar down (renderer/titlebar.js).
+    let near = 0;
+    const tick = setInterval(() => {
+      if (win.isDestroyed()) { clearInterval(tick); return; }
+      // Maximized, the page's own strip at the very top works; the wider zone would cover the top tabs and buttons.
+      if (!win.isFocused() || win.isMinimized() || win.isMaximized()) { near = 0; return; }
+      if (!require('./lib/titlebar').nearTop(screen.getCursorScreenPoint(), win.getBounds(), 10)) { near = 0; return; }
+      if (++near === 2) send('wa:titlebar-reveal');
+    }, 100);
+    win.on('closed', () => clearInterval(tick));
+  }
   require('./lib/winplace').placeAgain(win, b); // a monitor with another scale: the size right (lib/winplace.js)
   // Opens where it was closed: normal bounds plus the maximized state.
   // The btop windows too: they close after this one, while the app quits, and are not written then.
   win.on('close', () => { try { saveUi({ mainBounds: { ...require('./lib/winplace').windowPlace(win), maximized: win.isMaximized() } }); saveBtopWindows(); } catch { /* closing */ } });
   Menu.setApplicationMenu(platform.menuTemplate ? Menu.buildFromTemplate(platform.menuTemplate) : null);
   if (firstRunTest) win.on('page-title-updated', (e, t) => { e.preventDefault(); win.setTitle(T(`${t} (처음 화면 시험)`)); });
+  win.webContents.on('did-start-navigation', (_e, _url, inPlace, mainFrame) => {
+    if (mainFrame && !inPlace) contextWarningReady = false; // a reload: hold them until the new page subscribes
+  });
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
   // The splash stays until the page says its first screen is there (wa:shown): the tmux windows or the
   // connection error, the saved sessions, the setup page. At most 20 s after the page is up, so a server
@@ -374,6 +496,7 @@ function createWindow() {
     if (splash) splash.destroy();
   };
   win.once('ready-to-show', () => {
+    if (openMainFirst()) { revealMain(); return; }
     splashSay(setupMode ? '처음 설정 화면을 여는 중입니다' : hub && userMode() === 'tmux' ? `서버에 연결하는 중입니다 (${require('./lib/remote').hostLabel(hub.profile)})` : '화면을 준비하는 중입니다');
     setTimeout(() => revealMain(), 20000);
   });
@@ -390,6 +513,8 @@ function createWindow() {
   // ssh any more: end them rather than leave logged-in shells nobody can see.
   win.webContents.on('did-start-loading', dropPageTerminals);
   win.webContents.on('render-process-gone', dropPageTerminals);
+  // Until the new page sends its order, a star from the phone would reach no one (phoneFavorite refuses it).
+  for (const ev of ['did-start-loading', 'render-process-gone']) win.webContents.on(ev, () => { phoneOrderLive = false; });
 }
 
 // btop in windows of their own. At start (when the btop tool is on) and from the sidebar: opens the first
@@ -487,12 +612,15 @@ const enabledTools = () => require('./lib/config').enabledTools(hub && hub.profi
 
 ipcMain.handle('wa:init', () => {
   const ed = edition();
+  const vpnAvailable = platform.isWindows && !!vpnSccli();
   const pub = require('./lib/edition').publicInfo(ed);
   if (setupMode) {
     const { keyPath } = require('./lib/setup');
-    // An internal build: the server is the build's (no address to type), and a pending account request.
-    const internal = ed.edition === 'internal' ? { server: { host: ed.server.host, port: ed.server.port }, request: accountRequestInfo() } : {};
-    return { setup: true, ...pub, defaults: { user: os.userInfo().username, keyFile: keyPath({ ssh: {} }), port: 22, ...internal } };
+    // An internal build: the server this PC was given after an SSO login, if any (no address to type).
+    const s = ed.edition === 'internal' ? siteServer() : null;
+    const internal = ed.edition === 'internal' ? { server: s ? { host: s.host, port: s.port } : null } : {};
+    // 회사 밖에서 시작 leads to 내 PC에서 쓰기, which is Windows only.
+    return { setup: true, ...pub, aiFlowReady: pub.aiFlowReady && platform.isWindows, vpnAvailable, defaults: { user: os.userInfo().username, keyFile: keyPath({ ssh: {} }), port: 22, ...internal } };
   }
   if (loadError) return { error: loadError };
   const p = hub.profile;
@@ -500,7 +628,10 @@ ipcMain.handle('wa:init', () => {
     profile: p.name, host: require('./lib/remote').isLocal(p) ? require('./lib/remote').hostLabel(p) : p.ssh.user ? `${p.ssh.user}@${p.ssh.host}` : p.ssh.host, configFile, build: build.build, ui: (loadedCfg && loadedCfg.ui) || {},
     folders: (() => { const f = require('./lib/files'); try { return f.folders(p); } catch { return { ...f.DEFAULTS, shared: f.SHARED_DEFAULT }; } })(),
     tools: enabledTools(), colors: p.colors || {}, tree: last.tree, status: last.status,
+    vpnAvailable, workServerVpn: vpnAvailable && !!startupServer(p),
     deployShown: deployShown(), edition: pub.edition, local: require('./lib/remote').isLocal(p),
+    questionRefineReady: questionRefineReady(),
+    aiConnect: require('./lib/localsetup').aiConnectDue({ edition: ed.edition, local: require('./lib/remote').isLocal(p), ui: readJsonFile(uiFile()) }),
   };
 });
 // The SSH-session user's PC must never run tmux on the server, whatever the page asks.
@@ -513,9 +644,69 @@ ipcMain.handle('wa:worktree', (_e, dir, term) => { tmuxOnly(); return hub.openWo
 // Pane splits for users who do not know tmux's keys (the button bar): the pane the cell's client shows.
 ipcMain.handle('wa:pane-info', (_e, term) => { tmuxOnly(); return hub.paneInfo(tmuxTerm(term)); });
 ipcMain.handle('wa:pane-layout', (_e, term) => { tmuxOnly(); return hub.paneLayout(tmuxTerm(term)); }); // renderer.js setupDragSelect
+ipcMain.handle('wa:pane-divider', (event, term, window, pane, axis, edge, at, topology) => {
+  fromMain(event);
+  tmuxOnly();
+  if (event.senderFrame !== win.webContents.mainFrame) throw new Error('invalid sender');
+  return hub.movePaneDivider(tmuxTerm(term), window, pane, axis, edge, at, topology);
+});
+ipcMain.handle('wa:pane-scroll', (event, term, window, pane, offset) => {
+  fromMain(event);
+  tmuxOnly();
+  return hub.scrollPane(tmuxTerm(term), window, pane, offset);
+});
 ipcMain.handle('wa:split-pane', (_e, term, dir) => { tmuxOnly(); return hub.splitPane(tmuxTerm(term), String(dir)); });
+ipcMain.handle('wa:apply-pane-layout', (event, term, window, layout) => {
+  fromMain(event);
+  tmuxOnly();
+  if (event.senderFrame !== win.webContents.mainFrame) throw new Error('invalid sender');
+  return hub.applyPaneLayout(tmuxTerm(term), window, layout);
+});
 ipcMain.handle('wa:pane-history', (_e, term) => { tmuxOnly(); return hub.paneHistory(tmuxTerm(term)); });
 ipcMain.handle('wa:select-pane', (_e, ses, window, pane) => { tmuxOnly(); return hub.selectPane(String(ses), Number(window), String(pane)); });
+ipcMain.handle('wa:agent-model-list', (event, term, pane, kind, effortOnly) => {
+  fromMain(event);
+  tmuxOnly();
+  if (event.senderFrame !== win.webContents.mainFrame) throw new Error('invalid sender');
+  return hub.agentModelList(tmuxTerm(term), String(pane), kind, effortOnly === true);
+});
+ipcMain.handle('wa:apply-agent-model', (event, term, token, model, level, changeModel) => {
+  fromMain(event);
+  tmuxOnly();
+  if (event.senderFrame !== win.webContents.mainFrame) throw new Error('invalid sender');
+  return hub.applyAgentModel(tmuxTerm(term), token, model, level, changeModel === true);
+});
+ipcMain.handle('wa:clear-input', (_e, term, pane, n) => { // renderer.js setupPromptSelect
+  tmuxOnly();
+  if (!/^%\d+$/.test(String(pane)) || !Number.isInteger(n) || n < 1 || n > require('./lib/remote').CLEAR_MAX) throw new Error('bad pane or key count');
+  return hub.clearInput(tmuxTerm(term), String(pane), n);
+});
+const questionRefineReady = () => !!hub && !isLocalHub() && edition().edition === 'internal';
+
+// Inference runs on a separate SSH command so it never holds up the hub's tmux control channel.
+async function runWorkServerModel(h, prompt, purpose) {
+  if (h !== hub) throw new Error('작업 서버 연결이 바뀌었습니다');
+  const model = require('./lib/summary-local');
+  const out = await runOn(serverOf('main'), model.runScript(prompt, purpose), (model.TIMEOUT_S + 30) * 1000);
+  if (h !== hub) throw new Error('작업 서버 연결이 바뀌었습니다');
+  return model.parseRun(out);
+}
+
+const refineQuestion = require('./lib/question-refine').createRefiner((draft) => runWorkServerModel(hub, draft, 'refine'));
+function questionRefineOnly(event) {
+  tmuxOnly();
+  if (!questionRefineReady() || !win || win.isDestroyed() || event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame) {
+    throw new Error('질문 다듬기는 사내 작업 서버 화면에서 사용할 수 있습니다.');
+  }
+}
+ipcMain.handle('wa:refine-question', (event, draft) => {
+  questionRefineOnly(event);
+  return refineQuestion(draft);
+});
+ipcMain.handle('wa:replace-input', (event, term, pane, n, text) => {
+  questionRefineOnly(event);
+  return hub.replaceInput(tmuxTerm(term), String(pane), n, text);
+});
 ipcMain.handle('wa:kill-pane', (_e, term, pane) => { tmuxOnly(); return hub.killPane(tmuxTerm(term), String(pane)); });
 // 이 AI 이름 바꾸기 (the sidebar's agent rows, the phone's 'pane-name'): an agent pane of that window, '' clears it.
 function paneName({ session, window, pane, name }) {
@@ -547,6 +738,9 @@ ipcMain.handle('wa:project-folder-for', (_e, label) => {
 });
 ipcMain.handle('wa:rename-window', (_e, session, id, name) => { tmuxOnly(); return hub.renameWindow(String(session), String(id), String(name || '')); });
 ipcMain.handle('wa:kill-window', (_e, session, id) => { tmuxOnly(); return hub.killWindow(String(session), String(id)); });
+// 210k 넘은 세션: /compact into that Claude, or end it (lib/hub.js compactPane, endClaude).
+ipcMain.handle('wa:compact-pane', (_e, session, window, pane) => { tmuxOnly(); return hub.compactPane(String(session), Number(window), String(pane)); });
+ipcMain.handle('wa:end-claude', (_e, session, window, pane) => { tmuxOnly(); return hub.endClaude(String(session), Number(window), String(pane)); });
 ipcMain.handle('wa:rename-session', (_e, key, to) => { tmuxOnly(); return hub.renameSession(String(key), String(to)); });
 ipcMain.handle('wa:open', (_e, id) => {
   if (String(id) !== 'local') tmuxOnly();
@@ -566,7 +760,7 @@ ipcMain.handle('wa:close-term', (_e, id) => {
 ipcMain.on('wa:shown', () => revealMain());
 ipcMain.handle('wa:ui', () => (loadedCfg && loadedCfg.ui) || {});
 // Ctrl+wheel on a terminal. Before a profile is set up there is nothing to keep it in.
-ipcMain.handle('wa:font-size', (_e, n) => saveConfigUi({ fontSize: Math.min(24, Math.max(10, Number(n) || 14)) }));
+ipcMain.handle('wa:font-size', (_e, n) => { saveConfigUi({ fontSize: Math.min(24, Math.max(10, Number(n) || 14)) }); accountSaved(); });
 // Merges keys into the config's ui and saves it. Before a profile is set up there is nothing to keep it in.
 // (saveUi, further down, is another store: ui.json's per-PC window places and folders.)
 function saveConfigUi(patch) {
@@ -759,10 +953,12 @@ ipcMain.handle('wa:setup-test', async (_e, form) => {
 });
 
 // --- local mode: the work-all WSL 2 distro on this PC is the work server (lib/localsetup.js, lib/wslkeeper.js) ---
-// Offered on Windows in the public build only (a company build keeps its server), never in 처음 화면 시험: the
-// distro is the PC's own, not that test's. WA_WSL (tests) stands in for wsl.exe, as WA_SSH does for ssh.
+// Offered on Windows in the public build, and in a company build once the SSO login said route local (siteRoute:
+// people outside the team work on their own PC), in 처음 화면 시험 too, so a team member can try that start (with
+// localTest in the SSO settings): the distro it sets up is this Windows user's real one, and stays after the test.
+// WA_WSL (tests) stands in for wsl.exe, as WA_SSH does for ssh.
 const wslPath = () => process.env.WA_WSL || platform.wslPath;
-const localAvailable = () => platform.isWindows && edition().edition !== 'internal' && !firstRunTest;
+const localAvailable = () => platform.isWindows && (edition().edition !== 'internal' || siteRoute() === 'local');
 const isLocalHub = (h = hub) => !!h && require('./lib/remote').isLocal(h.profile);
 // Features that need a real server (accounts, passwords, the team's shared pieces) refuse a local profile.
 function notLocal() { if (isLocalHub()) throw new Error('로컬 모드에서는 쓰지 않는 기능입니다'); }
@@ -784,14 +980,14 @@ function localSetup() {
   const L = require('./lib/localsetup');
   let windowsUser = '';
   try { windowsUser = os.userInfo().username; } catch { /* the Linux user falls back to work */ }
-  const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
   localSetupObj = new L.LocalSetup({
     run: runProgram, elevate, stateFile: localStateFile(),
     // this build's own copy (an update's build runs from its own folder, not the installer's resources\app)
     bundleDir: L.serverBundleDir(__dirname),
-    wslconfigPath: path.join(os.homedir(), '.wslconfig'), windowsUser,
+    wslconfigPath: path.join(realHomeDir, '.wslconfig'), windowsUser,
     windowsBuild: Number(String(os.release()).split('.')[2]) || 0, arch: L.windowsArch(process.arch, process.env),
-    location: path.join(localAppData, 'work-all', 'wsl'), wslPath: wslPath(), log,
+    location: path.join(realLocalAppData, 'work-all', 'wsl'), wslPath: wslPath(), log,
+    agents: L.agentsFor(edition().edition), // the internal build: Claude Code with superpowers
   });
   return localSetupObj;
 }
@@ -839,6 +1035,20 @@ ipcMain.handle('wa:local-stop', async (e) => {
   const r = await runProgram(L.file, [...L.args, 'tmux kill-server 2>/dev/null; true'], { timeoutMs: 60 * 1000 });
   log(`local stop: tmux kill-server (exit ${r.code})`);
   return { ok: r.code === 0 };
+});
+
+// AI 연결 > 내 Claude 계정으로 로그인 (the screen after the local setup, 설정 > 로컬 Linux): Claude's login in a window
+// of the local tmux, shown in the terminal (as 재인증 on a work server). Only Claude: the setup installs no other.
+ipcMain.handle('wa:local-ai-login', (e, arg) => {
+  fromMain(e);
+  localProfile();
+  if (!arg || arg.kind !== 'claude') throw new Error('choose claude');
+  return hub.openLogin('claude', '', tmuxTerm(arg.term));
+});
+// The AI 연결 screen was shown (lib/localsetup.js aiConnectDue): never again on this PC.
+ipcMain.handle('wa:ai-connect-seen', (e) => {
+  fromMain(e);
+  saveUi({ aiConnectShown: true });
 });
 
 // 로컬 Linux 지우기 (asked in the page first): wsl --unregister work-all, then the setup state and the local profile
@@ -889,7 +1099,6 @@ ipcMain.handle('wa:local-remove', async (e) => {
     hub = null;
     localKeeper = null;
     if (agentRuns) agentRuns.stopAll();
-    stopChat();
     forgetDeployConnection();
     loadError = null;
     setupMode = true;
@@ -1011,9 +1220,6 @@ ipcMain.handle('wa:password-change', async (_e, target, current, next, mode) => 
   // connection uses is updated at once and left out of the question.
   if (mode === 'change') return { ok: true, copies: passwordCopies(p) };
   if (storedPassword(p) != null) storePassword(p, String(next));
-  // An approved account request whose first login had to change the password: its kept copy follows.
-  const req = setupMode && readAccountRequest();
-  if (req && req.user === p.ssh.user && req.host === p.ssh.host && safeStorage.isEncryptionAvailable()) writeAccountRequest({ ...req, password: encrypt(String(next)) });
   return { ok: true, copies: passwordCopies(p).filter((c) => c.id !== 'cred:' + credKey(p)) };
 });
 
@@ -1071,11 +1277,10 @@ ipcMain.handle('wa:setup-key', async (_e, form, cols, rows) => {
 });
 
 function finishSetup() {
-  stopChat();
-  setTimeout(() => startChat(), 500);
   if (setupPty) { const t = setupPty; setupPty = null; try { t.kill(); } catch { /* gone */ } }
   startHub();
   if (win) win.reload();
+  if (openMainFirst()) { stageStartupUpdate(); return; }
   // A fresh install starts on the installer's build: with the server now known, look for a newer one at
   // once and, if there is one, restart, so the start-up update (maybeUpdate, on the splash) installs it.
   if (build.build && hub && !firstRunTest) {
@@ -1131,115 +1336,11 @@ ipcMain.handle('wa:setup-import', async (_e, mode) => {
   return { canceled: false };
 });
 
-// --- 관리자에게 계정 요청 (internal builds, lib/gate.js and server/wa-gate) ---------------------------------
-// The first run of an internal build without an account: the person picks an ID and a password, the gate keeps
-// the request for the wa-admin members, and once one approves it the account has exactly that password. Only the
-// SHA-512 hash and this PC's public key leave the PC. The pending request lives in userData\account-request.json:
-// { id, token, user, name, host, port, at, state?, reason? } with the token and the password DPAPI-encrypted
-// (safeStorage), so a restart keeps waiting and the approved account's password can repair the key later
-// (storePassword, as a password typed on the setup screen).
-
-const requestFile = () => path.join(app.getPath('userData'), 'account-request.json');
-// WA_GATE_SSH (tests) points the gate calls at a stand-in, as WA_SSH does for the work server.
-const gateSsh = () => process.env.WA_GATE_SSH || sshPath();
-const encrypt = (text) => (safeStorage.isEncryptionAvailable() ? { enc: safeStorage.encryptString(text).toString('base64') } : { plain: text });
-function decrypt(v) {
-  if (!v) return null;
-  if (typeof v.plain === 'string') return v.plain;
-  try { return safeStorage.decryptString(Buffer.from(v.enc, 'base64')); } catch { return null; } // another Windows account's
-}
-function readAccountRequest() {
-  const r = readJsonFile(requestFile());
-  return r && require('./lib/gate').checkSaved({ ...r, token: decrypt(r.token) }) ? r : null;
-}
-function writeAccountRequest(r) {
-  fs.mkdirSync(path.dirname(requestFile()), { recursive: true });
-  fs.writeFileSync(requestFile() + '.tmp', JSON.stringify(r, null, 2), { mode: 0o600 });
-  fs.renameSync(requestFile() + '.tmp', requestFile());
-}
-const forgetAccountRequest = () => fs.rmSync(requestFile(), { force: true });
-// What the page may see of it: no token, no password.
-function accountRequestInfo() {
-  const r = readAccountRequest();
-  return r ? { user: r.user, name: r.name, at: r.at, code: typeof r.code === 'string' ? r.code : '', state: r.state || 'pending', reason: r.reason || '' } : null;
-}
-function internalEdition() {
-  const ed = edition();
-  if (ed.edition !== 'internal') throw new Error('이 빌드는 계정 요청을 쓰지 않습니다');
-  return ed;
-}
-
-ipcMain.handle('wa:account-request', async (_e, form) => {
-  if (!setupMode) throw new Error('not in setup');
-  const ed = internalEdition();
-  const gate = require('./lib/gate');
-  const setup = require('./lib/setup');
-  const f = gate.checkForm(form || {});
-  if (readAccountRequest() && (readAccountRequest().state || 'pending') === 'pending') throw new Error('이미 승인을 기다리는 요청이 있습니다');
-  const pub = gate.pubkeyLine(await setup.ensureKey(process.env.WA_SSH_KEYGEN || openSsh('ssh-keygen'), setup.keyPath({ ssh: {} })));
-  const r = await gate.call(gateSsh(), ed, ...gateFiles(ed), 'request', { name: f.name, user: f.user, pwhash: require('./lib/shacrypt').hash(f.password), pubkey: pub });
-  if (!gate.ID_RE.test(String(r.id)) || !gate.TOKEN_RE.test(String(r.token))) throw new Error('서버의 답을 읽지 못했습니다');
-  // The password only encrypted (as storePassword keeps it); without encryption it is not kept and a refused
-  // key later needs the setup again. The token (it only reads this request's state) falls back to plain.
-  const keep = safeStorage.isEncryptionAvailable();
-  if (!keep) log('account request: password not kept, encryption is not available');
-  writeAccountRequest({ id: r.id, token: encrypt(r.token), user: f.user, name: f.name, host: ed.server.host, port: ed.server.port,
-    at: Date.now(), code: gate.confirmCode(pub), password: keep ? encrypt(f.password) : null });
-  log(`account request ${r.id} sent for ${f.user}`);
-  return accountRequestInfo();
-});
-
-// Asks the gate how the request stands. Approved: the profile is saved and the app connects (finishSetup).
-// -> { state, reason?, error? } (error: approved, but the first connection failed; the page asks again).
-let requestChecking = null;
-ipcMain.handle('wa:account-request-status', () => {
-  if (!setupMode) throw new Error('not in setup');
-  if (!requestChecking) requestChecking = checkAccountRequest().finally(() => { requestChecking = null; });
-  return requestChecking;
-});
-async function checkAccountRequest() {
-  const ed = internalEdition();
-  const gate = require('./lib/gate');
-  const saved = readAccountRequest();
-  if (!saved) return { state: 'none' };
-  if (saved.state === 'rejected') return { state: 'rejected', reason: saved.reason || '' };
-  const token = decrypt(saved.token);
-  if (!token) { forgetAccountRequest(); return { state: 'none' }; }
-  const st = gate.checkStatus(await gate.call(gateSsh(), ed, ...gateFiles(ed), 'status', { id: saved.id, token }));
-  if (st.state === 'pending') return { state: 'pending' };
-  if (st.state === 'rejected') {
-    writeAccountRequest({ ...saved, state: 'rejected', reason: st.reason });
-    log(`account request ${saved.id} rejected`);
-    return { state: 'rejected', reason: st.reason };
-  }
-  log(`account request ${saved.id} approved for ${saved.user}`);
-  try {
-    if ((await approvedAccount(saved)) === 'expired') return { state: 'approved', expired: true, user: saved.user };
-  } catch (err) { log(`approved account: ${err.message}`); return { state: 'approved', error: err.message }; }
-  return { state: 'approved' };
-}
-
-// The approved account: this PC's key is already in its authorized_keys (the request carried it). The
-// connection is tested against the pinned host keys only, the password kept for key repairs, the server's keys
-// written to the user's known_hosts, the profile saved, and the app connects. -> 'expired' when the admin made
-// the first login change the password (the page asks for it, then checks again).
-async function approvedAccount(saved) {
-  const setup = require('./lib/setup');
-  const { saveOwn, newProfile } = require('./lib/config');
-  const p = newProfile({ host: saved.host, port: saved.port, user: saved.user, identityFile: setup.keyPath({ ssh: {} }) });
-  const pin = pinned(p);
-  const password = decrypt(saved.password);
-  let t = await setup.testConnection(sshPath(), pin);
-  if (!t.ok && t.error === 'expired') return 'expired';
-  if (!t.ok && t.error === 'nokey' && password) { await keepPassword(pin, password); t = await setup.testConnection(sshPath(), pin); }
-  if (!t.ok) throw new Error(t.error === 'unreachable' ? '계정은 승인됐지만 작업 서버에 접속하지 못했습니다. 네트워크(VPN)를 확인하고 다시 확인을 누르세요'
-    : `계정은 승인됐지만 처음 접속이 되지 않았습니다(${t.error}). 잠시 뒤 다시 확인을 누르세요`);
-  if (password && storedPassword(p) == null && !storePassword(p, password)) log('password not kept: encryption is not available');
-  if (!t.work) p.paths.work = '';
-  rememberHostKeys(pin);
-  saveOwn(ownConfigPath(), [p], p.name, { ui: { mode: 'tmux' } });
-  forgetAccountRequest();
-  finishSetup();
+// --- 관리자에게 계정 요청: gone. Internal builds start with the company SSO; the admins' list of the requests
+// still on the server (wa:account-requests) stays.
+const NO_ACCOUNT_REQUESTS = '이 빌드는 계정 요청을 쓰지 않습니다. 회사 계정(SSO)으로 시작하세요';
+for (const ch of ['wa:account-request', 'wa:account-request-status', 'wa:account-request-cancel']) {
+  ipcMain.handle(ch, () => { throw new Error(NO_ACCOUNT_REQUESTS); });
 }
 
 // 설정 > 계정 관리 > 처음 화면 시험: another work-all beside this one, as a new PC sees it (--first-run-test above).
@@ -1261,45 +1362,92 @@ ipcMain.handle('wa:first-run-test', () => {
 });
 ipcMain.handle('wa:first-run-test-info', () => firstRunTest);
 
-// --- SSO로 로그인 (internal builds with an edition.json sso block; lib/sso.js, server/wa-gate `sso`) -----------
+// --- SSO로 로그인 (internal builds with an edition.json sso block; lib/sso.js, lib/sitesso.js) ------------------
 // The company SSO page opens in a work-all window of its own (an in-memory session: no cookie outlives the app)
-// and returns to a one-shot listener on 127.0.0.1; the code, the PKCE verifier and this PC's public key go to the
-// gate, which exchanges the code with the secret only the server holds, checks the group and makes (or, for a new
-// PC of an SSO-made account, links) the account. Then the app connects as an approved account does, with the key
-// only. A second click starts over; closing the login window stops it.
+// and returns to a one-shot listener on 127.0.0.1; the code, the PKCE verifier and this PC's public key go over
+// HTTPS to the company site (POST <siteOrigin>/site/sso), which exchanges the code with the secret only the server
+// holds and checks the group. Route local: this person works on this PC (local mode), nothing is connected and any saved work server is forgotten. Route
+// server: the work server's address and host keys are saved (site-server.json) and the account is made (or, for a
+// new PC of an SSO-made account, linked); the app connects with the key only. An account made before SSO
+// (existing) gets no key: the first-run screen signs in with its password. Each login saves its verdict
+// (site-route.json). A second click starts over; closing the login window stops it.
 let ssoListener = null;
 let ssoWin = null;
-const SSO_CLOSED = 'SSO 로그인 창을 닫았습니다. 다시 하려면 SSO로 로그인을 누르세요';
-function ssoLoginWindow(url, onClosed) {
+const SSO_CLOSED = 'SSO 로그인 창을 닫았습니다. 다시 하려면 회사 계정(SSO)으로 시작을 누르세요';
+// The SSO page itself could not be reached (outside the company network): said at once instead of an error page.
+const SSO_UNREACHABLE = '회사 SSO 로그인 페이지에 연결하지 못했습니다. 회사 네트워크나 VPN을 확인하세요';
+// Only failures that mean the host is not there (a reset or closed connection may be the page's own doing).
+const unreachableLoad = (err) => /ERR_(NAME_NOT_RESOLVED|CONNECTION_REFUSED|CONNECTION_TIMED_OUT|CONNECTION_FAILED|ADDRESS_UNREACHABLE|INTERNET_DISCONNECTED)\b/.test(String(err && err.message));
+function ssoLoginWindow(url, onClosed, onUnreachable = () => {}) {
   const w = new BrowserWindow({ parent: win || undefined, modal: !!win, width: 520, height: 720, title: T('회사 SSO 로그인'), autoHideMenuBar: true,
     backgroundColor: '#1e1e1e', webPreferences: { partition: 'wa-sso', contextIsolation: true, sandbox: true, nodeIntegration: false } });
   w.webContents.setWindowOpenHandler(({ url: u }) => { if (/^https:\/\//.test(u)) shell.openExternal(u); return { action: 'deny' }; });
   w.on('page-title-updated', (e) => e.preventDefault());
   w.on('closed', () => { if (ssoWin === w) ssoWin = null; onClosed(); });
-  w.loadURL(url).catch((err) => log(`sso window: ${err.message}`));
+  w.loadURL(url).catch((err) => { log(`sso window: ${err.message}`); if (unreachableLoad(err)) onUnreachable(); });
   return w;
 }
 ipcMain.handle('wa:sso-login', async () => {
   if (!setupMode) throw new Error('not in setup');
-  const ed = internalEdition();
-  if (!ed.sso) throw new Error('이 빌드에는 SSO 설정이 없습니다');
-  const sso = require('./lib/sso');
-  const gate = require('./lib/gate');
+  const ed = edition();
+  if (ed.edition !== 'internal' || !ed.sso || !ed.siteOrigin) throw new Error('이 빌드에는 SSO 설정이 없습니다');
+  const sitesso = require('./lib/sitesso');
+  const siteserver = require('./lib/siteserver');
   const setup = require('./lib/setup');
   if (ssoListener) { ssoListener.cancel('다시 시작합니다'); ssoListener = null; }
   if (ssoWin && !ssoWin.isDestroyed()) ssoWin.destroy();
   send('wa:sso-step', 'key');
   const keyFile = setup.keyPath({ ssh: {} });
-  const pub = gate.pubkeyLine(await setup.ensureKey(process.env.WA_SSH_KEYGEN || openSsh('ssh-keygen'), keyFile));
+  const pub = sitesso.pubkeyLine(await setup.ensureKey(process.env.WA_SSH_KEYGEN || openSsh('ssh-keygen'), keyFile));
   try { require('./lib/winacl').ownerOnly(keyFile); } catch (err) { log(`sso key permissions: ${err.message}`); }
+  const { code, verifier, redirect } = await ssoCode(ed, SSO_CLOSED, () => send('wa:sso-step', 'browser'));
+  send('wa:sso-step', 'account');
+  const { ACCOUNT_RE } = require('./renderer/common');
+  let r;
+  try {
+    const answer = await sitesso.call(ed.siteOrigin, { code, verifier, redirect, pubkey: pub }, { fetch: (url, init) => net.fetch(url, init) });
+    r = sitesso.checkAnswer(answer, ACCOUNT_RE);
+    keepReportToken(answer.reportToken); // 오류 신고: who sent a report, on every route
+  } catch (err) {
+    log(`sso site: ${err.message}${err.cause ? ` | ${err.cause.message || err.cause}` : ''}`);
+    throw err;
+  }
+  const userData = app.getPath('userData');
+  if (r.route === 'local') { // someone outside the team keeps no work-server information from an earlier login
+    siteserver.clear(userData);
+    siteServerCache = null;
+    siteserver.saveRoute(userData, 'local');
+    log('sso login: route local');
+    return { route: 'local' };
+  }
+  siteserver.save(userData, r.server);
+  siteServerCache = null;
+  siteserver.saveRoute(userData, 'server');
+  if (r.existing) {
+    log(`sso login: ${r.user} (existing account, password login)`);
+    return { route: 'server', existing: true, user: r.user, server: { host: r.server.host, port: r.server.port } };
+  }
+  log(`sso login: ${r.user} (${r.created ? 'created' : 'linked'})`);
+  send('wa:sso-step', 'connect');
+  await keyAccount(siteServer(), r.user, '계정은 준비됐지만');
+  return { route: 'server', user: r.user, name: r.name, created: r.created };
+});
+// The browser half of an SSO login (lib/sso.js): PKCE, the one-shot listener and the login window. -> { code, verifier,
+// redirect } once the person signed in; rejects with `closedText` when the window is closed first. A login under way
+// (a second click, or 오류 신고's login while the first-run one waits) is cancelled.
+async function ssoCode(ed, closedText, opened) {
+  const sso = require('./lib/sso');
+  if (ssoListener) { ssoListener.cancel('다시 시작합니다'); ssoListener = null; }
+  if (ssoWin && !ssoWin.isDestroyed()) ssoWin.destroy();
   const pk = sso.pkce();
   const l = await sso.listen(pk.state);
   ssoListener = l;
   let code;
   try {
     let got = false;
-    ssoWin = ssoLoginWindow(sso.authorizeUrl(ed.sso, { redirect: l.redirect, challenge: pk.challenge, state: pk.state }), () => { if (!got) l.cancel(SSO_CLOSED); });
-    send('wa:sso-step', 'browser');
+    ssoWin = ssoLoginWindow(sso.authorizeUrl(ed.sso, { redirect: l.redirect, challenge: pk.challenge, state: pk.state }),
+      () => { if (!got) l.cancel(closedText); }, () => { if (!got) l.cancel(SSO_UNREACHABLE); });
+    if (opened) opened();
     code = await l.wait();
     got = true;
   } finally {
@@ -1307,81 +1455,392 @@ ipcMain.handle('wa:sso-login', async () => {
     if (ssoWin && !ssoWin.isDestroyed()) ssoWin.destroy();
   }
   if (win) { if (win.isMinimized()) win.restore(); win.focus(); }
-  send('wa:sso-step', 'account');
-  const answer = await gate.call(gateSsh(), ed, ...gateFiles(ed), 'sso', { code, verifier: pk.verifier, redirect: l.redirect, pubkey: pub }, 60000)
-    .catch((err) => { log(`sso gate: ${err.message}${err.sshError ? ` | ssh: ${err.sshError.replace(/\s+/g, ' ')}` : ''}`); throw err; });
-  const r = sso.checkAnswer(answer, gate.USER_RE);
-  log(`sso login: ${r.user} (${r.created ? 'created' : 'linked'})`);
-  send('wa:sso-step', 'connect');
-  await keyAccount(ed, r.user, '계정은 준비됐지만');
-  return r;
-});
+  return { code, verifier: pk.verifier, redirect: l.redirect };
+}
 ipcMain.handle('wa:sso-cancel', () => {
   if (ssoListener) { ssoListener.cancel(SSO_CLOSED); ssoListener = null; }
   if (ssoWin && !ssoWin.isDestroyed()) ssoWin.destroy();
 });
 
-// A new account reached with this PC's key only (SSO): tested against the pinned host keys, the server's keys
-// written to the user's known_hosts, the profile saved, and the app connects.
-async function keyAccount(ed, user, lead) {
+// --- 회사 밖에서 시작 (AI Flow 로그인; internal builds, lib/outside-signin.js) -----------------------------------
+// Outside the company network the SSO and the site cannot be reached: the person signs in to AI Flow in the system
+// browser (its sign-in page returns to a one-shot listener on 127.0.0.1, PKCE S256, 5 minutes), the code is exchanged
+// for a sign-in token, kept encrypted in userData/ai-flow-signin.json (updates through AI Flow, updateRelay), and the
+// PC goes on as route local (내 PC에서 쓰기), as an SSO answer local would: any saved work server is forgotten.
+// Outside the first-run screen (설정 > 업데이트, AI Flow 로그인) the same login only renews the token: the route and
+// the profile stay. A second click starts over; wa:outside-signin-cancel stops the wait.
+let outsideListener = null;
+// The AI Flow address of the sign-in: the PC's device link's, else the build's (edition.json aiFlowOrigin).
+const outsideOrigin = () => require('./lib/ai-flow').originOf(readJsonFile(aiFlowFile())?.origin || edition().aiFlowOrigin);
+ipcMain.handle('wa:outside-signin', async (e) => {
+  fromMain(e);
+  const ed = edition();
+  if (ed.edition !== 'internal') throw new Error('이 빌드에서는 쓰지 않는 기능입니다');
+  if (setupMode && !platform.isWindows) throw new Error('회사 밖에서 시작은 Windows PC에서만 됩니다');
+  if (!canKeepAiFlowToken()) throw new Error('이 PC에서는 AI Flow 로그인을 안전하게 저장할 수 없습니다');
+  let origin;
+  try { origin = outsideOrigin(); } catch { throw new Error('이 빌드에는 AI Flow 주소가 없습니다. 관리자에게 문의하세요'); }
+  const sso = require('./lib/sso');
+  const outside = require('./lib/outside-signin');
+  if (outsideListener) { outsideListener.cancel('다시 시작합니다'); outsideListener = null; }
+  const pk = sso.pkce();
+  const l = await sso.listen(pk.state, { texts: outside.LISTEN_TEXTS });
+  outsideListener = l;
+  let code;
+  try {
+    await shell.openExternal(outside.signinUrl(origin, { redirect: l.redirect, challenge: pk.challenge, state: pk.state }));
+    code = await l.wait();
+  } finally {
+    if (outsideListener === l) outsideListener = null;
+    l.close();
+  }
+  if (win) { if (win.isMinimized()) win.restore(); win.focus(); }
+  let t;
+  try { t = await outside.exchange(origin, { code, verifier: pk.verifier, redirect: l.redirect }, { fetch: (url, init) => net.fetch(url, init) }); } catch (err) {
+    log(`outside sign-in: ${err.message}${err.cause ? ` | ${err.cause.message || err.cause}` : ''}`);
+    throw err;
+  }
+  const encrypted = safeStorage.encryptString(t.token).toString('base64');
+  fs.writeFileSync(aiFlowSigninFile() + '.tmp', JSON.stringify({ origin, encrypted, expiresAt: t.expiresAt, username: t.username }), { mode: 0o600 });
+  fs.renameSync(aiFlowSigninFile() + '.tmp', aiFlowSigninFile());
+  if (!setupMode) {
+    log(`outside sign-in: ${t.username} through AI Flow (token renewed)`);
+    return { user: t.username, name: t.displayName, expiresAt: t.expiresAt };
+  }
+  const userData = app.getPath('userData');
+  const siteserver = require('./lib/siteserver');
+  siteserver.clear(userData);
+  siteServerCache = null;
+  siteserver.saveRoute(userData, 'local');
+  log(`outside sign-in: ${t.username} through AI Flow, route local`);
+  return { route: 'local', user: t.username, name: t.displayName };
+});
+ipcMain.handle('wa:outside-signin-cancel', (e) => {
+  fromMain(e);
+  if (outsideListener) { outsideListener.cancel(require('./lib/outside-signin').CANCELLED); outsideListener = null; }
+});
+// 설정 > 업데이트's AI Flow 로그인 line: { available } (the relay can be used here: an internal build on Windows whose
+// profile updates from the company site, with an AI Flow address) and the stored sign-in's state: 'none' | 'signed'
+// (username, expiresAt) | 'expired' (expiresAt). Never the token.
+ipcMain.handle('wa:outside-signin-info', (e) => {
+  fromMain(e);
+  let available = edition().edition === 'internal' && platform.isWindows && !!hub
+    && require('./lib/update').channelOf(hub.profile, userMode()) === 'site';
+  try { if (available) outsideOrigin(); } catch { available = false; }
+  const saved = readJsonFile(aiFlowSigninFile());
+  if (!saved?.encrypted) return { available, state: 'none' };
+  const expiresAt = typeof saved.expiresAt === 'string' ? saved.expiresAt : '';
+  return Date.parse(expiresAt) > Date.now()
+    ? { available, state: 'signed', username: String(saved.username || ''), expiresAt }
+    : { available, state: 'expired', expiresAt };
+});
+// 로그아웃: the sign-in token goes; the device link (ai-flow.json) is not touched.
+ipcMain.handle('wa:outside-signout', (e) => {
+  fromMain(e);
+  dropAiFlowSignin('signed out');
+  return { state: 'none' };
+});
+
+// --- 오류 신고 (internal builds; lib/report.js) -----------------------------------------------------------------
+// The red 오류 신고 button shows from the SSO login on. Pressing it takes the draft here first (the main window's
+// screenshot before the dialog covers it, the app's recent log, 기본 정보), so 보낼 내용 보기 shows, and 보내기 sends,
+// exactly that and nothing the page could swap. Sending needs the report token (userData/report-token.json) the SSO
+// login left; a PC without a usable one signs in once more (the same SSO window) and gets a token only. Outside the
+// company network (the site never answered, or no token and an AI Flow credential: updateRelay) the report goes through
+// AI Flow's relay instead (R.sendViaRelay), which needs no SSO login.
+const reportTokenDir = () => app.getPath('userData');
+// Who the 회사 밖에서 시작 sign-in names, for a PC without a report token: { username, name: '' } or null.
+function aiFlowWho() {
+  const saved = readJsonFile(aiFlowSigninFile());
+  const username = typeof saved?.username === 'string' ? saved.username.slice(0, 255) : '';
+  return saved?.encrypted && username && Date.parse(saved.expiresAt) > Date.now() ? { username, name: '' } : null;
+}
+function keepReportToken(token) {
+  const R = require('./lib/report');
+  if (!R.decodeToken(token)) { if (token != null) log('report token: the site sent one that is not a token'); return false; }
+  try {
+    const file = R.saveToken(reportTokenDir(), token);
+    try { require('./lib/winacl').ownerOnly(file); } catch (err) { log(`report token permissions: ${err.message}`); }
+    return true;
+  } catch (err) { log(`report token not saved: ${err.message}`); return false; }
+}
+const reportReady = () => { const ed = edition(); return ed.edition === 'internal' && !!ed.sso && !!ed.siteOrigin; };
+ipcMain.handle('wa:report-status', (e) => {
+  fromMain(e);
+  if (!reportReady()) return { available: false };
+  const t = require('./lib/report').loadToken(reportTokenDir());
+  // Past the SSO login: a token, a verdict saved by one, or the app set up (an older PC: it gets a token on demand).
+  return { available: true, signedIn: !!t || !!siteRoute() || !setupMode, who: t ? { username: t.username, name: t.name } : aiFlowWho() };
+});
+let reportDraft = null; // { at, info, log, shots: [base64 JPEG, largest first] }
+// The screenshot as JPEGs, largest first: at most 1600 px wide at quality 75 (what 보낼 내용 보기 shows and what
+// usually goes), then two smaller ones for a report that would not fit the proxy's 1 MB (R.fitPayload). [] for none.
+async function reportShot() {
+  if (!win || win.isDestroyed()) return [];
+  const img = await win.webContents.capturePage();
+  if (img.isEmpty()) return [];
+  const shots = [];
+  for (const [w, q] of [[1600, 75], [1024, 60], [800, 50]]) {
+    const scaled = img.getSize().width > w ? img.resize({ width: w, quality: 'good' }) : img;
+    const jpeg = scaled.toJPEG(q);
+    if (jpeg.length && jpeg.length <= 2.5 * 1024 * 1024) shots.push(jpeg.toString('base64'));
+  }
+  return shots;
+}
+function reportInfo() {
+  const R = require('./lib/report');
+  const ed = edition();
+  let local = null;
+  if (platform.isWindows && (setupMode || isLocalHub())) {
+    try { const st = localSetup().status(); local = { step: st.step, needs: st.needs, error: st.error }; } catch { local = null; }
+  }
+  return R.buildInfo({ build: build.build, version: app.getVersion(), edition: ed.edition, route: siteRoute(),
+    mode: setupMode ? 'setup' : isLocalHub() ? 'local' : userMode() === 'ssh' ? 'ssh' : 'server',
+    local, os: `${os.type()} ${os.release()} ${process.arch}`, electron: process.versions.electron, chrome: process.versions.chrome,
+    node: process.versions.node, locale: app.getLocale() });
+}
+function reportLog() {
+  const R = require('./lib/report');
+  let text = R.readAppLog(path.join(app.getPath('userData'), 'logs'));
+  try { // 내 PC에서 쓰기: where its setup stands (the step and the Linux user; no password is ever in it)
+    const st = fs.readFileSync(localStateFile(), 'utf8');
+    text += `\n--- local-setup.json ---\n${st.slice(0, 4096)}\n`;
+  } catch { /* no local setup */ }
+  if (platform.isWindows && (setupMode || isLocalHub())) {
+    try {
+      const err = localSetup().status().error;
+      if (err) text += `--- local setup error ---\n${err.code}: ${err.message}\n${String(err.detail || '').slice(-8192)}\n`;
+    } catch { /* none */ }
+  }
+  return R.tail(R.scrub(text)); // as buildPayload leaves it, so 보낼 내용 보기 shows what goes
+}
+ipcMain.handle('wa:report-begin', async (e) => {
+  fromMain(e);
+  if (!reportReady()) throw new Error('이 빌드에서는 오류 신고를 쓸 수 없습니다');
+  let shots = [];
+  try { shots = await reportShot(); } catch (err) { log(`report screenshot: ${err.message}`); }
+  reportDraft = { at: Date.now(), info: reportInfo(), log: reportLog(), shots };
+  const t = require('./lib/report').loadToken(reportTokenDir());
+  return { info: reportDraft.info, log: reportDraft.log, screenshot: shots.length ? `data:image/jpeg;base64,${shots[0]}` : '',
+    who: t ? { username: t.username, name: t.name } : aiFlowWho(), viaAiFlow: !t && updateRelay().length > 0 };
+});
+// A token from a fresh SSO login (POST /site/report-token): no account, key or anything else is made for it.
+async function reportLogin() {
+  const ed = edition();
+  const sitesso = require('./lib/sitesso');
+  const R = require('./lib/report');
+  const { code, verifier, redirect } = await ssoCode(ed, 'SSO 로그인 창을 닫았습니다. 보내려면 다시 보내기를 누르세요');
+  const answer = await sitesso.call(ed.siteOrigin, { code, verifier, redirect }, { fetch: (url, init) => net.fetch(url, init), route: '/site/report-token' });
+  const token = R.checkTokenAnswer(answer);
+  if (!keepReportToken(token)) throw new Error('신고 권한을 저장하지 못했습니다');
+  log('report: token from a new SSO login');
+  return token;
+}
+// keep: { screenshot, log, info } as the person left the boxes checked. -> { id }. A refused token (expired, the
+// server's key changed) is dropped and the login asked once more. A report over 1 MB goes with a smaller screenshot
+// and a shorter log (R.fitPayload); a 413 from the way there says to leave them out. With an AI Flow credential
+// (updateRelay) a PC without a report token sends through AI Flow, and so does one that could not connect to the
+// site; a site that answered, or ran out of time, is believed.
+ipcMain.handle('wa:report-send', async (e, text, keep) => {
+  fromMain(e);
+  if (!reportReady()) throw new Error('이 빌드에서는 오류 신고를 쓸 수 없습니다');
+  const d = reportDraft;
+  if (!d) throw new Error('오류 신고를 다시 열어 주세요');
+  const R = require('./lib/report');
+  const sitesso = require('./lib/sitesso');
+  const k = keep && typeof keep === 'object' ? keep : {};
+  const ed = edition();
+  const relays = updateRelay();
+  const { body, size, step } = R.fitPayload({ text, info: k.info !== false ? d.info : null,
+    shots: k.screenshot !== false ? d.shots : [], log: k.log !== false ? d.log : '' });
+  const sizeText = `${size} bytes${step ? `, made smaller ${step}x` : ''}`;
+  const viaAiFlow = async () => {
+    let id;
+    try { id = await R.retryBusy(() => R.sendViaRelay(relays, body, { fetch: (url, init) => net.fetch(url, init), timeoutMs: 120000 })); } catch (err) {
+      log(`report not sent via AI Flow: ${err.message}${err.status ? ` (HTTP ${err.status})` : ''}`);
+      throw err;
+    }
+    log(`report sent: ${id} (${sizeText}, via AI Flow)`);
+    return id;
+  };
+  const sendWith = async (token) => {
+    let answer;
+    try {
+      answer = await R.retryBusy(() => sitesso.call(ed.siteOrigin, body, { fetch: (url, init) => net.fetch(url, init), route: '/site/report', timeoutMs: 120000,
+        headers: { [R.TOKEN_HEADER]: token } }));
+    } catch (err) {
+      if (err.status === 413) { const e = new Error(R.TOO_BIG); e.status = 413; throw e; }
+      // No connection to the site at all (sitesso.call's own NO_SITE, never with a status): try AI Flow. A site that
+      // did not answer in time (NO_ANSWER) may still have kept the report, so it is not sent a second time.
+      if (err.status == null && err.message === sitesso.NO_SITE && !err.answered && relays.length) {
+        log(`report: the site did not answer (${err.message}), sending through AI Flow`);
+        return viaAiFlow();
+      }
+      throw err;
+    }
+    const id = R.checkReportAnswer(answer);
+    log(`report sent: ${id} (${sizeText})`);
+    return id;
+  };
+  let t = R.loadToken(reportTokenDir());
+  if (!t && relays.length) {
+    log('report: no report token, sending through AI Flow');
+    try {
+      const id = await viaAiFlow();
+      reportDraft = null;
+      return { id };
+    } catch (err) {
+      // The relay could not take it (AI Flow out of reach, its credentials refused, no relay there yet, the relay or
+      // the site behind it failing): inside the company the site and its SSO login still can. A refusal of the report
+      // itself (400, 413, 429) or no answer in time (it may have arrived) is the answer.
+      const unusable = (err.status == null && err.message === R.RELAY_UNREACHABLE) ||
+        [301, 302, 303, 307, 308, 401, 403, 404, 502, 503, 504].includes(err.status);
+      if (!unusable) throw err;
+      log('report: AI Flow did not take it, trying the company site with an SSO login');
+    }
+  }
+  let token = t ? t.token : await reportLogin();
+  let id;
+  try { id = await sendWith(token); } catch (err) {
+    if (err.code !== 'token') { log(`report not sent: ${err.message}`); throw err; }
+    R.clearToken(reportTokenDir());
+    log('report: token refused, signing in again');
+    token = await reportLogin();
+    id = await sendWith(token);
+  }
+  reportDraft = null;
+  return { id };
+});
+ipcMain.handle('wa:report-cancel', (e) => { fromMain(e); reportDraft = null; });
+
+// The team's side (wa-admin members on the work server): the reports through sudo wa-account, as 계정 요청.
+async function waReports(args) {
+  tmuxOnly();
+  notLocal(); // local mode: account-requests
+  const accounts = require('./lib/accounts');
+  const r = await accounts.run(sshPath(), hub.profile, args);
+  if (r.code !== 0 && args[0] !== 'reports') throw new Error((r.err.trim().split('\n').pop() || '').replace(/^wa-account: /, '') || 'wa-account 실패');
+  return r;
+}
+ipcMain.handle('wa:reports', async (e) => {
+  fromMain(e);
+  const r = await waReports(['reports']);
+  if (r.code !== 0) return { admin: false };
+  const reports = require('./lib/report').parseReports(r.out);
+  reportsSeen(reports);
+  return { admin: true, reports };
+});
+ipcMain.handle('wa:report-file', async (e, id, kind) => {
+  fromMain(e);
+  const R = require('./lib/report');
+  if (!R.ID_RE.test(String(id)) || !['screenshot', 'log'].includes(kind)) throw new Error('신고 번호가 올바르지 않습니다');
+  const buf = R.parseFile((await waReports(['report-file', String(id), kind])).out);
+  if (kind !== 'screenshot') return buf.toString('utf8');
+  const type = R.imageType(buf);
+  if (!type) throw new Error('스크린샷을 읽지 못했습니다');
+  return `data:${type};base64,${buf.toString('base64')}`;
+});
+ipcMain.handle('wa:report-ack', async (e, id) => {
+  fromMain(e);
+  if (!require('./lib/report').ID_RE.test(String(id))) throw new Error('신고 번호가 올바르지 않습니다');
+  await waReports(['report-ack', String(id)]);
+  log(`report ${id}: acked`);
+  checkReportsSoon();
+  return { ok: true };
+});
+// New reports reach the team as new account requests do: every 5 minutes over the control channel; the count of
+// those not yet 확인함 goes to the page (the gear's badge), and each one not announced before brings one notice
+// "오류 신고 N건" here and on a connected phone. The ids announced are kept in ui.json (seenReports).
+let reportTimer = null;
+let reportCount = 0;
+function reportsSeen(reports) {
+  const open = reports.filter((x) => !x.acked);
+  if (open.length !== reportCount) { reportCount = open.length; send('wa:reports-count', reportCount); }
+  const seen = new Set((readJsonFile(uiFile()) || {}).seenReports || []);
+  const fresh = open.filter((x) => !seen.has(x.id));
+  if (!fresh.length) return [];
+  try { saveUi({ seenReports: [...new Set([...seen, ...open.map((x) => x.id)])].slice(-300) }); } catch (err) { log(`seen reports not saved: ${err.message}`); }
+  return fresh;
+}
+async function checkReports() {
+  if (!hub || userMode() !== 'tmux' || !last.status || !last.status.ok || isLocalHub()) return;
+  const R = require('./lib/report');
+  const r = R.parseReportsScript((await hub.control.run(R.REPORTS_SCRIPT, 20000)).out);
+  if (!r.admin || !r.reports) return;
+  const fresh = reportsSeen(r.reports);
+  if (!fresh.length) return;
+  const title = `오류 신고 ${fresh.length}건`;
+  const body = fresh.slice(0, 3).map((x) => `${x.name || x.username}: ${x.text.replace(/\s+/g, ' ').slice(0, 60)}`).join('\n');
+  if (phone) phone.alert({ kind: 'report', at: Date.now(), title, body });
+  if (!Notification.isSupported()) return;
+  const n = toast({ title, body: `${body.slice(0, 180)} · 누르면 오류 신고 목록을 엽니다` });
+  toasts.add(n);
+  n.on('close', () => toasts.delete(n));
+  n.on('click', () => { toasts.delete(n); if (win) { if (win.isMinimized()) win.restore(); win.focus(); send('wa:reports-open'); } });
+  n.show();
+}
+const runReportCheck = () => checkReports().catch((err) => log(`reports check: ${err.message}`));
+function startReportChecks() {
+  if (reportTimer) return;
+  setTimeout(runReportCheck, 40000); // after the first polls have connected
+  reportTimer = setInterval(runReportCheck, 5 * 60 * 1000);
+}
+const checkReportsSoon = () => setTimeout(runReportCheck, 1000);
+ipcMain.handle('wa:reports-count', () => reportCount);
+
+// A new account reached with this PC's key only (SSO) on the work server `info` (lib/siteserver.js): tested
+// against the pinned host keys, the server's keys written to the user's known_hosts, the profile saved, and the
+// app connects.
+async function keyAccount(info, user, lead) {
   const setup = require('./lib/setup');
   const { saveOwn, newProfile } = require('./lib/config');
-  const p = newProfile({ host: ed.server.host, port: ed.server.port, user, identityFile: setup.keyPath({ ssh: {} }) });
+  if (!info) throw new Error(NO_SITE_SERVER);
+  const p = newProfile({ host: info.host, port: info.port, user, identityFile: setup.keyPath({ ssh: {} }) });
   const pin = pinned(p);
   let t = { ok: false };
   for (let i = 0; i < 3 && !t.ok; i++) { // the account was made a moment ago: give sshd a breath
     t = await setup.testConnection(sshPath(), pin);
     if (!t.ok && t.error !== 'unreachable') await new Promise((r) => setTimeout(r, 1500));
   }
-  if (!t.ok) throw new Error(t.error === 'unreachable' ? `${lead} 작업 서버에 접속하지 못했습니다. 네트워크(VPN)를 확인하고 다시 SSO로 로그인을 누르세요`
-    : `${lead} 처음 접속이 되지 않았습니다(${t.error}). 잠시 뒤 다시 SSO로 로그인을 누르세요`);
+  if (!t.ok) throw new Error(t.error === 'unreachable' ? `${lead} 작업 서버에 접속하지 못했습니다. 네트워크(VPN)를 확인하고 다시 회사 계정(SSO)으로 시작을 누르세요`
+    : `${lead} 처음 접속이 되지 않았습니다(${t.error}). 잠시 뒤 다시 회사 계정(SSO)으로 시작을 누르세요`);
   if (!t.work) p.paths.work = '';
   rememberHostKeys(pin);
   saveOwn(ownConfigPath(), [p], p.name, { ui: { mode: 'tmux' } });
   finishSetup();
 }
 
-// The gate's key file and the pinned host keys file (lib/edition.js), both in userData.
-const gateFiles = (ed) => [require('./lib/edition').gateKeyFile(ed, app.getPath('userData')), require('./lib/edition').knownHostsFile(ed, app.getPath('userData'))];
-
-// An internal build's own server trusts only the host keys the build carries, until a first login worked: a
-// copy of `p` with ssh.knownHostsFile (lib/remote.js sshArgs: StrictHostKeyChecking=yes). Any other server,
-// or an external build, keeps p as it is. Never saved: the profile keeps the user's known_hosts.
+// An internal build's work server (siteServer) trusts only the host keys this PC was given with it, until a
+// first login worked: a copy of `p` with ssh.knownHostsFile (userData/site_known_hosts; lib/remote.js sshArgs:
+// StrictHostKeyChecking=yes). Any other server, no site server, or an external build keeps p as it is. Never
+// saved: the profile keeps the user's known_hosts.
 function pinned(p) {
-  const ed = edition();
-  if (ed.edition !== 'internal' || !p.ssh || p.ssh.host !== ed.server.host || (Number(p.ssh.port) || 22) !== ed.server.port) return p;
+  const s = edition().edition === 'internal' ? siteServer() : null;
+  if (!s || !p.ssh || p.ssh.host !== s.host || (Number(p.ssh.port) || 22) !== s.port) return p;
   const c = JSON.parse(JSON.stringify(p));
-  c.ssh.knownHostsFile = gateFiles(ed)[1];
+  c.ssh.knownHostsFile = require('./lib/siteserver').knownHostsFile(s, app.getPath('userData'));
   return c;
 }
 
-// After a pinned login worked: the build's host keys go into the user's own known_hosts when it has no line for
-// that server yet, so the later connections (accept-new) can no longer take a stranger's key first.
+// After a pinned login worked: the site server's host keys go into the user's own known_hosts when it has no
+// line for that server yet, so the later connections (accept-new) can no longer take a stranger's key first.
 function rememberHostKeys(p) {
-  const ed = edition();
-  if (!p.ssh || !p.ssh.knownHostsFile || ed.edition !== 'internal') return;
+  const s = edition().edition === 'internal' ? siteServer() : null;
+  if (!p.ssh || !p.ssh.knownHostsFile || !s) return;
   const file = path.join(os.homedir(), '.ssh', 'known_hosts');
-  const host = ed.server.port === 22 ? ed.server.host : `[${ed.server.host}]:${ed.server.port}`;
+  const host = s.port === 22 ? s.host : `[${s.host}]:${s.port}`;
   try {
     if (fs.existsSync(file)) {
       const r = require('child_process').spawnSync(process.env.WA_SSH_KEYGEN || openSsh('ssh-keygen'), ['-F', host, '-f', file], { windowsHide: true });
       if (r.status !== 1) return; // 0: the server is known already (kept as it is); anything else: not sure, leave it
     }
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    const text = require('./lib/edition').knownHostsText(ed);
+    const text = require('./lib/siteserver').knownHostsText(s);
     const before = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
     fs.appendFileSync(file, (before && !before.endsWith('\n') ? '\n' : '') + text);
     log(`host keys of ${host} added to known_hosts`);
   } catch (err) { log(`known_hosts not updated: ${err.message}`); }
 }
-
-// 요청 취소 / 새로 요청: forgets the request on this PC (the admins still see it until they decide).
-ipcMain.handle('wa:account-request-cancel', () => {
-  if (!setupMode) throw new Error('not in setup');
-  const r = readAccountRequest();
-  forgetAccountRequest();
-  if (r) log(`account request ${r.id} forgotten on this PC`);
-});
 
 // --- files: Server File Drop (lib/files.js) -------------------------------------------------------
 
@@ -1562,15 +2021,26 @@ ipcMain.handle('wa:file-areas', (e) => {
 // ... and the click: receives the file like "서버에서 받기" (same folder, same transfer queue) and opens it.
 // Only a file directly in a file area; an identical copy already in the receive folder is opened as it is, a
 // different one is never overwritten (name (2).ext).
+const LINK_ALTS_MAX = 9; // the path and its cuts at up to 8 joined rows (LINK_ROWS)
 ipcMain.handle('wa:receive-open', async (e, p) => {
   fromMain(e);
   tmuxOnly();
   const files = require('./lib/files');
   if (!hub || !hub.profile) return { ok: false, reason: '서버에 아직 연결되지 않았습니다' };
-  const hit = typeof p === 'string' && p.length <= 4096 ? files.areaFileOf(hub.profile, require('./lib/remote').userOf(hub.profile), p) : null;
+  // p: the clicked path, or [path, ...the same path cut at the rows it was joined over] (renderer/links.js alts),
+  // tried in that order against one listing of the path's area.
+  const asked = (Array.isArray(p) ? p : [p]).slice(0, LINK_ALTS_MAX);
+  const user = require('./lib/remote').userOf(hub.profile);
+  const hits = asked.map((x) => (typeof x === 'string' && x.length <= 4096 ? files.areaFileOf(hub.profile, user, x) : null));
+  const hit = hits[0];
   if (!hit) return { ok: false, reason: '받을 수 있는 서버 폴더의 파일이 아닙니다' };
-  const entry = (await files.listOutbox(sshPath(), hub.profile, hit.area)).find((f) => f.name === hit.name);
+  const listing = await files.listOutbox(sshPath(), hub.profile, hit.area);
+  let entry = null;
+  let cutAt = -1;
+  hits.forEach((h, i) => { if (!entry && h && h.area === hit.area && (entry = files.listedFile(listing, h.name))) cutAt = i; });
   if (!entry) return { ok: false, reason: '서버에 그 파일이 없습니다' };
+  // Received by a cut of the clicked path: the file name is shown, since it is not all of what was underlined.
+  const note = cutAt > 0 ? `받은 파일: ${entry.name}` : undefined;
   if (entry.dir) return { ok: false, reason: '폴더는 열 수 없습니다' };
   const dir = receiveDir();
   fs.mkdirSync(dir, { recursive: true });
@@ -1583,7 +2053,7 @@ ipcMain.handle('wa:receive-open', async (e, p) => {
       let done = 0;
       await files.downloadOne(sshPath(), hub.profile, entry, to, { area: hit.area, signal, onBytes: (n) => { done += n; progress(done, entry.size); } });
       log(`receive-open: ${hit.area}/${entry.name} to ${dir}`);
-    }
+    } else log(`receive-open: ${hit.area}/${entry.name} already in ${dir} as ${pick.name}`);
     return { target: to, downloaded: pick.fresh };
   });
   // Documents open with their default app; what the OS would run or install is only shown in its folder.
@@ -1593,7 +2063,7 @@ ipcMain.handle('wa:receive-open', async (e, p) => {
   }
   const err = await shell.openPath(got.target);
   if (err) { shell.showItemInFolder(got.target); return { ok: false, reason: `열지 못했습니다: ${err}`, path: got.target }; }
-  return { ok: true, path: got.target, downloaded: got.downloaded };
+  return { ok: true, path: got.target, downloaded: got.downloaded, note };
 });
 
 ipcMain.handle('wa:outbox-delete', async (_e, names, area) => {
@@ -1635,9 +2105,11 @@ function embeddedSite() {
   }
 }
 require('./lib/site').use(embeddedSite());
-// The build's default update channel (tools/build-win.sh writes app/site/update.json): 'server' in an
-// internal build, so its PCs keep updating from the work server until they pick another; none -> GitHub.
+// The build's default update channel (tools/build-win.sh writes app/site/update.json): 'site' in an internal
+// build, its PCs updating over HTTPS from the company site (edition().siteOrigin) unless a team member picks
+// 개발 (the work server); none -> GitHub.
 try { require('./lib/update').useDefaultChannel(readJsonFile(path.join(__dirname, 'site', 'update.json')).channel); } catch { /* a public build */ }
+try { require('./lib/update').useSite(edition().siteOrigin); } catch (err) { log(`update: no company site: ${err.message}`); }
 async function loadSite() {
   if (siteAsked || userMode() !== 'tmux' || !hub || !hub.control) return;
   const site = require('./lib/site');
@@ -1792,7 +2264,7 @@ ipcMain.handle('wa:alerts-clear', () => { alerts.length = 0; });
 // on its first good poll; the page hears again whenever the saved token comes or goes.
 const deployAccess = { docker: null, probing: null };
 const deployShown = () => require('./lib/deploy').deployVisible({ mode: userMode(), docker: deployAccess.docker,
-  token: !!savedDeploy().token, connected: !!deploy.api });
+  token: !!savedDeploy().token, connected: !!deploy.api, local: isLocalHub() });
 const sendDeployShown = () => send('wa:deploy-shown', deployShown());
 
 function probeDocker(h) {
@@ -2040,6 +2512,7 @@ ipcMain.handle('wa:vpn-connect', async (_e, input) => {
       if (remember) vpnWrite({ ...acc, password: r.ok ? password : sameAccount ? saved.password : null });
       else vpnWrite({ ...acc, password: null });
     } catch (err) { log(`vpn: could not keep the account: ${err.message}`); }
+    if (r.ok && hub && userMode() === 'tmux' && startupServer(hub.profile)) hub.retryConnection();
     return r;
   } finally {
     vpnBusy = false;
@@ -2064,6 +2537,29 @@ ipcMain.handle('wa:vpn-disconnect', async () => {
 });
 ipcMain.handle('wa:vpn-forget', () => {
   try { fs.rmSync(vpnFile(), { force: true }); return true; } catch { return false; }
+});
+// DBSAFER Agent beside VPN (Windows only, lib/dbsafer.js): work-all starts the agent (Windows asks for administrator
+// rights, the agent's manifest wants them) and shows whether it runs; the login itself happens in the agent's window.
+const dbsaferExe = () => require('./lib/dbsafer').exeCandidates().find((f) => { try { return fs.statSync(f).isFile(); } catch { return false; } }) || null;
+function dbsaferRunning() {
+  const D = require('./lib/dbsafer');
+  return new Promise((resolve) => require('child_process').execFile(sysPath('tasklist.exe'), D.tasklistArgs(),
+    { windowsHide: true, timeout: 10000, maxBuffer: 1 << 20 }, (err, out) => resolve(err ? null : D.runningIn(out))));
+}
+// -> null (not Windows or no agent) | { running: true | false | null (tasklist failed) }
+ipcMain.handle('wa:dbsafer-status', async () => {
+  if (process.platform !== 'win32' || !dbsaferExe()) return null;
+  return { running: await dbsaferRunning() };
+});
+// -> { ok } | { ok: false, running: true } (already up: a second start would only ask for rights again) | { ok: false, reason }
+ipcMain.handle('wa:dbsafer-open', async () => {
+  if (process.platform !== 'win32') return { ok: false, reason: 'Windows PC에서만 열 수 있습니다' };
+  const exe = dbsaferExe();
+  if (!exe) return { ok: false, reason: 'DBSAFER Agent를 찾지 못했습니다' };
+  if (await dbsaferRunning()) return { ok: false, running: true };
+  const err = await shell.openPath(exe); // ShellExecute: Windows shows the agent's administrator prompt
+  if (err) log(`dbsafer: open: ${err}`);
+  return err ? { ok: false, reason: err } : { ok: true };
 });
 // The Windows Settings pages the Wi-Fi switcher links to.
 ipcMain.handle('wa:open-settings', (_e, page) => {
@@ -2385,14 +2881,20 @@ ipcMain.handle('wa:ophosts-containers', async (_e, name, serverId) => {
 // --- settings page --------------------------------------------------------------------------------
 
 const clone = (x) => JSON.parse(JSON.stringify(x));
+// 설정 > 업데이트's 받을 곳 as saved: 개발 (the work server), 사내 (the company site) or 정식 (GitHub).
+const pickedChannel = (c) => (c === 'server' || c === 'site' ? c : 'github');
 
+// The shared settings as the open 설정 page got them: a quick save keeps another PC's newer value of a setting the
+// page did not change (the page still shows the older one).
+let servedSettings = null;
 ipcMain.handle('wa:settings-get', () => {
+  servedSettings = accountSettings();
   const p = clone(hub.profile);
   delete p.sudoPassword;
   return {
     profile: p, autoUpdate: !loadedCfg || loadedCfg.autoUpdate !== false, ui: (loadedCfg && loadedCfg.ui) || {},
     configFile, ownFile: ownConfigPath(), build: build.build, defaultRelease: require('./lib/update').DEFAULT_RELEASE,
-    updateChannel: require('./lib/update').channelOf(p, 'tmux'), lastCheck,
+    updateChannel: require('./lib/update').channelOf(p, 'tmux'), updateSite: !!require('./lib/update').siteOrigin(), lastCheck,
     keyFile: require('./lib/setup').keyPath({ ssh: {} }), hasPassword: !!storedPassword(hub.profile),
   };
 });
@@ -2419,10 +2921,10 @@ ipcMain.handle('wa:settings-save', async (_e, v) => {
   // Hidden in the SSH-session mode: kept as they are, unchecked (an imported value must not block the save).
   if (mode === 'tmux') p.paths = { ...p.paths, work: safePath(v.work, 'work 스크립트 경로'), btop: safePath(v.btop, 'btop 경로') };
   p.tabs = { ...p.tabs, btop: !!v.tabBtop, local: !!v.tabLocal };
-  if (v.btopAtStart !== undefined) p.btopAtStart = !!v.btopAtStart; // per profile (server account): btop window at start, default on; the settings page always sends it (hidden cards too), undefined keeps it
+  if (v.btopAtStart !== undefined) p.btopAtStart = !!v.btopAtStart; // per profile (server account): btop window at start, default off (only a saved true opens it); the settings page always sends it (hidden cards too), undefined keeps it
   p.notify = { ...p.notify, enabled: !!v.notify };
-  // The SSH-session mode always updates from GitHub (channelOf): the choice made for the tmux mode stays.
-  const channel = mode !== 'tmux' || v.updateChannel === undefined ? (p.update || {}).channel : v.updateChannel === 'server' ? 'server' : 'github';
+  // The SSH-session mode always updates from the site or GitHub (channelOf): the choice made for the tmux mode stays.
+  const channel = mode !== 'tmux' || v.updateChannel === undefined ? (p.update || {}).channel : pickedChannel(v.updateChannel);
   p.update = { ...p.update, path: String(v.updatePath || '').trim() || undefined, channel };
   delete p.update.user; // the update-server account of builds before the channels
   // The SSH-session user's work server is never connected to (its card is hidden, maybe never filled in).
@@ -2452,13 +2954,14 @@ ipcMain.handle('wa:settings-save', async (_e, v) => {
 // which reconnects. -> { tools } for the sidebar.
 ipcMain.handle('wa:settings-quick', (_e, v) => {
   if (!hub || !loadedCfg) throw new Error('먼저 처음 설정을 마치세요');
+  const sharedBefore = accountSettings();
   const cur = hub.profile;
   const profiles = clone(loadedCfg.profiles || [cur]);
   let p = profiles.find((x) => x && x.name === cur.name);
   if (!p) { p = clone(cur); profiles.push(p); }
   if (v.updateChannel === 'server') notLocal(); // local mode: server-update-channel
   const server = userMode() === 'tmux';
-  const channel = !server || v.updateChannel === undefined ? (p.update || {}).channel : v.updateChannel === 'server' ? 'server' : 'github';
+  const channel = !server || v.updateChannel === undefined ? (p.update || {}).channel : pickedChannel(v.updateChannel);
   const update = { ...p.update, path: String(v.updatePath || '').trim() || undefined, channel };
   require('./lib/update').releaseDir({ ...p, update }); // throws on a bad release path
   const prevChannel = (cur.update || {}).channel, prevPath = (cur.update || {}).path;
@@ -2489,6 +2992,17 @@ ipcMain.handle('wa:settings-quick', (_e, v) => {
   const before = (cur.update || {});
   if (before.channel !== prevChannel || before.path !== prevPath) checkForUpdate().catch(() => {});
   log('settings saved (in place)');
+  if (servedSettings && sharedBefore) {
+    // A setting the page sent unchanged from what it got, while the account sync changed it meanwhile: the newer one.
+    const after = accountSettings() || {};
+    const keep = {};
+    for (const k of Object.keys({ ...sharedBefore, ...servedSettings })) {
+      if (JSON.stringify(after[k]) === JSON.stringify(servedSettings[k]) && JSON.stringify(sharedBefore[k]) !== JSON.stringify(servedSettings[k])) keep[k] = sharedBefore[k];
+    }
+    if (Object.keys(keep).length) applyAccountSettings(keep);
+  }
+  servedSettings = accountSettings(); // the page now shows what it sent: its next save compares with that
+  accountSaved();
   return { tools: enabledTools(), ui };
 });
 
@@ -2513,7 +3027,7 @@ async function checkForUpdate(extra = {}) {
     const why = u.verdict(m, build.build, process.versions.electron, src.channel);
     const next = why ? null : m.build;
     noteCheck(src.channel, { ...(why || { state: 'available' }), build: m.build });
-    if (next !== updateAvailable) { updateAvailable = next; send('wa:update-available', next); }
+    if (next !== updateAvailable) { updateAvailable = next; send('wa:update-available', next); if (phone) phone.changed(); }
     return { build: build.build, available: updateAvailable, server: m.build, note: why && why.error };
   } catch (err) {
     log(`update check: ${err.stage || 'manifest'} failed: ${err.detail || err.message}`);
@@ -2524,7 +3038,11 @@ async function checkForUpdate(extra = {}) {
 
 function startUpdateChecks() {
   if (firstRunTest) return;
-  const background = () => { if (build.build && hub && !updating) checkForUpdate(); };
+  const background = () => {
+    if (!build.build || !hub || updating) return;
+    if (userMode() === 'tmux' && startupServer(hub.profile) && !last.status?.ok) return;
+    if (!stageStartupUpdate()) checkForUpdate();
+  };
   setTimeout(background, 5000);
   setInterval(background, 10 * 60 * 1000);
   setInterval(autoUpdateTick, 30 * 1000);
@@ -2928,6 +3446,7 @@ async function assistantAct(req, source = 'page') {
   const clean = { verb: String(r.verb || ''), text: String(r.text || ''), label: String(r.label || '').slice(0, 80), mode: 'manual',
     ...(r.verb === 'send' ? { pane: String(r.pane || ''), // text already in the box: cleared or sent as it is, when still the one shown (expect)
       ...(['clear', 'submit'].includes(r.onTyped) ? { onTyped: r.onTyped, expect: String(r.expect || '').slice(0, 4000) } : {}) }
+      : r.verb === 'stop' ? { pane: String(r.pane || '') }
       : r.verb === 'choose' ? { pane: String(r.pane || ''), label: String(r.label || ''), // the option's whole label (a multi-select's: those chosen)
         ...(Array.isArray(r.ns) ? { ns: r.ns.slice(0, 10).map(Number) } : { n: Number(r.n) }),
         title: String(r.title || ''), question: String(r.question || ''), labels: Array.isArray(r.labels) ? r.labels.slice(0, 10).map(String) : [] } // the menu seen
@@ -2956,14 +3475,47 @@ ipcMain.handle('wa:assistant-get', async (_e, fresh) => {
   return assistPublic();
 });
 
-// 폰 연결 (lib/phone.js): the Android app's end, on this PC's Tailscale address only, while 설정 > 폰 연결 is on (per PC,
-// ui.json phone). What the phone sees: the windows with their agents, the 비서 items with what can be handed over, my
-// MRs, the memory level. What it does goes through assistantAct, the 비서 executor and its guards.
+// The legacy mobile relay (lib/phone.js), external edition only, uses this PC's Tailscale address while 설정 > 폰 연결
+// is on (per PC, ui.json phone). What the phone sees: the windows with their agents, the 비서 items with what can be
+// handed over, my MRs, the memory level. What it does goes through assistantAct, the 비서 executor and its guards.
 let phone = null;
+// Internal Android downloads and legacy mobile connections use the account gate (lib/phonegate.js).
+let phoneGate = null; // { key: the hub's connection (lib/phonegate.js gateKey), gate: PhoneGate }
+let phoneShown = false; // what the page was last told (wa:phone-allowed)
+function phoneAllowed() {
+  return !!(phoneGate && hub && !isLocalHub() && userMode() === 'tmux' && phoneGate.key === require('./lib/phonegate').gateKey(hub.profile) && phoneGate.gate.allowed());
+}
+const PHONE_REFUSED = '이 계정에서는 폰 연결을 쓸 수 없습니다';
+function phoneOnly() { if (!phoneAllowed()) throw new Error(PHONE_REFUSED); }
+const internalPhone = () => edition().edition === 'internal';
+// The internal edition's phones sign in with company SSO and reach the work server over the company VPN: no PC relay.
+function legacyPhoneOnly() {
+  phoneOnly();
+  if (internalPhone()) throw new Error(PHONE_REFUSED);
+}
+// Reads the list again when its answer is older than five minutes (force: now). Local mode and the ssh mode have no
+// gate to read: never allowed there. The page hears of a change.
+async function phoneGateCheck(force = false) {
+  const G = require('./lib/phonegate');
+  const key = hub && !isLocalHub() && userMode() === 'tmux' ? G.gateKey(hub.profile) : null;
+  if (!key) phoneGate = null;
+  else if (!phoneGate || phoneGate.key !== key) {
+    const profile = hub.profile;
+    phoneGate = { key, gate: new G.PhoneGate({ log, read: async () => String(await require('./lib/update').sshCat(sshPath(), profile, G.command(), { timeoutMs: 15000 })) }) };
+  }
+  if (phoneGate) await phoneGate.gate.check({ force });
+  const ok = phoneAllowed();
+  if (ok !== phoneShown) {
+    phoneShown = ok;
+    send('wa:phone-allowed', ok);
+    send('wa:phone', phoneStatus());
+  }
+  return ok;
+}
 // The phone app's own updates (lib/apkcache.js): the APK tools/publish-apk.sh put on the work server, cached here.
 let apkCache = null;
 function apkCheck() {
-  if (!hub || isLocalHub()) return; // local mode: phone-apk-cache (no /srv of a team server)
+  if (!hub || isLocalHub() || !phoneAllowed()) return; // local mode: phone-apk-cache (no /srv of a team server)
   const update = require('./lib/update');
   const A = require('./lib/apkcache');
   const profile = hub.profile;
@@ -2972,83 +3524,6 @@ function apkCheck() {
     read: () => update.sshCat(sshPath(), profile, A.manifestCommand(), { timeoutMs: 15000 }),
     download: (m, onData, signal) => update.sshCat(sshPath(), profile, A.fileCommand(m.file), { timeoutMs: 10 * 60 * 1000, sink: onData, signal }),
   });
-}
-// 아이폰 설치 (lib/ipacache.js): the iPhone app tools/publish-ipa.sh put on the work server, cached here like the APK, and
-// served over HTTPS on this PC's Tailscale name (lib/phone.js serveIos) with the certificate `tailscale cert` gets.
-let ipaCache = null;
-function ipaCheck() {
-  if (!hub || isLocalHub() || process.platform !== 'win32') return; // local mode: phone-apk-cache // only a Windows PC serves iPhones (the certificate needs tailscale.exe)
-  const update = require('./lib/update');
-  const I = require('./lib/ipacache');
-  const profile = hub.profile;
-  if (!ipaCache) ipaCache = new I.IpaCache({ dir: path.join(app.getPath('userData'), 'ios'), log, onChange: () => { if (phone) send('wa:phone', phoneStatus()); } });
-  ipaCache.check({
-    read: () => update.sshCat(sshPath(), profile, I.manifestCommand(), { timeoutMs: 15000 }),
-    download: (m, onData, signal) => update.sshCat(sshPath(), profile, I.fileCommand(m.file), { timeoutMs: 10 * 60 * 1000, sink: onData, signal }),
-  });
-}
-const phoneIpa = () => {
-  const cur = ipaCache ? ipaCache.current() : null;
-  const f = ipaCache ? ipaCache.file() : null;
-  return cur && f ? { file: f, version: cur.version, bundleId: cur.bundleId } : null;
-};
-// The certificate: Windows only (tailscale.exe as the Tailscale guide finds it). `tailscale cert` writes it into
-// <userData>/ios-https; tailscaled keeps it and renews it, so it runs again only near its end (RENEW_MS) or when the
-// name changed. error: 'windows' | 'notailscale' | 'nohttps' (the tailnet's HTTPS certificates are off) | 'denied' |
-// 'failed' | 'inuse'. A failure is tried again after 30 minutes, or at once from 아이폰 설치 QR.
-const iosTls = { name: null, until: 0, error: null, at: 0, busy: null };
-function iosHttpsCheck(force = false) {
-  if (!phone || !phone.server) return Promise.resolve();
-  const now = Date.now();
-  const I = require('./lib/ipacache');
-  const serving = !!phone.ios && phone.ios.name === iosTls.name;
-  const wait = serving && iosTls.until - now > I.RENEW_MS ? 6 * 3600 * 1000 : 30 * 60 * 1000;
-  if (!force && (serving || iosTls.error) && now - iosTls.at < wait) return Promise.resolve();
-  if (!iosTls.busy) iosTls.busy = iosHttpsRun().catch((err) => { log(`ios https: ${err.message}`); if (!phone || !phone.ios) iosTls.error = 'failed'; }).finally(() => {
-    iosTls.at = Date.now();
-    iosTls.busy = null;
-    if (phone) send('wa:phone', phoneStatus());
-  });
-  return iosTls.busy;
-}
-async function iosHttpsRun() {
-  const T = require('./lib/tailscale');
-  const I = require('./lib/ipacache');
-  // A failed check while serving a certificate still good keeps it (logged): it is tried again in 30 minutes.
-  const fail = async (error) => {
-    if (error !== 'windows' && phone && phone.ios && iosTls.until > Date.now()) { log(`ios https: ${error}; keeps serving the certificate it has`); return; }
-    iosTls.error = error;
-    if (phone) await phone.serveIos(null);
-  };
-  if (process.platform !== 'win32') return fail('windows');
-  const exe = tsExe();
-  if (!exe) return fail('notailscale');
-  const st = await tsRun(exe, ['status', '--json', '--peers=false'], 10000);
-  if (T.parseStatus(st.out).state !== 'Running') return fail('notailscale');
-  const name = T.certDomain(st.out);
-  if (!name) return fail('nohttps');
-  const dir = path.join(app.getPath('userData'), 'ios-https');
-  const crt = path.join(dir, 'tls.crt');
-  const key = path.join(dir, 'tls.key');
-  const read = () => { try { return { cert: fs.readFileSync(crt, 'utf8'), key: fs.readFileSync(key, 'utf8') }; } catch { return null; } };
-  let tls = read();
-  if (!tls || I.certCheck(tls.cert, name).renew) {
-    fs.mkdirSync(dir, { recursive: true });
-    const r = await tsRun(exe, ['cert', '--cert-file', crt, '--key-file', key, name], 3 * 60 * 1000);
-    if (r.err) {
-      log(`ios https: tailscale cert ${name}: ${T.lastLine(`${r.out}\n${r.err.message}`)}`);
-      return fail(T.certFailure(`${r.out}\n${r.err.message}`));
-    }
-    log(`ios https: certificate for ${name}`);
-    tls = read();
-  }
-  const c = tls ? I.certCheck(tls.cert, name) : { ok: false };
-  if (!c.ok) return fail('failed');
-  Object.assign(iosTls, { name, until: c.until });
-  if (!phone) return undefined;
-  const ok = await phone.serveIos({ ...tls, name });
-  iosTls.error = ok ? null : phone.iosError === 'inuse' ? 'inuse' : 'failed';
-  return undefined;
 }
 const phoneOn = () => !!((readJsonFile(uiFile()) || {}).phone || {}).enabled;
 // A window's wait as the phone reads it, one rule with the sidebar (renderer/common.js askOf): the hook's, or else a
@@ -3064,6 +3539,37 @@ function phoneAgentStatus(x) {
   const asks = require('./renderer/common').paneAsks(x);
   return asks ? 'waiting' : x.status === 'waiting' ? 'idle' : x.status || null;
 }
+// The sidebar's project order and 즐겨찾기 as the page shows them (renderer.js sendPhoneOrder: ordered(), favorites), so
+// the phone lists projects the same way; null until the page sends them.
+// phoneOrderLive: the page now showing sent it, so it listens for stars (it subscribes before its first send).
+let phoneOrder = null;
+let phoneOrderLive = false;
+ipcMain.on('wa:phone-order', (_e, x) => {
+  if (!phoneAllowed()) return;
+  const keys = (a) => (Array.isArray(a) ? a.filter((k) => typeof k === 'string').slice(0, 2000) : []);
+  phoneOrder = { order: keys(x && x.order), favorites: keys(x && x.favorites) };
+  phoneOrderLive = true;
+  if (phone) phone.changed();
+});
+// A star tapped on the phone: the page sets 즐겨찾기 as its own star does and sends the order again; the phone's next
+// state already has the star.
+function phoneFavorite({ key, on }) {
+  if (!(last.tree || []).some((p) => p.key === key)) throw new Error('그 프로젝트를 찾지 못했습니다');
+  if (!phoneOrder || !phoneOrderLive || !win || win.isDestroyed()) throw new Error('잠시 뒤 다시 시도해 주세요'); // the page is (re)loading
+  phoneOrder.favorites = [...phoneOrder.favorites.filter((k) => k !== key), ...(on ? [key] : [])];
+  send('wa:phone-favorite', { key, on });
+  if (phone) phone.changed();
+  return true;
+}
+// Projects dragged into a new order on the phone: the page makes it the sidebar's custom order, as a drag there does.
+function phoneOrderSet({ keys }) {
+  const known = (last.tree || []).map((p) => p.key);
+  if (!phoneOrder || !phoneOrderLive || !win || win.isDestroyed()) throw new Error('잠시 뒤 다시 시도해 주세요'); // the page is (re)loading
+  phoneOrder.order = require('./lib/phone').projectOrder(keys, known, phoneOrder.order);
+  send('wa:phone-project-order', phoneOrder.order);
+  if (phone) phone.changed();
+  return true;
+}
 function phoneState() {
   const W = require('./renderer/assistant'); // its pure part: the same items and suggestions as the page
   const tree = last.tree || [];
@@ -3074,15 +3580,52 @@ function phoneState() {
   const mem = memPublic();
   return {
     at: Date.now(), host: hub ? require('./lib/remote').hostLabel(hub.profile) : '', connected: !!(last.status && last.status.ok),
+    capabilities: { aiFlow: true }, // AI 칸 추가 on AI Flow with this PC's link (phonePaneAdd, phoneAiFlowStatus)
     projects: tree.map((p) => ({ key: p.key, name: p.name, session: p.session, windows: p.windows.map((w) => ({
       index: w.index, name: w.name, claude: !!w.claude, codex: !!w.codex,
       agents: (w.agents || []).map((x) => ({ kind: x.kind, pane: x.pane, status: phoneAgentStatus(x), folder: x.folder || null, name: x.name || null })),
       awaiting: phoneAwaiting(w) })) })),
+    ...(phoneOrder ? { order: phoneOrder.order, favorites: phoneOrder.favorites } : {}), // the sidebar's order, 즐겨찾기 (project keys)
     assistant: { at: a.at, error: a.error, groups: W.groups(tree, items, (p) => p.name), actions: a.actions },
     mr: { connected: mr.connected, rows: (mr.rows || []).slice(0, 20) },
     mem: { level: mem.level, alerts: (mem.alerts || []).map((x) => x.text) },
     app: apkCache ? apkCache.current() : null, // the APK /app.apk serves: the phone installs it when it is newer
+    // PC 업데이트 on the phone: offered when available is newer than build; open: what the restart closes, in words.
+    pcUpdate: { build: build.build, available: updateAvailable || null, open: require('./lib/phone').pcUpdateOpen(autoUpdateOpen()), busy: updating },
   };
+}
+// PC 업데이트 from the phone (op 'pc-update'): 지금 업데이트 with restart, without the PC's dialogs (the phone has
+// confirmed what closes; a running deploy refuses it instead). The answer goes out before the restart.
+// open: what the phone's confirm named; what a restart closes is read again now, and anything opened since refuses it.
+async function phoneUpdate({ restart, open }) {
+  const P = require('./lib/phone');
+  const no = P.pcUpdateRefusal({ dev: !build.build, updating, deploys: deploying().length, transfers: transfersPending,
+    open: P.pcUpdateOpen(autoUpdateOpen()), confirmed: open || [] });
+  if (no) throw new Error(no);
+  log('update: restart requested from the phone');
+  updating = true;
+  if (phone) phone.changed();
+  let leaving = false;
+  try {
+    if (!updateAvailable) await checkForUpdate();
+    if (!updateAvailable) throw new Error(P.pcUpdateFailure(null));
+    // Already installed by 사용 중 자동 업데이트: straight to the restart, as 지금 업데이트 does.
+    const ready = autoReady && autoReady === updateAvailable && bootPicks(autoReady);
+    const r = ready ? { state: 'installed', build: autoReady } : await runUpdate(hub.profile, userMode());
+    if (!ready) noteCheck(require('./lib/update').channelOf(hub.profile, userMode()), r);
+    const selected = r.state === 'installed' && bootPicks(r.build);
+    if (selected) autoReady = r.build;
+    const why = P.pcUpdateFailure(r, selected);
+    if (why) throw new Error(why);
+    if (restart) {
+      leaving = true;
+      log(`update: restarting into ${r.build} (from the phone)`);
+      setTimeout(relaunchApp, 1000); // the answer reaches the phone first
+    }
+    return { ok: true, build: r.build };
+  } finally {
+    if (!leaving) { updating = false; if (phone) phone.changed(); }
+  }
 }
 // The end of a window's pane as plain text (its last 80 lines), for answering from the phone: the agent pane the
 // phone names (one of the window's agents: a window can run several Claudes, and the phone shows and answers the
@@ -3098,10 +3641,37 @@ async function phoneScreen({ session, window, pane }) {
     if (!/^%\d+$/.test(String(pane)) || !(win.agents || []).some((a) => a.pane === pane)) throw new Error('그 AI를 찾지 못했습니다');
     t = pane;
   }
-  const r = await hub.control.run(`tmux capture-pane -p -J -t '${t}' -S -80 2>/dev/null || echo WA_NOPANE\n`, 10000);
+  const r = await hub.control.run(require('./lib/phone').screenScript(t), 10000); // a question hidden under Claude's scrolled view is brought into sight
   const text = String(r.out || '').replace(/\s+$/, '');
   if (text === 'WA_NOPANE') throw new Error('그 창을 찾지 못했습니다');
   return text.split('\n').slice(-80).join('\n').slice(-12000);
+}
+// The phone's AI 칸 추가: a window the sidebar shows gets a new pane running Claude, Codex or a shell. The account is the
+// window's own: the config folder of its agent of that kind in the active pane, else its first one, else the default.
+// provider 'ai-flow': Claude or Codex on that AI Flow model with this PC's link, as 사용량's AI Flow card starts one.
+async function phonePaneAdd({ session, window, kind, provider, model }) {
+  tmuxOnly();
+  if (!['claude', 'codex', 'shell'].includes(kind)) throw new Error('무엇을 띄울지 골라 주세요');
+  const w = Number.isInteger(window) ? window : null;
+  const win = (last.tree || []).filter((p) => p.session === session).flatMap((p) => p.windows).find((x) => x.index === w);
+  if (!win) throw new Error('그 창을 찾지 못했습니다');
+  if (provider === 'ai-flow') {
+    if (kind === 'shell') throw new Error('AI Flow로는 Claude나 Codex만 띄울 수 있습니다');
+    const flow = require('./lib/ai-flow');
+    const connection = currentAiFlowConnection();
+    const found = typeof model === 'string' && (await flow.models(connection)).find((m) => m.alias === model && m.clients.includes(kind));
+    if (!found) throw new Error('이 AI Flow 모델은 쓸 수 없습니다. 목록을 새로 읽어 주세요');
+    const { token } = await flow.session(connection, kind, found.alias);
+    const pane = await hub.addAiFlowPane(String(session), w, connection, token, kind, found.alias, found.displayName);
+    log(`phone: ${kind} on AI Flow (${found.alias}) in a new pane ${pane} of ${session}:${w}`);
+    return pane;
+  }
+  const same = (win.agents || []).filter((a) => a.kind === kind && a.folder);
+  const pick = same.find((a) => a.pane === win.activePane) || same[0];
+  const configDir = pick && /^\.[A-Za-z0-9._-]{1,40}$/.test(pick.folder) ? pick.folder : '';
+  const pane = await hub.addAgentPane(String(session), w, kind, configDir);
+  log(`phone: ${kind}${configDir ? ` ~/${configDir}` : ''} in a new pane ${pane} of ${session}:${w}`);
+  return pane;
 }
 // 답할 것 on the phone: the Claude panes of the sidebar's windows waiting on the person, with the menu on their screen
 // (lib/phone.js pending), every pane captured in one run over the control channel.
@@ -3135,38 +3705,72 @@ async function phoneHistory({ session, window, pane, before }) {
   }
   return page;
 }
-// 남은 일 요약 (lib/summary.js) of a Claude pane, for the page and the phone: the same pane checks as phoneHistory; the
-// transcript is read over the control channel (quick), the summary runs over an ssh of its own (seconds to a minute).
-let summarizer = null;
-async function paneSummary({ session, window, pane, fresh }) {
+// Summarize the exact pane on the company model. Keep the phone relay's prompt format and cache
+// independent of the desktop summary.
+const paneSummaries = new WeakMap();
+async function paneSummary({ session, window, pane, fresh }, { relay = false } = {}) {
   tmuxOnly();
+  const h = hub;
   const w = Number.isInteger(window) ? window : null;
   const win = (last.tree || []).filter((p) => p.session === session).flatMap((p) => p.windows).find((x) => x.index === w);
   if (!win) throw new Error('그 창을 찾지 못했습니다');
   const agent = /^%\d+$/.test(String(pane)) ? (win.agents || []).find((a) => a.pane === pane) : null;
   if (!agent) throw new Error('그 AI를 찾지 못했습니다');
-  if (agent.kind !== 'claude') return { none: true };
+  if (agent.kind !== 'claude' && (agent.kind !== 'codex' || relay)) return { none: true };
   const S = require('./lib/summary');
-  if (!summarizer) {
-    summarizer = new S.Summarizer({
+  let runners = paneSummaries.get(h);
+  if (!runners) { runners = {}; paneSummaries.set(h, runners); }
+  const key = relay ? 'relay' : 'desktop';
+  if (!runners[key]) {
+    runners[key] = new S.Summarizer({
       lang: () => language().lang,
-      read: (p, kept) => S.readTranscript(async (script) => (await hub.control.run(script, 15000)).out, p, kept),
-      run: async (prompt) => S.parseRun(await runOn(serverOf('main'), S.runScript(prompt), (S.RUN_TIMEOUT_S + 30) * 1000)),
+      withDoing: !relay,
+      read: (p, kept, kind) => S.readTranscript(async (script) => (await h.control.run(script, 15000)).out, p, kept, kind),
+      run: (prompt) => runWorkServerModel(h, prompt),
     });
   }
   const t0 = Date.now();
-  const r = S.view(await summarizer.summarize(pane, { fresh: fresh === true }));
+  const r = S.view(await runners[key].summarize(pane, { kind: agent.kind, fresh: fresh === true }));
+  if (h !== hub) throw new Error('작업 서버 연결이 바뀌었습니다');
   if (!r.none && !r.cached) log(`summary ${session}:${w} ${pane}: ${Date.now() - t0} ms`);
   return r;
 }
-ipcMain.handle('wa:pane-summary', (_e, x) => paneSummary(x && typeof x === 'object' ? { session: String(x.session || ''), window: Number(x.window), pane: x.pane, fresh: x.fresh } : {}));
+ipcMain.handle('wa:pane-summary', (e, x) => {
+  fromMain(e);
+  return paneSummary(x && typeof x === 'object' ? { session: String(x.session || ''), window: Number(x.window), pane: x.pane, fresh: x.fresh } : {});
+});
+const phonePaneSummary = (target) => paneSummary(target, { relay: true });
 // 사용량 for the phone: the last read while under a minute old (fresh, the phone's 새로 읽기: ten seconds), else a read
 // like the page's own refresh (no logins asked).
 let phoneUsageRead = null;
 async function phoneUsage({ fresh } = {}) {
-  if (usageLast && Date.now() - usageLast.at < (fresh ? 10000 : 60000)) return usageLast;
+  const cost = phoneAiFlowCost(fresh === true);
+  if (usageLast && Date.now() - usageLast.at < (fresh ? 10000 : 60000)) return { ...usageLast, aiFlow: await cost };
   if (!phoneUsageRead) phoneUsageRead = readUsage(false).then(() => usageLast).finally(() => { phoneUsageRead = null; });
-  return phoneUsageRead;
+  const [accounts, aiFlow] = await Promise.all([phoneUsageRead, cost]);
+  return { ...accounts, aiFlow };
+}
+// This month's AI Flow cost for the phone's 사용량 while this PC is linked: kept five minutes (fresh: ten seconds).
+let phoneCostKept = null;
+async function phoneAiFlowCost(fresh) {
+  let connection;
+  try { connection = currentAiFlowConnection(); } catch { return null; } // not linked, or the link expired: no line
+  if (phoneCostKept && phoneCostKept.token === connection.token && Date.now() - phoneCostKept.at < (fresh ? 10000 : 300000)) return phoneCostKept.value;
+  try {
+    const value = await require('./lib/ai-flow').monthlyUsage(connection);
+    phoneCostKept = { at: Date.now(), token: connection.token, value };
+    return value;
+  } catch { return { unavailable: true }; }
+}
+function phoneAiFlowModels() {
+  tmuxOnly();
+  return require('./lib/ai-flow').models(currentAiFlowConnection());
+}
+// 'ai-flow' through this PC: its own link, which only the PC's 설정 > AI Flow makes or removes.
+function phoneAiFlowStatus() {
+  let linked = false;
+  try { currentAiFlowConnection(); linked = true; } catch { /* not linked or expired */ }
+  return { linked, origin: '', canLink: false, canUnlink: false, pairing: null, error: null };
 }
 // Agent 전환 from the phone: the Claude pane it shows (one of the window's agents, as phoneScreen checks) moves to a
 // registered Claude account of the main server, by the same code as the 사용량 card click (switchAccount, lib/switch.js).
@@ -3222,6 +3826,11 @@ function phoneDownload({ area, file, dest, signal: outer, onBytes }) {
     files.downloadOne(sshPath(), hub.profile, file, dest, { area: areaOf(area), signal: AbortSignal.any([own, outer]),
       onBytes: (n) => { done += n; progress(done, file.size); onBytes(n); } }));
 }
+// 'exists' from the phone: a photo it sent before is not sent again while its file is still on the server.
+function phoneExists({ paths }) {
+  tmuxOnly();
+  return require('./lib/files').filesExist(sshPath(), hub.profile, paths);
+}
 // The phone never replaces a file on the server: a name already there gets " (2)", " (3)", ... (files.freePath), and the
 // path the phone puts in its reply box is that final one.
 async function phoneUpload({ path: p, signal }) {
@@ -3229,64 +3838,125 @@ async function phoneUpload({ path: p, signal }) {
   return uploadPaths([await require('./lib/files').freePath(sshPath(), hub.profile, p)], true, undefined, signal);
 }
 async function startPhone() {
-  if (!phoneOn() || !hub || userMode() !== 'tmux') { if (phone) { await phone.stop(); phone = null; send('wa:phone', phoneStatus()); } return phoneStatus(); }
+  await phoneGateCheck();
+  if (internalPhone() || !phoneAllowed() || !phoneOn() || !hub || userMode() !== 'tmux') { if (phone) { await phone.stop(); phone = null; send('wa:phone', phoneStatus()); } return phoneStatus(); }
   if (!phone) {
     const { PhoneLink } = require('./lib/phone');
-    phone = new PhoneLink({ dir: app.getPath('userData'), name: require('os').hostname(), log, getState: phoneState, screen: phoneScreen, history: phoneHistory, summary: paneSummary, pending: phonePending, paneName,
-      act: (req) => assistantAct(req, 'phone'), apk: () => (apkCache ? apkCache.file() : null), ipa: phoneIpa,
+    phone = new PhoneLink({ dir: app.getPath('userData'), name: require('os').hostname(), log, getState: phoneState, screen: phoneScreen, history: phoneHistory, summary: phonePaneSummary, pending: phonePending, paneName, paneAdd: phonePaneAdd, favorite: phoneFavorite,
+      aiFlowStatus: phoneAiFlowStatus, aiFlowModels: phoneAiFlowModels, order: phoneOrderSet, pcUpdate: phoneUpdate,
+      act: (req) => assistantAct(req, 'phone'), apk: () => (apkCache ? apkCache.file() : null),
       mrs: ({ refresh }) => { if (refresh) mrRefresh(); return mrState(); }, usage: phoneUsage, switchAccount: phoneSwitch, btop: phoneBtop,
       btopServers: () => (userMode() === 'tmux' ? btopChoices() : []), groupMrs: phoneGroupMrs, mrPipeline: phoneMrPipeline,
-      files: phoneFiles, download: phoneDownload, upload: phoneUpload });
+      files: phoneFiles, download: phoneDownload, upload: phoneUpload, exists: phoneExists });
     phone.on('change', () => send('wa:phone', phoneStatus()));
+    send('wa:phone-order-ask'); // the page sends its order again, even when unchanged since its last send
     phone.on('paired', (d) => send('wa:phone-paired', d));
     phone.on('pair-request', (d) => send('wa:phone-pair-request', d));
   }
   const wasOn = !!phone.server;
   const st = await phone.start();
-  if (!wasOn && st.on) { apkCheck(); ipaCheck(); } // a link (re)started: a phone may connect soon
-  if (st.on && !phone.ios) iosHttpsCheck(); // 아이폰 설치's HTTPS (again after an address change); a failure waits 30 minutes
+  if (!wasOn && st.on) apkCheck(); // a link (re)started: a phone may connect soon
   return st;
 }
-function phoneStatus() {
-  const apk = apkCache ? apkCache.current() : null; // 앱 설치 QR needs it
-  const ios = { ipa: ipaCache ? ipaCache.current() : null, name: iosTls.name, error: iosTls.error, busy: !!iosTls.busy };
-  return phone ? { enabled: phoneOn(), ...phone.status(), apk, iosApp: ios } : { enabled: phoneOn(), on: false, error: null, devices: [], connected: [], address: null, apk, iosApp: ios };
+// startHub: another account, profile or mode. A link paired under the previous connection must not drive the new
+// one until the next 30 s tick, so it stops now and startPhone reads the new connection's gate (and starts it again
+// when allowed there). The same connection (a save that changed nothing of it) keeps its link.
+function phoneHubChanged() {
+  const key = hub && !isLocalHub() && userMode() === 'tmux' ? require('./lib/phonegate').gateKey(hub.profile) : null;
+  if (phoneGate ? phoneGate.key === key : !phone) return;
+  phoneGate = null;
+  const old = phone;
+  phone = null;
+  if (phoneShown) { phoneShown = false; send('wa:phone-allowed', false); }
+  send('wa:phone', phoneStatus());
+  Promise.resolve(old && old.stop()).catch((err) => log(`phone stop: ${err.message}`))
+    .then(() => startPhone()).catch((err) => log(`phone: ${err.message}`));
 }
-setInterval(() => { if (phone) { phone.heartbeat(); startPhone().catch((err) => log(`phone: ${err.message}`)); } }, 30000); // Tailscale may come up later
-setInterval(() => { if (phone) { apkCheck(); ipaCheck(); iosHttpsCheck(); } }, 5 * 60 * 1000); // a newly published APK or IPA reaches the PCs within five minutes (a small manifest read over ssh)
+function phoneStatus() {
+  if (!phoneAllowed()) return { allowed: false, enabled: false, on: false, error: null, devices: [], connected: [], address: null, apk: null };
+  const apk = apkCache ? apkCache.current() : null; // 앱 설치 QR needs it
+  const base = { allowed: true, enabled: phoneOn(), apk };
+  return phone ? { ...base, ...phone.status() } : { ...base, on: false, error: null, devices: [], connected: [], address: null };
+}
+// Tailscale may come up later; the gate's answer is read again every five minutes (lib/phonegate.js), so a link starts
+// or stops by itself when the list changes.
+setInterval(() => { if (phone) phone.heartbeat(); startPhone().catch((err) => log(`phone: ${err.message}`)); }, 30000);
+setInterval(() => { if (phone) apkCheck(); }, 5 * 60 * 1000);
 ipcMain.handle('wa:phone-status', () => phoneStatus());
+ipcMain.handle('wa:phone-allowed', () => phoneGateCheck().catch(() => phoneAllowed()));
 ipcMain.handle('wa:phone-enable', async (_e, on) => {
+  legacyPhoneOnly();
   saveUi({ phone: { ...((readJsonFile(uiFile()) || {}).phone || {}), enabled: !!on } });
   await startPhone();
   return phoneStatus();
 });
-ipcMain.handle('wa:phone-pair', () => { if (!phone) throw new Error('폰 연결이 켜져 있지 않습니다'); return JSON.stringify(phone.startPairing()); });
-ipcMain.handle('wa:phone-pair-cancel', () => { if (phone) phone.cancelPairing(); });
-// 앱 설치 QR: a download link for a phone without the app (lib/phone.js startInstall), with the build it serves.
-ipcMain.handle('wa:phone-install-qr', () => {
+ipcMain.handle('wa:phone-pair', () => { legacyPhoneOnly(); if (!phone) throw new Error('폰 연결이 켜져 있지 않습니다'); return JSON.stringify(phone.startPairing()); });
+ipcMain.handle('wa:phone-pair-cancel', () => { if (phone && phoneAllowed()) phone.cancelPairing(); });
+// The internal work server issues temporary APK links independently of PC pairing.
+ipcMain.handle('wa:phone-install-qr', async (event) => {
+  fromMain(event);
+  if (event.senderFrame !== win.webContents.mainFrame) throw new Error('invalid sender');
   notLocal(); // local mode: phone-apk-cache
+  phoneOnly();
+  if (edition().edition === 'internal') {
+    const A = require('./lib/apkcache');
+    const h = hub;
+    const server = siteServer();
+    if (!server) throw new Error(NO_SITE_SERVER);
+    if (!A.qrServer(h.profile, server)) throw new Error('사내 VPN용 안드로이드 설치 링크를 받지 못했습니다.');
+    const raw = await require('./lib/update').sshCat(sshPath(), pinned(h.profile), A.qrCommand(), { timeoutMs: 8000 });
+    if (hub !== h) throw new Error(PHONE_REFUSED);
+    phoneOnly();
+    const qr = A.parseQr(raw, server.host);
+    if (!qr) throw new Error('사내 VPN용 안드로이드 설치 링크를 받지 못했습니다.');
+    return qr;
+  }
   if (!phone || !phone.server) throw new Error('폰 연결이 켜져 있지 않습니다');
   const cur = apkCache ? apkCache.current() : null;
   const f = apkCache ? apkCache.file() : null;
   if (!cur || !f || !fs.existsSync(f)) { apkCheck(); throw new Error('PC에 받아 둔 앱 설치 파일이 아직 없습니다. 잠시 뒤 다시 눌러 주세요.'); }
   return { ...phone.startInstall(), code: cur.code, sha256: cur.sha256, size: cur.size };
 });
-ipcMain.handle('wa:phone-install-cancel', () => { if (phone) phone.cancelInstall(); });
-// 아이폰 설치 QR: the itms-services link to this PC's manifest, or { error } (renderer/phone.js says what to do). Not
-// ready: the certificate is tried again now (the first `tailscale cert` may take a minute).
-ipcMain.handle('wa:phone-ios-qr', async () => {
-  notLocal(); // local mode: phone-apk-cache
-  if (!phone || !phone.server) throw new Error('폰 연결이 켜져 있지 않습니다');
-  const I = require('./lib/ipacache');
-  if (!phone.ios || iosTls.error) await iosHttpsCheck(true);
-  const base = phone.iosBase();
-  if (!base) return { error: iosTls.error || 'failed', adminUrl: require('./lib/tailscale').HTTPS_ADMIN_URL };
-  const ipa = ipaCache ? ipaCache.current() : null;
-  if (!ipa) { ipaCheck(); return { error: 'noipa' }; }
-  return { url: I.installUrl(`${base}/ios/manifest.plist`), version: ipa.version, build: ipa.build, teamName: ipa.teamName };
+// 아이폰 설치 QR (internal edition): the same work-server helper issues an itms-services link to the IPA it publishes,
+// behind the company proxy's HTTPS; 닫기 revokes it through wa:phone-install-cancel like the Android one.
+const IOS_QR_ERRORS = {
+  noipa: '작업 서버에 아직 아이폰 앱이 없습니다.',
+  busy: '아이폰 설치 링크가 이미 여러 개 열려 있습니다. 잠시 뒤 다시 눌러 주세요.',
+  denied: '이 계정으로는 아이폰 앱을 받을 수 없습니다.',
+};
+ipcMain.handle('wa:phone-ios-qr', async (event) => {
+  fromMain(event);
+  if (event.senderFrame !== win.webContents.mainFrame) throw new Error('invalid sender');
+  notLocal();
+  phoneOnly();
+  const A = require('./lib/apkcache');
+  const h = hub;
+  const fail = '사내 VPN용 아이폰 설치 링크를 받지 못했습니다.';
+  if (edition().edition !== 'internal') throw new Error(fail);
+  const server = siteServer();
+  if (!server) throw new Error(NO_SITE_SERVER);
+  if (!A.qrServer(h.profile, server)) throw new Error(fail);
+  const raw = await require('./lib/update').sshCat(sshPath(), pinned(h.profile), A.iosQrCommand(), { timeoutMs: 8000 });
+  if (hub !== h) throw new Error(PHONE_REFUSED);
+  phoneOnly();
+  const qr = A.parseIosQr(raw);
+  if (!qr || qr.error) throw new Error((qr && IOS_QR_ERRORS[qr.error]) || fail);
+  return qr;
 });
-ipcMain.handle('wa:phone-pair-answer', (_e, ok) => !!(phone && phone.answerPairing(!!ok)));
-ipcMain.handle('wa:phone-remove', (_e, id) => { if (phone) phone.removeDevice(String(id)); return phoneStatus(); });
+ipcMain.handle('wa:phone-install-cancel', async (event, token) => {
+  fromMain(event);
+  if (event.senderFrame !== win.webContents.mainFrame) throw new Error('invalid sender');
+  if (!phoneAllowed()) return;
+  if (edition().edition === 'internal') {
+    const A = require('./lib/apkcache');
+    const profile = hub.profile;
+    if (typeof token === 'string' && A.qrServer(profile, siteServer())) {
+      await require('./lib/update').sshCat(sshPath(), pinned(profile), A.qrCommand(token), { timeoutMs: 5000 });
+    }
+  } else if (phone) phone.cancelInstall();
+});
+ipcMain.handle('wa:phone-pair-answer', (_e, ok) => !!(phone && phoneAllowed() && phone.answerPairing(!!ok)));
+ipcMain.handle('wa:phone-remove', (_e, id) => { phoneOnly(); if (phone) phone.removeDevice(String(id)); return phoneStatus(); });
 
 // 설정 > 폰 연결 > Tailscale 준비 (renderer/phone.js, lib/tailscale.js), Windows only: is Tailscale installed and
 // logged in on this PC, install it with winget, log it in. Fixed arguments through execFile/spawn, no shell.
@@ -3308,13 +3978,17 @@ async function tailscaleStatus() {
   const T = require('./lib/tailscale');
   const exe = tsExe();
   if (!exe) return { windows: true, installed: false, installing: tsInstalling };
-  if (!tsVersion || tsVersion.exe !== exe) { const v = await tsRun(exe, ['version'], 10000); tsVersion = { exe, text: v.err ? null : T.versionOf(v.out) }; }
+  // Read again when the exe changed on disk (Tailscale updated itself or from its tray icon): the old-version warning goes.
+  let mtime = 0;
+  try { mtime = fs.statSync(exe).mtimeMs; } catch { /* below: read again */ }
+  if (!tsVersion || tsVersion.exe !== exe || tsVersion.mtime !== mtime) { const v = await tsRun(exe, ['version'], 10000); tsVersion = { exe, mtime, text: v.err ? null : T.versionOf(v.out) }; }
   const s = await tsRun(exe, ['status', '--json', '--peers=false'], 10000); // exits non-zero when logged out: the JSON is still there
-  return { windows: true, installed: true, version: tsVersion.text, ...T.parseStatus(s.out), loggingIn: !!tsLogin };
+  return { windows: true, installed: true, version: tsVersion.text, outdated: T.outdated(tsVersion.text), minVersion: T.MIN_VERSION, ...T.parseStatus(s.out), loggingIn: !!tsLogin };
 }
-ipcMain.handle('wa:tailscale-status', () => tailscaleStatus());
+ipcMain.handle('wa:tailscale-status', () => { legacyPhoneOnly(); return tailscaleStatus(); });
 // winget asks Windows for admin rights once. No winget, or it failed: the download page opens instead.
 ipcMain.handle('wa:tailscale-install', async () => {
+  legacyPhoneOnly();
   if (process.platform !== 'win32') return { ok: false, reason: 'Windows PC에서만 설치할 수 있습니다' };
   if (tsExe()) return { ok: true, status: await tailscaleStatus() };
   if (tsInstalling) return { ok: false, reason: '이미 설치하고 있습니다' };
@@ -3345,6 +4019,7 @@ ipcMain.handle('wa:tailscale-install', async () => {
 // Plain `tailscale up`, no flags (`login` would start an empty profile and drop this PC's settings): it prints the
 // login link and waits; the link opens in the browser. Flags it refuses: the tray icon's login is the way.
 ipcMain.handle('wa:tailscale-login', async () => {
+  legacyPhoneOnly();
   if (process.platform !== 'win32') return { ok: false, reason: 'Windows PC에서만 쓸 수 있습니다' };
   const T = require('./lib/tailscale');
   const exe = tsExe();
@@ -3401,11 +4076,56 @@ ipcMain.handle('wa:keep-awake', (_e, mode) => {
   return keepAwakeMode();
 });
 
+// 제목 표시줄 자동 숨김 (lib/titlebar.js): saved now, applied at the next start, since a window keeps its frame.
+ipcMain.handle('wa:titlebar', (e) => {
+  const tb = require('./lib/titlebar');
+  const w = BrowserWindow.fromWebContents(e.sender);
+  return { available: tb.available(process.platform), on: tb.wanted(readJsonFile(uiFile())),
+    frameless: !!w && w === win && mainFrameless, maximized: !!w && !w.isDestroyed() && w.isMaximized() };
+});
+ipcMain.handle('wa:set-titlebar', (_e, on) => {
+  const tb = require('./lib/titlebar');
+  saveUi({ titleBarAutoHide: !!on });
+  log(`title bar auto-hide: ${on ? 'on' : 'off'}`);
+  return { on: !!on, changed: tb.frameless(process.platform, { titleBarAutoHide: !!on }) !== mainFrameless };
+});
+ipcMain.handle('wa:window-action', (e, action) => require('./lib/titlebar').windowAction(BrowserWindow.fromWebContents(e.sender), String(action)));
+// While the bar is out: is the mouse still on it (the page gets no mouse events over a drag area on Windows).
+ipcMain.handle('wa:titlebar-hover', (e, height) => {
+  const w = BrowserWindow.fromWebContents(e.sender);
+  if (!w || w.isDestroyed()) return false;
+  return require('./lib/titlebar').onBar(screen.getCursorScreenPoint(), w.getContentBounds(), Math.min(Number(height) || 0, 200));
+});
+
 ipcMain.handle('wa:agent-status', async () => {
   tmuxOnly();
   const accounts = require('./lib/accounts');
   const r = await hub.control.run(accounts.agentStatusScript());
   return accounts.parseAgentStatus(r.out);
+});
+// 설정 > Codex 이어가기 (lib/codexfallback.js): the account's state, with the account name and the folder to offer.
+async function codexFallbackState() {
+  const F = require('./lib/codexfallback');
+  const st = F.parse((await hub.control.run(F.STATE_SCRIPT, 20000)).out);
+  if (!st) throw new Error('서버 상태를 읽지 못했습니다');
+  return { ...st, account: require('./lib/remote').accountOf(hub.profile), choice: F.defaultFolder(st) };
+}
+ipcMain.handle('wa:codex-fallback', () => { tmuxOnly(); return codexFallbackState(); });
+// Runs the installer found on the server (never a path from the page) and reads the state again.
+ipcMain.handle('wa:set-codex-fallback', async (_e, on, folder) => {
+  tmuxOnly();
+  const F = require('./lib/codexfallback');
+  const st = await codexFallbackState();
+  if (!st.hook) throw new Error('서버에 work-all 업데이트가 필요합니다');
+  const name = String(folder || '');
+  if (on && !st.logins.includes(name)) throw new Error('Codex 로그인이 된 폴더를 고르세요');
+  const r = F.parseToggle((await hub.control.run(F.toggleScript(st.hook, !!on, name), 120000)).out);
+  if (r.code !== 0) {
+    log(`codex-fallback: installer exit ${r.code}: ${r.text.slice(-500)}`);
+    const last = r.text.split('\n').pop();
+    throw new Error(r.code == null ? '설치 스크립트의 결과를 읽지 못했습니다' : `설치 스크립트가 실패했습니다 (종료 코드 ${r.code})${last ? `: ${last}` : ''}`);
+  }
+  return codexFallbackState();
 });
 // The main area's AI step (renderer connectAgent): whether the account's default Claude or Codex is installed
 // and logged in. -> 'ok' | 'login' | 'missing' | 'unknown' (the status could not be read: the agent just starts).
@@ -3435,15 +4155,17 @@ function mainAgent(agentId) {
 async function switchAccount(session, window, agentId, mode, pane = null, source = 'page') {
   tmuxOnly();
   const ag = mainAgent(agentId);
-  if (ag.kind !== 'claude') throw new Error('Claude 계정만 바꿀 수 있습니다');
+  // A Codex agent: the window's Claude hands its conversation over to that Codex account (Claude -> Codex).
+  if (ag.kind !== 'claude' && ag.kind !== 'codex') throw new Error('Claude나 Codex 계정만 고를 수 있습니다');
+  if (ag.kind === 'codex' && source !== 'page') throw new Error('Codex로 넘기기는 PC 화면에서만 합니다');
   const sw = require('./lib/switch');
-  const folder = ag.dir && ag.dir !== '.claude' ? ag.dir : '';
+  const folder = ag.kind === 'codex' ? ag.dir || '.codex' : ag.dir && ag.dir !== '.claude' ? ag.dir : '';
   // fresh: no conversation to carry; force: Claude at work is stopped first and told to go on. The user agreed to either.
   const how = ['switch', 'fresh', 'force'].includes(mode) ? mode : 'check';
   const doIt = how !== 'check';
-  const out = await runOn(serverOf('main'), sw.switchScript(String(session), Number(window), folder, how, pane), how === 'force' ? 150000 : doIt ? 60000 : 20000);
+  const out = await runOn(serverOf('main'), sw.switchScript(String(session), Number(window), folder, how, pane, ag.kind), how === 'force' ? 150000 : doIt ? 90000 : 30000);
   const r = sw.parse(out);
-  if (doIt) log(`account switch${how === 'switch' ? '' : ` (${how})`} ${session}:${window}${pane ? ` ${pane}` : ''} -> ${folder || '.claude'}${source === 'page' ? '' : ` from ${source}`}: ${r.ok ? (r.started ? 'started' : 'typed') : r.reason}${r.nudge ? ` nudge ${r.nudge}` : ''}`);
+  if (doIt) log(`${ag.kind === 'codex' ? 'codex handoff' : 'account switch'}${how === 'switch' ? '' : ` (${how})`} ${session}:${window}${pane ? ` ${pane}` : ''} -> ${folder || '.claude'}${source === 'page' ? '' : ` from ${source}`}: ${r.ok ? (r.started ? 'started' : 'typed') : r.reason}${r.nudge ? ` nudge ${r.nudge}` : ''}`);
   if (doIt && r.ok && hub) hub.readAgentsSoon(); // the card mark follows the new account at the next probe
   return r;
 }
@@ -3705,116 +4427,6 @@ ipcMain.handle('wa:open-external', (_e, url) => {
 });
 
 // Agent plan usage of the server account (lib/usage.js), over the control channel.
-// --- chat between the app's users on this server (lib/chat.js) -------------------------------------
-
-const chatState = { proc: null, messages: [], timer: null, visible: false, error: null, profiles: {}, profilesAt: 0, profilesBusy: false };
-
-// The accounts' nicknames and photos (lib/chat.js profiles), read over the control channel: when the chat
-// opens, after this account saves its own, and when someone without one in the list writes (at most once a
-// minute then). The page gets them as wa:chat-profiles.
-async function loadChatProfiles(force) {
-  if (!hub || userMode() !== 'tmux' || chatState.profilesBusy) return;
-  if (!force && Date.now() - chatState.profilesAt < 60000) return;
-  chatState.profilesBusy = true;
-  chatState.profilesAt = Date.now();
-  try {
-    const r = await hub.control.run(require('./lib/chat').profilesScript(hub.profile), 20000);
-    if (!/WA_END/.test(r.out)) return;
-    chatState.profiles = require('./lib/chat').parseProfiles(r.out);
-    send('wa:chat-profiles', chatState.profiles);
-  } catch (err) { log(`chat profiles: ${err.message}`); } finally { chatState.profilesBusy = false; }
-}
-const chatName = (user) => (chatState.profiles[user] && chatState.profiles[user].nick) || user;
-// 채팅 > 새 메시지 알림 (ui.chatNotify, on unless set to false): only the Windows notification; the unread count stays.
-const chatNotifyOn = () => ((loadedCfg && loadedCfg.ui) || {}).chatNotify !== false;
-
-// Follows the room file over ssh (like the notify watcher); reconnects after 5 s when ssh ends.
-function startChat() {
-  if (userMode() !== 'tmux') return; // the SSH-session user: the chat room is the workshare group's
-  if (!hub || chatState.proc || isLocalHub()) return; // local mode: team-chat
-  const chat = require('./lib/chat');
-  let cmd;
-  try { cmd = chat.followCommand(hub.profile, 'general'); } catch (err) { chatState.error = err.message; return; }
-  const L = hub.launch(false);
-  const p = require('child_process').spawn(L.file, [...L.args, cmd],
-    { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
-  chatState.proc = p;
-  chatState.messages = [];
-  let buf = '';
-  let initial = true; // tail's first lines are history: no notifications for them
-  setTimeout(() => { initial = false; }, 1500);
-  p.stdin.on('error', () => {});
-  p.stdout.setEncoding('utf8');
-  p.stdout.on('data', (d) => {
-    buf += d;
-    const fresh = [];
-    let i;
-    while ((i = buf.indexOf('\n')) >= 0) {
-      const m = chat.parseLine(buf.slice(0, i));
-      buf = buf.slice(i + 1);
-      if (m) fresh.push(m);
-    }
-    if (!fresh.length) return;
-    chatState.messages.push(...fresh);
-    chatState.messages.splice(0, Math.max(0, chatState.messages.length - 300));
-    send('wa:chat', fresh);
-    const me = require('./lib/remote').userOf(hub.profile);
-    const others = fresh.filter((m) => m.user !== me);
-    if (!initial && others.length && chatNotifyOn() && !(win && win.isFocused() && chatState.visible) && Notification.isSupported()) {
-      const m = others[others.length - 1];
-      if (!chatState.profiles[m.user]) loadChatProfiles(false);
-      const n = toast({ title: `${T('채팅')} · ${chatName(m.user)}`, body: m.text.slice(0, 200) }, true);
-      toasts.add(n);
-      n.on('close', () => toasts.delete(n));
-      n.on('click', () => { toasts.delete(n); if (win) { if (win.isMinimized()) win.restore(); win.focus(); send('wa:chat-open'); } });
-      n.show();
-    }
-  });
-  p.on('error', () => {});
-  p.on('close', () => {
-    if (chatState.proc !== p) return;
-    chatState.proc = null;
-    if (hub) chatState.timer = setTimeout(startChat, 5000);
-  });
-}
-
-function stopChat() {
-  clearTimeout(chatState.timer);
-  const p = chatState.proc;
-  chatState.proc = null;
-  if (p) { try { p.stdin.end(); } catch { /* gone */ } setTimeout(() => p.kill(), 1000).unref(); }
-}
-
-ipcMain.handle('wa:chat-history', () => {
-  tmuxOnly();
-  notLocal(); // local mode: team-chat
-  loadChatProfiles(true);
-  return { me: require('./lib/remote').userOf(hub.profile), messages: chatState.messages, error: chatState.error, notify: chatNotifyOn(), profiles: chatState.profiles };
-});
-// 내 프로필: this account's nickname and photo (checked again in lib/chat.js), then everyone's read again.
-ipcMain.handle('wa:chat-profile-set', async (_e, v) => {
-  tmuxOnly();
-  notLocal(); // local mode: team-chat
-  const x = v || {};
-  const r = await hub.control.run(require('./lib/chat').profileWriteScript(hub.profile, { nick: x.nick, avatar: x.avatar }), 30000);
-  if (!/WA_OK/.test(r.out)) throw new Error('프로필을 저장하지 못했습니다' + (/Permission denied|Operation not permitted/.test(r.out) ? ' (같은 이름의 파일을 다른 계정이 먼저 만들어 두었습니다. 관리자에게 알려 주세요)' : ''));
-  chatState.profilesBusy = false;
-  await loadChatProfiles(true);
-  return chatState.profiles;
-});
-ipcMain.handle('wa:chat-notify', (_e, on) => {
-  if (!on) for (const n of [...toasts]) { if (/^채팅 · /.test(n.title || '')) { toasts.delete(n); try { n.close(); } catch { /* gone */ } } }
-  saveConfigUi({ chatNotify: !!on });
-  return chatNotifyOn();
-});
-ipcMain.handle('wa:chat-send', async (_e, text) => {
-  tmuxOnly();
-  notLocal(); // local mode: team-chat
-  const r = await hub.control.run(require('./lib/chat').sendScript(hub.profile, 'general', String(text)));
-  if (r.code !== 0) throw new Error(r.out.trim().split('\n').pop() || '보내지 못했습니다');
-});
-ipcMain.on('wa:chat-visible', (_e, v) => { chatState.visible = !!v; });
-
 // --- 대화형: Claude/Codex per message in a project folder, over an ssh exec each (lib/agentchat.js) ----------
 
 let agentRuns = null;
@@ -3836,6 +4448,40 @@ function agentChatKeepRuns() {
   agentRuns.stopAll();
 }
 const agentChatHub = () => { if (!hub) throw new Error('작업 서버에 연결되어 있지 않습니다'); return hub; };
+function agentChatProject(h, key) {
+  const project = (h.tree || []).find((p) => p.key === String(key));
+  if (!project || !project.main) throw new Error('프로젝트 폴더가 없는 작업 공간은 대화형으로 쓸 수 없습니다');
+  return project;
+}
+
+const agentCommandReads = new WeakMap();
+ipcMain.handle('wa:agentchat-commands', async (e, key, agent) => {
+  fromMain(e);
+  tmuxOnly();
+  const h = agentChatHub();
+  const pr = agentChatProject(h, key);
+  if (!agentCommandReads.has(h)) agentCommandReads.set(h, new Map());
+  const reads = agentCommandReads.get(h);
+  const id = JSON.stringify([pr.main, agent]);
+  if (!reads.has(id)) {
+    const read = require('./lib/agent-commands').readCommands(h.launch(false), pr.main, agent);
+    reads.set(id, read.finally(() => reads.delete(id)));
+  }
+  const catalog = await reads.get(id);
+  if (h !== hub) throw new Error('작업 서버 연결이 바뀌었습니다');
+  return catalog;
+});
+async function skillMarketplaceRequest(e, change = null) {
+  fromMain(e);
+  tmuxOnly();
+  const h = agentChatHub();
+  const catalog = await require('./lib/skill-marketplace').request(h.launch(false), change);
+  if (h !== hub) throw new Error('작업 서버 연결이 바뀌었습니다');
+  return catalog;
+}
+ipcMain.handle('wa:skills-list', (e) => skillMarketplaceRequest(e));
+ipcMain.handle('wa:skills-install', (e, id, agent, version) => skillMarketplaceRequest(e, { id, agent, version }));
+
 // The conversations of the connected account (lib/agentchat.js readConv/writeConv), by project key.
 const agentChatDir = () => path.join(app.getPath('userData'), 'agentchat');
 ipcMain.handle('wa:agentchat-load', (_e, key) => {
@@ -3851,8 +4497,7 @@ ipcMain.handle('wa:agentchat-save', (_e, key, conv) => {
 ipcMain.handle('wa:agentchat-send', (_e, key, agent, text, sessionId) => {
   tmuxOnly();
   const h = agentChatHub();
-  const pr = (h.tree || []).find((p) => p.key === String(key));
-  if (!pr || !pr.main) throw new Error('프로젝트 폴더가 없는 작업 공간은 대화형으로 쓸 수 없습니다');
+  const pr = agentChatProject(h, key);
   if (!require('./lib/agentchat').isAgent(String(agent))) throw new Error('unknown agent');
   const runs = agentChatRuns();
   const conn = require('./lib/agentchat').connectionId(h.profile);
@@ -3864,6 +4509,155 @@ ipcMain.handle('wa:agentchat-stop', (_e, key) => !!agentRuns && agentRuns.stop(S
 ipcMain.handle('wa:agentchat-running', () => (agentRuns ? agentRuns.running() : []));
 // 설정 > 화면 방식: 'terminal' (tmux windows) or 'chat' (대화형), kept in the config's ui.
 ipcMain.handle('wa:agent-view', (_e, v) => { saveConfigUi({ agentView: v === 'chat' ? 'chat' : 'terminal' }); return ((loadedCfg && loadedCfg.ui) || {}).agentView || 'terminal'; });
+
+// AI Flow connects the app once through the browser. Only the main process can read the device bearer.
+const aiFlowFile = () => path.join(app.getPath('userData'), 'ai-flow.json');
+const canKeepAiFlowToken = () => safeStorage.isEncryptionAvailable() && safeStorage.getSelectedStorageBackend?.() !== 'basic_text';
+let aiFlowPairing = null;
+
+function currentAiFlowConnection() {
+  const saved = readJsonFile(aiFlowFile());
+  if (!saved?.encrypted || !canKeepAiFlowToken() || !(Date.parse(saved.expiresAt) > Date.now())) {
+    throw new Error('AI Flow를 다시 연결하세요');
+  }
+  let token;
+  try { token = safeStorage.decryptString(Buffer.from(saved.encrypted, 'base64')); } catch { throw new Error('AI Flow를 다시 연결하세요'); }
+  return { origin: require('./lib/ai-flow').originOf(saved.origin), token };
+}
+
+// Updates outside the company network come through AI Flow's relay (lib/update.js viaRelay) with this PC's AI Flow
+// credential: the device link (ai-flow.json) when there is one, else the token of 회사 밖에서 시작 (ai-flow-signin.json,
+// wa:outside-signin), which is removed once it has expired or the relay refused it. -> [{ origin, token, refused? }], in
+// that order (the relay tries the next one when one is refused), empty when the PC has neither.
+const aiFlowSigninFile = () => path.join(app.getPath('userData'), 'ai-flow-signin.json');
+function dropAiFlowSignin(why) {
+  try { fs.rmSync(aiFlowSigninFile(), { force: true }); } catch (err) { log(`ai-flow sign-in: not removed: ${err.message}`); return; }
+  log(`ai-flow sign-in: removed (${why})`);
+}
+function updateRelay() {
+  if (edition().edition !== 'internal') return [];
+  const out = [];
+  try { out.push(currentAiFlowConnection()); } catch { /* not linked, or the link expired */ }
+  const saved = readJsonFile(aiFlowSigninFile());
+  if (!saved?.encrypted || !canKeepAiFlowToken()) return out;
+  if (!(Date.parse(saved.expiresAt) > Date.now())) { dropAiFlowSignin('expired'); return out; }
+  try {
+    const token = safeStorage.decryptString(Buffer.from(saved.encrypted, 'base64'));
+    out.push({ origin: require('./lib/ai-flow').originOf(saved.origin), token, refused: () => dropAiFlowSignin('refused by AI Flow') });
+  } catch { /* unreadable: as if none */ }
+  return out;
+}
+
+// The phone links the work server to AI Flow on its own (lib/ai-flow-server.js); its approval starts from the address
+// this PC uses, which a linked PC leaves in its server account once per run (the address only, never the token).
+let aiFlowOriginShared = '';
+function shareAiFlowOrigin(origin) {
+  if (!hub || userMode() !== 'tmux' || require('./lib/remote').isLocal(hub.profile)) return;
+  const key = `${require('./lib/remote').hostLabel(hub.profile)}\t${origin}`;
+  if (aiFlowOriginShared === key) return;
+  let script;
+  try { script = require('./lib/ai-flow-server').originScript(origin); } catch { return; }
+  aiFlowOriginShared = key;
+  hub.control.run(script, 10000).catch((err) => { aiFlowOriginShared = ''; log(`ai-flow: address not left on the server: ${err.message}`); });
+}
+ipcMain.handle('wa:ai-flow-info', (e) => {
+  fromMain(e);
+  const saved = readJsonFile(aiFlowFile());
+  // Not connected yet: the internal build's AI Flow address (edition.json aiFlowOrigin) fills the field.
+  const kept = typeof saved?.origin === 'string' && !!saved.origin;
+  const origin = kept ? saved.origin : (edition().aiFlowOrigin || '');
+  try { currentAiFlowConnection(); } catch { return { origin, saved: kept, connected: false }; }
+  shareAiFlowOrigin(origin);
+  return { origin, saved: kept, connected: true };
+});
+ipcMain.handle('wa:ai-flow-connect', async (e, address) => {
+  fromMain(e);
+  tmuxOnly();
+  if (!canKeepAiFlowToken()) throw new Error('이 PC에서는 AI Flow 연결을 안전하게 저장할 수 없습니다');
+  const flow = require('./lib/ai-flow');
+  const origin = flow.originOf(address);
+  aiFlowPairing?.abort();
+  const wait = new AbortController();
+  aiFlowPairing = wait;
+  try {
+    // The code goes to the page too (설정 > AI Flow, 사용량's AI Flow card) for the person to compare with the browser.
+    const open = (url, code) => {
+      if (!e.sender.isDestroyed()) e.sender.send('wa:ai-flow-code', code);
+      return shell.openExternal(url);
+    };
+    const { token, expiresAt } = await flow.pair(origin, { open, signal: wait.signal });
+    if (wait.signal.aborted) throw new Error('AI Flow 연결을 취소했습니다');
+    const encrypted = safeStorage.encryptString(token).toString('base64');
+    fs.writeFileSync(aiFlowFile() + '.tmp', JSON.stringify({ origin, encrypted, expiresAt }), { mode: 0o600 });
+    fs.renameSync(aiFlowFile() + '.tmp', aiFlowFile());
+    shareAiFlowOrigin(origin);
+    return { origin, connected: true };
+  } catch (error) {
+    if (wait.signal.aborted) throw new Error('AI Flow 연결을 취소했습니다');
+    throw error;
+  } finally {
+    if (aiFlowPairing === wait) aiFlowPairing = null;
+  }
+});
+ipcMain.handle('wa:ai-flow-cancel', (e) => { fromMain(e); aiFlowPairing?.abort(); });
+ipcMain.handle('wa:ai-flow-models', (e) => {
+  fromMain(e);
+  tmuxOnly();
+  return require('./lib/ai-flow').models(currentAiFlowConnection());
+});
+// The address of the PC's link, else (not linked yet) the internal build's: 신청하러 가기 before the first link.
+const aiFlowPageOrigin = () => require('./lib/ai-flow').originOf(readJsonFile(aiFlowFile())?.origin || edition().aiFlowOrigin);
+ipcMain.handle('wa:ai-flow-manage', (e) => {
+  fromMain(e);
+  return shell.openExternal(new URL('/me/code-agents', aiFlowPageOrigin()).href);
+});
+ipcMain.handle('wa:ai-flow-monthly-usage', (e) => {
+  fromMain(e);
+  tmuxOnly();
+  if (!readJsonFile(aiFlowFile())?.encrypted) return null;
+  return require('./lib/ai-flow').monthlyUsage(currentAiFlowConnection());
+});
+ipcMain.handle('wa:ai-flow-usage', (e) => {
+  fromMain(e);
+  return shell.openExternal(new URL('/me/code-agents#usage', aiFlowPageOrigin()).href);
+});
+ipcMain.handle('wa:ai-flow-start', async (e, key, kind, dir, term, model, modelName) => {
+  fromMain(e);
+  tmuxOnly();
+  const h = agentChatHub();
+  const terminal = tmuxTerm(term);
+  const connection = currentAiFlowConnection();
+  const flow = require('./lib/ai-flow');
+  const { token } = await flow.session(connection, kind, model);
+  if (h !== hub) throw new Error('작업 서버 연결이 바뀌었습니다');
+  return h.startAiFlowAgent(String(key), kind, dir ? String(dir) : undefined, terminal, connection, token, model, modelName);
+});
+// 사용량's AI Flow card click on a window at a plain shell: that tool and model start in its active pane.
+ipcMain.handle('wa:ai-flow-run-here', async (e, session, window, kind, model, modelName) => {
+  fromMain(e);
+  tmuxOnly();
+  const h = agentChatHub();
+  const connection = currentAiFlowConnection();
+  const flow = require('./lib/ai-flow');
+  const { token } = await flow.session(connection, kind, model);
+  if (h !== hub) throw new Error('작업 서버 연결이 바뀌었습니다');
+  const r = await h.runAiFlowHere(String(session), Number(window), connection, token, kind, model, modelName);
+  if (r.ok) log(`ai-flow: ${kind} started in ${session}:${window} from its card`);
+  return r;
+});
+ipcMain.handle('wa:ai-flow-switch-model', async (e, term, pane, kind, model, modelName, effort) => {
+  fromMain(e);
+  tmuxOnly();
+  if (e.senderFrame !== win.webContents.mainFrame) throw new Error('invalid sender');
+  const h = agentChatHub();
+  const terminal = tmuxTerm(term);
+  const source = await h.aiFlowModelSource(terminal, pane, kind);
+  const connection = currentAiFlowConnection();
+  const flow = require('./lib/ai-flow');
+  const { token } = await flow.session(connection, kind, model);
+  if (h !== hub) throw new Error('작업 서버 연결이 바뀌었습니다');
+  return h.openAiFlowWindow(terminal, connection, token, { session: source.session, source, kind, model, modelName, effort });
+});
 
 // --- servers and agents (lib/registry.js), usage per agent, btop per server -----------------------
 
@@ -3881,19 +4675,32 @@ function runOn(srv, script, timeoutMs = 20000) {
 }
 
 // hidden: ids of the agents this server account has no folder for (still listed in 설정, marked there).
-// unset: default agents with no card after a successful usage read of this account (none before one), which
-// 설정 and the + form do not list. A default the page sends back unchanged (implicit) is not stored either way.
+// unset: default agents with no card after a successful usage read of this account (before one only the shared
+// login's ~/.claude-shared), which 설정 and the + form do not list. A default the page sends back unchanged (implicit) is not stored either way.
+// The stored registry as each editor got it (rev -> that copy): a save from an editor opened before an account sync
+// changed the file is merged with the file from that copy, so another PC's servers and agents are not dropped.
+const registryRevs = new Map();
 ipcMain.handle('wa:registry-get', () => {
   const reg = registry();
   const shown = new Set(shownAgents(reg).map((a) => a.id));
-  return { ...reg, hidden: reg.agents.filter((a) => !shown.has(a.id)).map((a) => a.id),
-    unset: usageRead ? reg.agents.filter((a) => a.implicit && !usageShown.has(a.id)).map((a) => a.id) : [] };
+  const rev = require('crypto').randomBytes(8).toString('hex');
+  registryRevs.set(rev, readJsonFile(regFile()) || {});
+  while (registryRevs.size > 20) registryRevs.delete(registryRevs.keys().next().value);
+  return { ...reg, rev, hidden: reg.agents.filter((a) => !shown.has(a.id)).map((a) => a.id),
+    // The shared login's default (a folder only the server makes) is unset until its card shows, read or not.
+    unset: reg.agents.filter((a) => a.implicit && !usageShown.has(a.id) && (usageRead || a.dir)).map((a) => a.id) };
 });
 
 // The registry file (lib/registry.js toStore: the user's lists and the defaults they deleted).
 function writeRegistry(data) {
+  // m: when each server and agent last changed on this PC (account sync: the later change wins, lib/accountsync.js).
+  const A = require('./lib/accountsync');
+  const prev = readJsonFile(regFile()) || {};
+  const now = Date.now();
+  data = { ...data, servers: A.stamp(prev.servers, data.servers, now, ['identityFile']), agents: A.stamp(prev.agents, data.agents, now) };
   fs.writeFileSync(regFile() + '.tmp', JSON.stringify(data, null, 2));
   fs.renameSync(regFile() + '.tmp', regFile());
+  accountSaved();
 }
 // input.removed: ids the page deleted; of those only the defaults are remembered (removedDefaults).
 ipcMain.handle('wa:registry-save', (_e, input) => {
@@ -3901,12 +4708,239 @@ ipcMain.handle('wa:registry-save', (_e, input) => {
   const valid = R.validate(input);
   const before = new Set(registry().agents.map((a) => a.id));
   for (const ag of valid.agents) if (!before.has(ag.id)) addedAgents.add(ag.id);
-  writeRegistry(R.toStore(readJsonFile(regFile()), valid, input && input.removed));
-  log(`registry: ${valid.servers.length} server(s), ${valid.agents.length} agent(s)`);
+  const cur = readJsonFile(regFile()) || {};
+  let store = R.toStore(cur, valid, input && input.removed);
+  const base = input && registryRevs.get(String(input.rev || ''));
+  if (base && JSON.stringify(base) !== JSON.stringify(cur)) {
+    const A = require('./lib/accountsync');
+    const now = Date.now();
+    const page = { ...store, servers: A.stamp(base.servers, store.servers, now, ['identityFile']), agents: A.stamp(base.agents, store.agents, now) };
+    store = A.mergeObject(base, page, cur, { servers: A.mergeList, agents: A.mergeList, removedDefaults: A.mergeSet });
+    log('registry: merged with a change from another PC');
+  }
+  writeRegistry(store);
+  log(`registry: ${(store.servers || []).length} server(s), ${(store.agents || []).length} agent(s)`);
+  syncBtopServers();
   const r = registry();
   send('wa:registry', { ...r, visibleAgents: shownAgents(r) });
   sendBtop('wa:registry', { ...r, servers: btopChoices() });
   return r;
+});
+
+// 모니터 on the phone (lib/btopservers.js): the registered servers go to the work server, which the phone talks to.
+// Only names, addresses, ports and accounts; whether its monitor key is on a server stays while those are the same.
+let btopSync = Promise.resolve();
+let btopSynced = null; // the hub whose connection sent it
+// Edits run one after another: change(list) -> the list to keep, from the registry and what the work server has.
+function editBtopServers(h, change = (list) => list) {
+  const B = require('./lib/btopservers');
+  const run = btopSync.catch(() => {}).then(async () => {
+    const before = B.parse((await h.control.run(B.readScript(), 15000)).out);
+    const next = change(B.fromRegistry(registry().servers, before));
+    if (B.sameList(before, next)) return next;
+    if (!/WA_OK/.test((await h.control.run(B.writeScript(next), 15000)).out)) throw new Error('작업 서버에 서버 목록을 쓰지 못했습니다');
+    log(`btop servers: ${next.length} on the work server`);
+    return next;
+  });
+  btopSync = run;
+  return run;
+}
+const monitorHub = (h = hub) => !!h && !isLocalHub(h) && userMode() === 'tmux';
+function syncBtopServers(h = hub) {
+  if (!monitorHub(h)) return;
+  editBtopServers(h).catch((err) => {
+    log(`btop servers: ${err.message}`);
+    if (btopSynced === h) btopSynced = null; // the next status of this connection tries again
+  });
+}
+
+// --- account data on the work server (lib/accountsync.js) ---------------------------------------------------
+// Notes, to-do lists, registered servers and agents, saved sessions and the everyday settings go with the work
+// server account (~/.work-all/account), so every PC on that account shows the same. This PC's files stay its copy
+// (used while the server cannot be reached; edits made meanwhile go up at the next sync). A sync runs at each
+// connection, every 30 s while connected, and shortly after a save. Local mode and the SSH-session mode have no
+// work server account: their files stay on this PC only.
+const ACCOUNT_POLL_MS = 30000;
+const accountStateFile = () => path.join(app.getPath('userData'), 'account-sync.json');
+let accountSync = null; // { hub, sync: AccountSync }
+let accountTimer = null;
+let accountSoon = null;
+
+// The shared settings, from config.json and language.json; null before the config is loaded.
+function accountSettings() {
+  if (!hub || !loadedCfg) return null;
+  const p = hub.profile;
+  const ui = loadedCfg.ui || {};
+  let lang;
+  try { lang = require('./lib/lang').normPref(JSON.parse(fs.readFileSync(langFile(), 'utf8')).lang) || undefined; } catch { /* none chosen */ }
+  return clone({ fontSize: ui.fontSize, termTheme: ui.termTheme, autoCompact: ui.autoCompact, memGuard: ui.memGuard, mrAlerts: ui.mrAlerts,
+    notify: p.notify ? p.notify.enabled : undefined, tabBtop: p.tabs ? p.tabs.btop : undefined, btopAtStart: p.btopAtStart, lang });
+}
+
+// Settings another PC of the account chose: into config.json and, in place, the running app (as wa:settings-quick
+// does); the language from the next start (as 설정 does).
+function applyAccountSettings(v) {
+  if (!hub || !loadedCfg || !v || typeof v !== 'object') return;
+  const cur = hub.profile;
+  const profiles = clone(loadedCfg.profiles || [cur]);
+  let p = profiles.find((x) => x && x.name === cur.name);
+  if (!p) { p = clone(cur); profiles.push(p); }
+  const apply = (q) => {
+    if (v.tabBtop !== undefined) q.tabs = { ...q.tabs, btop: !!v.tabBtop };
+    if (v.btopAtStart !== undefined) q.btopAtStart = !!v.btopAtStart;
+    if (v.notify !== undefined) q.notify = { ...q.notify, enabled: !!v.notify };
+  };
+  apply(p);
+  const prevUi = loadedCfg.ui || {};
+  const ui = { ...prevUi };
+  if (v.fontSize !== undefined) ui.fontSize = Math.min(24, Math.max(10, Number(v.fontSize) || 14));
+  if (v.termTheme !== undefined) ui.termTheme = String(v.termTheme || '').slice(0, 60) || undefined;
+  if (v.autoCompact !== undefined) ui.autoCompact = require('./lib/compact').normalizeSettings(v.autoCompact);
+  if (v.memGuard !== undefined) ui.memGuard = require('./lib/memguard').normalizeSettings(v.memGuard);
+  if (v.mrAlerts !== undefined) ui.mrAlerts = !!v.mrAlerts;
+  const mrBefore = mrAlertsOn();
+  require('./lib/config').saveOwn(ownConfigPath(), profiles, loadedCfg.defaultProfile || p.name, { autoUpdate: loadedCfg.autoUpdate !== false, ui });
+  apply(cur);
+  loadedCfg = { ...loadedCfg, profiles, ui };
+  hub.autoCompact = require('./lib/compact').normalizeSettings(ui.autoCompact);
+  if (ui.termTheme !== prevUi.termTheme) sendBtop('wa:theme', ui.termTheme);
+  if (mrBefore !== mrAlertsOn()) mrStart().catch((err) => log(`mr watch: ${err.message}`)).finally(() => send('wa:mr', mrState()));
+  const lang = require('./lib/lang').normPref(v.lang);
+  if (lang && lang !== language().pref) { try { fs.writeFileSync(langFile(), JSON.stringify({ lang })); } catch (err) { log(`language.json not written: ${err.message}`); } }
+  send('wa:account-settings', { ui, tools: enabledTools() });
+}
+
+// What a sync changed on this PC goes to the screens that show it.
+function accountChanged(names) {
+  if (names.includes('registry.json')) {
+    const r = registry();
+    send('wa:registry', { ...r, visibleAgents: shownAgents(r) });
+    sendBtop('wa:registry', { ...r, servers: btopChoices() });
+  }
+  if (names.includes('sessions.json')) {
+    try { send('wa:sessions', publicSessions()); } catch (err) { log(`sessions: ${err.message}`); }
+    if (hub && btops.size) sendBtop('wa:registry', { servers: btopChoices() });
+  }
+  // settings.json: applied once the sync is done (syncAccount), from accountSettingsPending.
+  send('wa:account-changed', names.filter((n) => n.startsWith('notes/') || n.startsWith('todos/')));
+}
+
+// settings.json's side of this PC: read builds it from config.json; write keeps the server's values until the sync
+// ends (a second pass of the same sync must read them, not the config they have not reached yet).
+let accountSettingsPending = null;
+let accountSettingsReadAt = null; // this PC's settings when the sync first read them
+const accountSettingsDoc = {
+  read: () => {
+    if (accountSettingsPending !== null) return accountSettingsPending;
+    const v = accountSettings();
+    if (accountSettingsReadAt === null) accountSettingsReadAt = v;
+    return v;
+  },
+  write: (v) => { accountSettingsPending = v; },
+};
+
+// The server's settings a sync took (also when it ended in an error after taking them: their base is recorded).
+// A setting changed on this PC while the sync ran keeps this PC's value and goes up with the next sync.
+function applyPendingSettings(h) {
+  const v = accountSettingsPending;
+  const at = accountSettingsReadAt;
+  accountSettingsPending = null;
+  accountSettingsReadAt = null;
+  if (v === null || !hub || accountKey(hub.profile) !== accountKey(h.profile)) return;
+  const A = require('./lib/accountsync');
+  const cur = accountSettings();
+  applyAccountSettings(at ? A.mergeObject(at, cur, v) : v);
+  if (at && JSON.stringify(at) !== JSON.stringify(cur)) accountSaved();
+}
+
+// The account a sync is for: the work server account, with its port (two sshd on one host are two accounts).
+const accountKey = (p) => `${require('./lib/remote').accountOf(p)}:${Number((p.ssh || {}).port) || 22}`;
+
+function accountSyncFor(h) {
+  if (accountSync && accountSync.hub === h) return accountSync.sync; // once() is called through syncAccount's chain
+  const A = require('./lib/accountsync');
+  const D = require('./lib/accountdocs');
+  const docs = D.accountDocs(app.getPath('userData'), { settings: accountSettingsDoc });
+  const sync = new A.AccountSync({
+    run: (script, ms) => h.control.run(script, ms),
+    account: accountKey(h.profile),
+    alive: () => hub === h,
+    pc: os.hostname(),
+    log,
+    docs: { ...docs, changed: accountChanged },
+    state: {
+      load: () => readJsonFile(accountStateFile()),
+      save: (v) => {
+        fs.writeFileSync(accountStateFile() + '.tmp', JSON.stringify(v));
+        fs.renameSync(accountStateFile() + '.tmp', accountStateFile());
+      },
+    },
+  });
+  accountSync = { hub: h, sync };
+  return sync;
+}
+
+// One sync of the connected account at a time, across connections too (a reconnect makes a new AccountSync); calls
+// while one waits share it. Then the phone monitor's server list from the merged registry: after a failed sync only
+// when this PC has servers of its own, so a PC with none never empties the list.
+let accountChain = Promise.resolve();
+let accountQueued = null; // { h, run }
+function syncAccount(h = hub) {
+  if (!monitorHub(h)) return Promise.resolve();
+  if (accountQueued && accountQueued.h === h) return accountQueued.run;
+  const run = accountChain.catch(() => {}).then(async () => {
+    if (accountQueued && accountQueued.run === run) accountQueued = null;
+    if (hub !== h || !monitorHub(h)) return;
+    let ok = false;
+    accountSettingsPending = null;
+    accountSettingsReadAt = null;
+    try {
+      await accountSyncFor(h).once();
+      ok = true;
+    } catch (err) {
+      log(`account sync: ${err.message}`);
+    } finally {
+      applyPendingSettings(h);
+    }
+    if (hub !== h) return;
+    const own = ((readJsonFile(regFile()) || {}).servers || []).length > 0;
+    if (ok || own) syncBtopServers(h);
+  });
+  accountQueued = { h, run };
+  accountChain = run;
+  return run;
+}
+
+// After a save on this PC: a sync in a moment (several saves in a row make one).
+function accountSaved() {
+  if (!monitorHub()) return;
+  clearTimeout(accountSoon);
+  accountSoon = setTimeout(() => { accountSoon = null; syncAccount(); }, 1500);
+}
+
+function startAccountPoll(h) {
+  clearInterval(accountTimer);
+  accountTimer = setInterval(() => {
+    if (hub !== h) { clearInterval(accountTimer); accountTimer = null; return; }
+    if (last.status && last.status.ok) syncAccount(h);
+  }, ACCOUNT_POLL_MS);
+}
+
+// 폰 모니터 키 등록: the work server's monitor key goes on that server (over the PC's own ssh to it, btop only), then
+// the work server tries it. -> { ok, detail }
+ipcMain.handle('wa:monitor-key', async (_e, serverId) => {
+  const B = require('./lib/btopservers');
+  const h = hub;
+  if (!monitorHub(h)) throw new Error('작업 서버에 연결된 뒤에 할 수 있습니다');
+  const srv = registry().servers.find((s) => s.id === String(serverId) && !s.builtIn);
+  if (!srv) throw new Error('저장된 서버가 아닙니다. 주소와 계정을 넣은 뒤 다시 눌러 주세요');
+  const pub = B.parsePub((await h.control.run(B.keyScript(), 30000)).out);
+  if (!/WA_OK/.test(await runOn(srv, B.installScript(pub), 20000))) throw new Error(`${srv.name}에 키를 넣지 못했습니다`);
+  // On an ssh of its own: the try can take up to 20 s, longer than the control channel's polls may wait.
+  const reach = B.parseReach(await runOn(registry().servers.find((s) => s.builtIn), B.reachScript(srv), 40000));
+  await editBtopServers(h, (list) => list.map((x) => (x.id === srv.id && B.sameTarget(x, srv) ? { ...x, key: reach.ok } : x)));
+  log(`monitor key: ${srv.name} ${reach.ok ? 'reached' : 'not reached'}`);
+  return reach;
 });
 
 ipcMain.handle('wa:server-test', (_e, srv) => {
@@ -4065,9 +5099,10 @@ async function readUsage(withAuth) {
   const results = [];
   for (const ag of agents) {
     const r = await byServer.get(ag.server);
-    const res = { agent: ag, server: serverOf(ag.server).name, error: r.error || null, data: null, status: null, note: null, coupons: null };
+    const res = { agent: ag, server: serverOf(ag.server).name, error: r.error || null, data: null, status: null, note: null, coupons: null, limited: null };
     const lv = badDir(ag) ? null : liveCache.get(authKey(ag)) || null;
-    if (lv) { res.coupons = lv.coupons; res.note = limits.liveNote(lv, ag.kind); }
+    // limited { resetsAt }: a shared login the service refuses now (lib/limits.js sharedData).
+    if (lv) { res.coupons = lv.coupons; res.note = limits.liveNote(lv, ag.kind); res.limited = lv.limited || null; }
     if (badDir(ag)) res.error = `설정 폴더 이름이 올바르지 않습니다 (${ag.dir})`;
     else if (!r.parsed && lv && lv.data && freshKeys.has(authKey(ag))) res.error = null; // the files were not read, the service was now
     else if (r.parsed) {
@@ -4089,7 +5124,8 @@ async function readUsage(withAuth) {
   // A default agent the user never set up gets no card (lib/usage.js cardShown); the page offers AI 연결하기.
   markSeen(results.filter((x) => x.agent.implicit && x.status && x.status.login && x.status.login.state === 'ok').map((x) => x.agent.id));
   const seen = seenAgents();
-  for (const x of results) x.seen = !!x.agent.implicit && seen.has(x.agent.id);
+  // The shared login's card is not kept once its login is gone: the server took it back (--remove).
+  for (const x of results) x.seen = !!x.agent.implicit && !x.agent.dir && seen.has(x.agent.id);
   const shown = results.filter((x) => usage.cardShown(x.agent, x, usageShown.has(x.agent.id), x.seen));
   usageShown = new Set(shown.map((x) => x.agent.id));
   if (main && main.parsed) usageRead = true;
@@ -4294,8 +5330,13 @@ function publicSessions() {
 }
 
 function writeSessions(list, folders = readSesFolders()) {
+  // m: when each session last changed on this PC (account sync); this PC's own fields (password…) do not count.
+  let prev = [];
+  try { prev = readSessions(); } catch { /* replaced as before */ }
+  list = require('./lib/accountsync').stamp(prev, list, Date.now(), require('./lib/accountdocs').SESSION_LOCAL);
   fs.writeFileSync(sessFile() + '.tmp', JSON.stringify({ sessions: list, folders }, null, 2));
   fs.renameSync(sessFile() + '.tmp', sessFile());
+  accountSaved();
   send('wa:sessions', publicSessions());
   if (hub && btops.size) sendBtop('wa:registry', { servers: btopChoices() });
   tempSessionsChanged(list);
@@ -4926,6 +5967,13 @@ ipcMain.handle('wa:rdp-refused', (e, sid) => {
 
 // An in-app tab's error (IronRDP's kind and the first line of its backtrace) for app.log, without the session's
 // account, saved password or tokens.
+// 설정 > 파일 > 입력 기록 (renderer.js traceInput): a terminal's key, IME and input events for two minutes, to
+// find out why typed 한글 arrives twice on some PCs. Lines as the page wrote them, cut to 300 characters.
+ipcMain.on('wa:ime-trace', (e, lines) => {
+  if (!win || win.isDestroyed() || e.sender !== win.webContents || !Array.isArray(lines)) return;
+  for (const l of lines.slice(0, 500)) log(`ime: ${String(l).split(/\r?\n/)[0].slice(0, 300)}`);
+});
+
 ipcMain.on('wa:rdp-log', (e, sid, text) => {
   if (!win || win.isDestroyed() || e.sender !== win.webContents) return;
   sid = String(sid).slice(0, 40);
@@ -4999,35 +6047,73 @@ function todoFile(key) {
   return path.join(app.getPath('userData'), 'todos', key + '.json');
 }
 
+// What the page's copy of each list and note is based on: a save made on an older copy than the file has now (an
+// account sync wrote another PC's change meanwhile) is merged with the file (three ways, from that copy) instead of
+// putting the older copy back, and the page is told to load the result. Until it does, its copy stays the base, so
+// its next saves merge the same way and nothing of either side is dropped or added twice.
+const servedTodos = new Map();
+// A note: { base: the text the page's copy comes from, remote, out: after a merged save, the file it merged with and
+// the result }. While the file is still that result, the page's next saves merge from the same three texts again, so
+// a part both sides changed is marked once, not once per save.
+const servedNotes = new Map();
+const readTodos = (key) => { try { const v = JSON.parse(fs.readFileSync(todoFile(key), 'utf8')); return Array.isArray(v) ? v : []; } catch { return []; } };
+const readNote = (key) => { try { return fs.readFileSync(noteFile(key), 'utf8'); } catch (err) { if (err.code === 'ENOENT') return ''; throw err; } };
+
 ipcMain.handle('wa:todos-read', (_e, key) => {
-  try { const v = JSON.parse(fs.readFileSync(todoFile(key), 'utf8')); return Array.isArray(v) ? v : []; } catch { return []; }
+  const items = readTodos(key);
+  servedTodos.set(key, items);
+  return items;
 });
 
 ipcMain.handle('wa:todos-write', (_e, key, items) => {
-  const clean = (Array.isArray(items) ? items : []).slice(0, 1000).map((x) => {
+  const A = require('./lib/accountsync');
+  let clean = (Array.isArray(items) ? items : []).slice(0, 1000).map((x) => {
     const note = String(x.note || '').slice(0, 5000); // optional detail text; left out when empty
     return {
       id: String(x.id || '').slice(0, 40), text: String(x.text || '').slice(0, 500), done: !!x.done, at: Number(x.at) || Date.now(),
       ...(x.doing && !x.done ? { doing: true } : {}), // 진행중: only on an open item
       ...(['high', 'mid', 'low'].includes(x.pri) ? { pri: x.pri } : {}), // 우선순위; none when left out
       ...(note.trim() ? { note } : {}),
+      ...(Number(x.m) > 0 ? { m: Number(x.m) } : {}), // when it last changed (account sync), stamped below
     };
   }).filter((x) => x.id && x.text);
   const file = todoFile(key);
+  const cur = readTodos(key);
+  const served = servedTodos.get(key);
+  // m: the items changed since the page's copy (or the file) get now; then the file's newer items merged in.
+  clean = A.stamp(served || cur, clean);
+  const merged = served && JSON.stringify(served) !== JSON.stringify(cur);
+  const pageCopy = clean;
+  if (merged) clean = A.mergeList(served, clean, cur);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file + '.tmp', JSON.stringify(clean, null, 1));
   fs.renameSync(file + '.tmp', file);
+  servedTodos.set(key, pageCopy);
+  if (merged) send('wa:account-changed', [`todos/${key}.json`]);
+  accountSaved();
 });
 
 ipcMain.handle('wa:notes-read', (_e, key) => {
-  try { return fs.readFileSync(noteFile(key), 'utf8'); } catch (err) { if (err.code === 'ENOENT') return ''; throw err; }
+  const text = readNote(key);
+  servedNotes.set(key, { base: text });
+  return text;
 });
 
 ipcMain.handle('wa:notes-write', (_e, key, text) => {
   const file = noteFile(key);
+  const page = String(text);
+  let next = page;
+  const cur = readNote(key);
+  const st = servedNotes.get(key);
+  const remote = st && st.out !== undefined && cur === st.out ? st.remote : cur;
+  if (st && remote !== st.base && remote !== page) next = require('./lib/accountsync').mergeText(st.base, page, remote, { pc: os.hostname() });
+  const merged = next !== page;
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file + '.tmp', String(text));
+  fs.writeFileSync(file + '.tmp', next);
   fs.renameSync(file + '.tmp', file);
+  servedNotes.set(key, merged ? { base: st.base, remote, out: next } : { base: next });
+  if (merged) send('wa:account-changed', [`notes/${key}.md`]);
+  accountSaved();
 });
 
 // The installer's shortcuts point at work-all.exe; give them the app's AppUserModelID so Windows
@@ -5047,16 +6133,28 @@ function fixShortcuts() {
 
 async function start() {
   fixShortcuts();
-  if (await maybeUpdate()) return;
+  if (!openMainFirst() && await maybeUpdate()) return;
   startHub();
   createWindow();
-  if (hub) startChat();
   startRequestChecks();
+  startReportChecks();
   startMemGuard();
   startAssistant();
   startPhone().catch((err) => log(`phone: ${err.message}`));
   if (keepAwakeMode() !== 'off') applyKeepAwake(keepAwakeMode()); // 컴퓨터 절전 방지, as left last time
-  if (hub && userMode() === 'tmux' && enabledTools().includes('btop') && hub.profile.btopAtStart !== false) win.once('ready-to-show', () => restoreBtopWindows());
+  if (hub && userMode() === 'tmux' && enabledTools().includes('btop') && hub.profile.btopAtStart === true) {
+    const h = hub;
+    win.once('ready-to-show', () => {
+      if (hub !== h) return;
+      if (!startupServer(h.profile) || last.status?.ok) { restoreBtopWindows(); return; }
+      const afterConnection = (s) => {
+        if (!s.ok) return;
+        h.off('status', afterConnection);
+        if (hub === h && win && !win.isDestroyed()) restoreBtopWindows();
+      };
+      h.on('status', afterConnection);
+    });
+  }
   startUpdateChecks();
 }
 
@@ -5117,7 +6215,6 @@ app.on('will-quit', () => {
   stopAllSsh(); // the sessions' ssh and any command still running
   stopTemp();
   stopRdpTunnels(); // not on a page reload: the remote desktop windows are not the page's (a tab's connection ends with the page)
-  stopChat();
   if (agentRuns) agentRuns.stopAll(); // left after the wait: their stdin closes, the server ends them
   if (hub) hub.close();
   if (setupPty) { try { setupPty.kill(); } catch { /* gone */ } }

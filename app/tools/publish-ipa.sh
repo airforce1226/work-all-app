@@ -3,10 +3,12 @@
 #   /srv/work-all/ios/work-all-<build>.ipa  the in-house IPA the CI (.github/workflows/ios.yml, job enterprise) built
 #   /srv/work-all/ios/ios.json              { version, build, bundleId, file, sha256, size, sha, teamName }, written last
 # (teamName: the profile's TeamName, the name the iPhone shows under 설정 > 일반 > VPN 및 기기 관리 to trust the app)
-# Each PC serves the IPA over its own Tailscale HTTPS name and writes the itms-services manifest.plist itself with
-# that https base URL; nothing here knows a PC's address.
+# The work server's download service (server/android-download.py issue-ios) serves them: it writes the itms-services
+# manifest.plist for a short-lived link on the company HTTPS name in front of it (WA_IOS_BASE), and the iPhone app's
+# update check reads ios.json through wa-gate (wa-mobile-ios-manifest).
 # It takes the newest successful ios.yml run on dev (or the run id given), downloads its work-all-ipa artifact with
-# GITHUB_TOKEN from ~/.claude-secrets.env, and refuses an IPA that is not an in-house build of the app for the team
+# GITHUB_TOKEN from ~/.claude-secrets.env (or, without one, takes the IPA the Mac sent for that run: receive-ipa.sh),
+# and refuses an IPA that is not an in-house build of the app for the team
 # (TEAM below): its embedded profile must provision all devices for TEAM.kr.workall.app, and its Info.plist must carry
 # the bundle id and the run's build number. build = the run's number (CFBundleVersion). Each file goes through a temp
 # name and rename; the newest three IPAs stay.
@@ -15,6 +17,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 REPO=airforce1226/work-all
 DEST=/srv/work-all/ios
+# Where receive-ipa.sh keeps the IPAs the company Mac sends when the artifact cannot carry them.
+INBOX=${WORKALL_IPA_INBOX:-$HOME/.local/share/work-all/ipa-inbox}
 BUNDLE=kr.workall.app
 # The Apple Developer team that signs the in-house build (ios.yml's APPLE_TEAM_ID): WORKALL_IOS_TEAM, or the site's
 # tools/site/ios-team (not in git).
@@ -63,23 +67,37 @@ url=$(api "https://api.github.com/repos/$REPO/actions/runs/$run/artifacts" | pyt
 import json, sys
 a = [x for x in json.load(sys.stdin)["artifacts"] if x["name"] == "work-all-ipa" and not x["expired"]]
 print(a[0]["archive_download_url"] if a else "")')
-[ -n "$url" ] || { echo "run $run has no work-all-ipa artifact (expired, or the in-house build was skipped)" >&2; exit 1; }
 mkdir "$tmp/dl"
-api -o "$tmp/dl/ipa.zip" "$url"
+if [ -n "$url" ]; then
+  api -o "$tmp/dl/ipa.zip" "$url"
+  src="$tmp/dl/ipa.zip"
+elif [ -f "$INBOX/$run/work-all-$build.ipa" ]; then
+  # No artifact (the account's artifact storage quota): the company Mac handed the IPA over itself (receive-ipa.sh).
+  echo "run $run has no artifact: taking the IPA the Mac sent ($INBOX/$run)"
+  src="$INBOX/$run/work-all-$build.ipa"
+else
+  echo "run $run has no work-all-ipa artifact and the Mac sent no IPA for it (expired, or the in-house build was skipped)" >&2; exit 1
+fi
 
-# Takes work-all-<build>.ipa out of the artifact and checks what it is; prints "<version> <sha256> <size> <team name>".
-read -r version hash size team_name < <(python3 -I - "$tmp/dl/ipa.zip" "$tmp/app.ipa" "$build" "$BUNDLE" "$TEAM" <<'PY'
+# Takes work-all-<build>.ipa out of the artifact (or the IPA the Mac sent) and checks what it is; prints "<version> <sha256> <size> <team name>".
+read -r version hash size team_name < <(python3 -I - "$src" "$tmp/app.ipa" "$build" "$BUNDLE" "$TEAM" <<'PY'
 import hashlib, io, plistlib, re, sys, zipfile
 src, out, build, bundle, team = sys.argv[1:6]
 MAX = 300 * 1024 * 1024
 def fail(why):
     sys.exit('IPA check: ' + why)
-with zipfile.ZipFile(src) as z:
-    name = 'work-all-%s.ipa' % build
-    if name not in z.namelist(): fail('no ' + name)
-    info = z.getinfo(name)
-    if info.file_size > MAX: fail(name + ' is larger than 300 MB')
-    data = z.read(info)
+name = 'work-all-%s.ipa' % build
+if src.endswith('.ipa'):
+    # The IPA itself, as the Mac sent it.
+    if not src.endswith('/' + name): fail('no ' + name)
+    with open(src, 'rb') as f: data = f.read(MAX + 1)
+    if len(data) > MAX: fail(name + ' is larger than 300 MB')
+else:
+    with zipfile.ZipFile(src) as z:
+        if name not in z.namelist(): fail('no ' + name)
+        info = z.getinfo(name)
+        if info.file_size > MAX: fail(name + ' is larger than 300 MB')
+        data = z.read(info)
 with zipfile.ZipFile(io.BytesIO(data)) as ipa:
     apps = {n.split('/')[1] for n in ipa.namelist() if re.match(r'^Payload/[^/]+\.app/', n)}
     if len(apps) != 1: fail('%d apps in Payload' % len(apps))

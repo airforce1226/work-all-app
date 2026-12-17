@@ -35,11 +35,17 @@ test('decide types /compact only for a finished turn over the threshold in an id
   assert.strictEqual(d({ rows: [{ ...row, percent: 79 }] }).reason, 'below threshold (79%)');
   assert.strictEqual(d({ settings: { threshold: 90 } }).send, false);
   assert.strictEqual(d({ rows: [{ ...row, status: 'busy' }] }).retry, true, 'still working: ask again');
+  assert.strictEqual(d({ rows: [{ ...row, status: 'busy' }] }).wait, true, 'and later, once idle');
+  assert.ok(!d({ watching: true }).wait, 'a watched window is skipped, not put off: the person may be typing there');
+  assert.ok(!d({ rows: [{ ...row, status: 'waiting' }] }).wait, 'a prompt ends in a Stop of its own');
+  assert.ok(!d({ rows: [{ ...row, percent: 79 }] }).wait);
   assert.strictEqual(d({ rows: [{ ...row, status: 'waiting' }] }).send, false);
   assert.strictEqual(d({ rows: [{ ...row, status: undefined }] }).send, true, 'older Claude Code writes no status');
   assert.strictEqual(d({ watching: true }).reason, 'watching');
   assert.strictEqual(d({ rows: [] }).reason, 'no claude pane');
   assert.strictEqual(d({ rows: [row, { ...row, pane: '%13' }] }).reason, 'several claude panes');
+  assert.deepStrictEqual(d({ entry: { ...stop, pane: '%12' }, rows: [{ ...row, pane: '%13' }, row] }), { send: true, row }, 'the hook names its pane');
+  assert.strictEqual(d({ entry: { ...stop, pane: '%14' }, rows: [row, { ...row, pane: '%13' }] }).reason, 'no claude pane');
   assert.strictEqual(d({ rows: [{ ...row, window: 5 }] }).reason, 'no claude pane');
   assert.strictEqual(d({ rows: [{ ...row, percent: undefined }] }).reason, 'usage unknown');
   assert.strictEqual(d({ rows: [{ ...row, pane: "%1'; rm" }] }).reason, 'bad pane id');
@@ -183,6 +189,91 @@ test('a finished turn over the threshold gets /compact; a prompt, a waiting prom
   await until(() => events.length === 6);
   assert.strictEqual(events[5].reason, 'compacted recently');
   assert.strictEqual(screen(1).split('/compact').length, 2, 'typed once');
+});
+
+test('a /compact put off for a busy Claude goes in when an agent read finds it just turned idle', async (t) => {
+  const hub = new Hub({ name: 't', ssh: { host: 'localhost', user: 'tester', port: 22 }, paths: { work: '' } },
+    { sshPath: path.join(__dirname, 'fake-ssh'), compactDelayMs: 0 });
+  t.after(() => hub.close());
+  // The server as the scripts see it: Claudes in proj:1 (pane %12, and %13 in the split), their status set below.
+  const status = { '%12': 'busy', '%13': 'busy' };
+  const sent = [];
+  hub.control.run = async (script) => {
+    const m = script.match(/send-keys -t '(%\d+)' -l/);
+    if (m) { sent.push(m[1]); return { out: 'WA_SENT\n' }; }
+    return { out: ['%12', '%13'].map((pane) => 'WA_CTX=' + JSON.stringify({ session: 'proj', window: 1, pane,
+      sessionId: `s${pane}`, status: status[pane], used: 900000, size: 1000000, percent: 90 })).join('\n') + '\n' };
+  };
+  const events = [];
+  hub.on('compact', (e) => events.push(e));
+  const settle = () => new Promise((r) => setTimeout(r, 20));
+  // An agent read: each pane's status, set `ago` ms before the read.
+  const read = (st, ago = 0, sessionId = 's%12') => {
+    hub.agentsFrom = Date.now();
+    hub.agents = new Map([['proj\t1', [{ pane: '%12', kind: 'claude', status: st, statusAt: hub.agentsFrom - ago, context: { sessionId, used: 900000 } }]]]);
+    hub.retryCompactWaits();
+  };
+  hub.autoCompact = { enabled: true, threshold: 80 };
+  const stop12 = { app: 'Claude', session: 'proj', window: 1, event: 'stop', pane: '%12' };
+
+  // Busy on every try after the Stop (a background agent): no /compact, but remembered.
+  assert.strictEqual(await hub.tryCompact(stop12, 2), false);
+  assert.strictEqual(events.at(-1).reason, 'busy');
+  assert.ok(hub.compactWaits.has('%12'));
+  read('busy');
+  read('idle', 60 * 60 * 1000); // idle since before the check that found it busy: an older record
+  await settle();
+  assert.strictEqual(sent.length, 0, 'still busy: kept waiting');
+  assert.ok(hub.compactWaits.has('%12'));
+  // The agent finished and Claude went idle without a Stop the app saw: the next agent read sends it.
+  status['%12'] = 'idle';
+  read('idle');
+  await until(() => sent.length === 1);
+  assert.deepStrictEqual(sent, ['%12']);
+  assert.ok(!hub.compactWaits.has('%12'));
+  assert.strictEqual(events.at(-1).sent, true);
+
+  // Idle for longer than a moment when the read sees it (the person may be typing): dropped, nothing typed.
+  hub.compacted.clear();
+  status['%12'] = 'busy';
+  await until(() => !hub.compacting.size);
+  await hub.tryCompact(stop12, 2);
+  hub.compactWaits.get('%12').set -= 2 * 60 * 1000; // found busy two minutes ago
+  status['%12'] = 'idle';
+  read('idle', 60 * 1000 + 1);
+  await settle();
+  assert.strictEqual(sent.length, 1);
+  assert.strictEqual(hub.compactWaits.size, 0);
+
+  // Another conversation in the pane since (claude --resume), or no Claude there any more: dropped.
+  status['%12'] = 'busy';
+  await hub.tryCompact(stop12, 2);
+  read('busy', 0, 's-other');
+  assert.strictEqual(hub.compactWaits.size, 0);
+  await hub.tryCompact(stop12, 2);
+  hub.agents = new Map();
+  hub.retryCompactWaits();
+  assert.strictEqual(hub.compactWaits.size, 0);
+
+  // A watched window is still skipped, and not remembered.
+  status['%12'] = 'idle';
+  hub.focused = true;
+  hub.visible.add('tmux');
+  hub.clients.set('tmux', { session: 'proj', window: 1 });
+  assert.strictEqual(await hub.tryCompact(stop12, 0), false);
+  assert.strictEqual(events.at(-1).reason, 'watching');
+  assert.strictEqual(hub.compactWaits.size, 0);
+  hub.focused = false;
+
+  // Split window: a Stop of the other Claude is checked while the first one's check still runs.
+  status['%12'] = 'busy';
+  status['%13'] = 'idle';
+  hub.compactDelayMs = 30;
+  hub.scheduleCompact(stop12);
+  hub.scheduleCompact({ ...stop12, pane: '%13' });
+  await until(() => sent.includes('%13'));
+  await until(() => !hub.compacting.size, 15000);
+  assert.ok(!sent.slice(1).includes('%12'), 'the busy one is not typed into');
 });
 
 test('sendScript on a pane that is not claude says WA_SKIP and leaves the control channel\'s sh running', async (t) => {

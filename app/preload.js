@@ -18,15 +18,36 @@ contextBridge.exposeInMainWorld('wa', {
   worktree: (dir, term) => ipcRenderer.invoke('wa:worktree', dir, term),
   paneInfo: (term) => ipcRenderer.invoke('wa:pane-info', term),
   paneLayout: (term) => ipcRenderer.invoke('wa:pane-layout', term), // the panes of the window `term` shows, for a drag there
+  movePaneDivider: (term, window, pane, axis, edge, at, topology) => ipcRenderer.invoke('wa:pane-divider', term, window, pane, axis, edge, at, topology),
+  scrollPane: (term, window, pane, offset) => ipcRenderer.invoke('wa:pane-scroll', term, window, pane, offset),
   splitPane: (term, dir) => ipcRenderer.invoke('wa:split-pane', term, dir), // dir: 'h' left/right, 'v' top/bottom
+  applyPaneLayout: (term, window, layout) => ipcRenderer.invoke('wa:apply-pane-layout', term, window, layout),
+  agentModelList: (term, pane, kind, effortOnly = false) => ipcRenderer.invoke('wa:agent-model-list', term, pane, kind, effortOnly === true),
+  applyAgentModel: (term, token, model, level, changeModel) => ipcRenderer.invoke('wa:apply-agent-model', term, token, model, level, changeModel),
+  clearInput: (term, pane, n) => ipcRenderer.invoke('wa:clear-input', term, pane, n), // clears an agent's input box (setupPromptSelect)
+  refineQuestion: (draft) => ipcRenderer.invoke('wa:refine-question', draft),
+  replaceInput: (term, pane, n, text) => ipcRenderer.invoke('wa:replace-input', term, pane, n, text),
   killPane: (term, pane) => ipcRenderer.invoke('wa:kill-pane', term, pane),
   selectPane: (session, window, pane) => ipcRenderer.invoke('wa:select-pane', session, window, pane), // a Claude pane of that window
   paneName: (session, window, pane, name) => ipcRenderer.invoke('wa:pane-name', { session, window, pane, name }), // 이 AI 이름 바꾸기 ('' clears)
   webLinks: () => ipcRenderer.invoke('wa:web-links'), // 도구 > 바로가기 (site deploy.json webLinks)
   openWeb: (url) => ipcRenderer.invoke('wa:open-web', url),
   paneHistory: (term) => ipcRenderer.invoke('wa:pane-history', term), // 요청 기록 of the pane terminal `term` shows
-  paneSummary: (session, window, pane, fresh) => ipcRenderer.invoke('wa:pane-summary', { session, window, pane, fresh }), // 남은 일 요약 of a Claude pane
+  paneSummary: (session, window, pane, fresh) => ipcRenderer.invoke('wa:pane-summary', { session, window, pane, fresh }), // 남은 일 요약 of a Claude or Codex pane
   startAgent: (key, kind, dir, term, agentId) => ipcRenderer.invoke('wa:start-agent', key, kind, dir, term, agentId),
+  aiFlow: {
+    info: () => ipcRenderer.invoke('wa:ai-flow-info'),
+    connect: (origin) => ipcRenderer.invoke('wa:ai-flow-connect', origin),
+    cancel: () => ipcRenderer.invoke('wa:ai-flow-cancel'),
+    onCode: (fn) => on('wa:ai-flow-code', fn), // the code the browser's approval page shows, while connect waits
+    models: () => ipcRenderer.invoke('wa:ai-flow-models'),
+    start: (key, kind, dir, term, model, modelName) => ipcRenderer.invoke('wa:ai-flow-start', key, kind, dir, term, model, modelName),
+    runHere: (session, window, kind, model, modelName) => ipcRenderer.invoke('wa:ai-flow-run-here', session, window, kind, model, modelName),
+    switchModel: (term, pane, kind, model, modelName, effort = null) => ipcRenderer.invoke('wa:ai-flow-switch-model', term, pane, kind, model, modelName, effort),
+    monthlyUsage: () => ipcRenderer.invoke('wa:ai-flow-monthly-usage'),
+    manage: () => ipcRenderer.invoke('wa:ai-flow-manage'),
+    usage: () => ipcRenderer.invoke('wa:ai-flow-usage'),
+  },
   addProject: (name, term) => ipcRenderer.invoke('wa:add-project', name, term),
   deleteProject: (key) => ipcRenderer.invoke('wa:delete-project', key),
   killSession: (key) => ipcRenderer.invoke('wa:kill-session', key), // 세션 종료… (the folder stays)
@@ -34,11 +55,17 @@ contextBridge.exposeInMainWorld('wa', {
   ssoLogin: () => ipcRenderer.invoke('wa:sso-login'), // SSO로 로그인 (lib/sso.js)
   ssoCancel: () => ipcRenderer.invoke('wa:sso-cancel'),
   onSsoStep: (fn) => ipcRenderer.on('wa:sso-step', (_e, step) => fn(step)),
+  outsideSignin: () => ipcRenderer.invoke('wa:outside-signin'), // 회사 밖에서 시작 (AI Flow 로그인, lib/outside-signin.js)
+  outsideSigninCancel: () => ipcRenderer.invoke('wa:outside-signin-cancel'),
+  outsideSigninInfo: () => ipcRenderer.invoke('wa:outside-signin-info'), // { available, state, username?, expiresAt? }
+  outsideSignout: () => ipcRenderer.invoke('wa:outside-signout'),
   projectNames: () => ipcRenderer.invoke('wa:project-names'), // 프로젝트 표시 이름 (lib/projnames.js)
   setProjectName: (key, label) => ipcRenderer.invoke('wa:project-name-set', key, label),
   projectFolderFor: (label) => ipcRenderer.invoke('wa:project-folder-for', label),
   renameWindow: (session, id, name) => ipcRenderer.invoke('wa:rename-window', session, id, name), // sidebar window rows
   killWindow: (session, id) => ipcRenderer.invoke('wa:kill-window', session, id),
+  compactPane: (session, window, pane) => ipcRenderer.invoke('wa:compact-pane', session, window, pane),
+  endClaude: (session, window, pane) => ipcRenderer.invoke('wa:end-claude', session, window, pane),
   renameSession: (key, to) => ipcRenderer.invoke('wa:rename-session', key, to), // 세션 이름 변경… (sessions without a folder)
   visible: (ids) => ipcRenderer.send('wa:visible', ids), // the terminals in the main area's cells
   shown: () => ipcRenderer.send('wa:shown'), // the first screen is drawn: the splash can go
@@ -59,6 +86,8 @@ contextBridge.exposeInMainWorld('wa', {
   vpnStatus: () => ipcRenderer.invoke('wa:vpn-status'), // { state: up|down|unknown, said, lastText, adapter } or null
   vpnOpenClient: () => ipcRenderer.invoke('wa:vpn-open-client'),
   vpnForget: () => ipcRenderer.invoke('wa:vpn-forget'),
+  dbsaferStatus: () => ipcRenderer.invoke('wa:dbsafer-status'), // { running: true|false|null } or null (no agent)
+  dbsaferOpen: () => ipcRenderer.invoke('wa:dbsafer-open'), // { ok } | { ok: false, running } | { ok: false, reason }
   openSettings: (page) => ipcRenderer.invoke('wa:open-settings', page), // 'network-wifi' | 'privacy-location'
   setFontSize: (n) => ipcRenderer.invoke('wa:font-size', n),
   onTheme: (fn) => on('wa:theme', fn),
@@ -73,6 +102,7 @@ contextBridge.exposeInMainWorld('wa', {
   onSshStats: (fn) => on('wa:ssh-stats', fn),
   onGoto: (fn) => on('wa:goto', fn),
   onCompact: (fn) => on('wa:compact', fn),
+  onContextWarning: (fn) => { on('wa:context-warning', fn); ipcRenderer.send('wa:context-warning-ready'); },
   onDeployShown: (fn) => on('wa:deploy-shown', fn),
   setupTest: (form) => ipcRenderer.invoke('wa:setup-test', form),
   setupKey: (form, cols, rows) => ipcRenderer.invoke('wa:setup-key', form, cols, rows),
@@ -81,20 +111,19 @@ contextBridge.exposeInMainWorld('wa', {
   onSetupKeyDone: (fn) => on('wa:setup-key-done', fn),
   // Local mode (the work-all WSL distro): status() -> { step, needs, error, profile?, available, user, vscode },
   // next({ password }) the next setup steps, stop() ends its tmux, remove() unregisters it (ask first),
-  // addFolder() picks a Windows folder and links it into ~/project -> { ok, name } | { ok: false, canceled }.
+  // addFolder() picks a Windows folder and links it into ~/project -> { ok, name } | { ok: false, canceled },
+  // aiLogin('claude', term) opens Claude's login window, aiConnectSeen() records that the AI 연결 screen was shown.
   local: {
     status: () => ipcRenderer.invoke('wa:local-status'),
     next: (o) => ipcRenderer.invoke('wa:local-next', { password: typeof o?.password === 'string' ? o.password : undefined }),
     stop: () => ipcRenderer.invoke('wa:local-stop'),
     remove: () => ipcRenderer.invoke('wa:local-remove'),
     addFolder: () => ipcRenderer.invoke('wa:local-add-folder'),
+    aiLogin: (kind, term) => ipcRenderer.invoke('wa:local-ai-login', { kind: String(kind), term: term == null ? undefined : String(term) }),
+    aiConnectSeen: () => ipcRenderer.invoke('wa:ai-connect-seen'),
   },
   openInExplorer: (linuxPath) => ipcRenderer.invoke('wa:open-in-explorer', String(linuxPath)), // -> { ok, reason? }
   openInVscode: (linuxPath) => ipcRenderer.invoke('wa:open-in-vscode', String(linuxPath)), // -> { ok, reason? }
-  // 관리자에게 계정 요청 (internal builds): { name, user, password, password2 } -> the request as the page sees it
-  accountRequest: (form) => ipcRenderer.invoke('wa:account-request', form),
-  accountRequestStatus: () => ipcRenderer.invoke('wa:account-request-status'),
-  accountRequestCancel: () => ipcRenderer.invoke('wa:account-request-cancel'),
   settingsGet: () => ipcRenderer.invoke('wa:settings-get'),
   settingsSave: (values) => ipcRenderer.invoke('wa:settings-save', values),
   settingsQuick: (values) => ipcRenderer.invoke('wa:settings-quick', values),
@@ -113,6 +142,21 @@ contextBridge.exposeInMainWorld('wa', {
   accountCreate: (name) => ipcRenderer.invoke('wa:account-create', name),
   accountPasswd: (name) => ipcRenderer.invoke('wa:account-passwd', name),
   accountDelete: (name, force) => ipcRenderer.invoke('wa:account-delete', name, force === true),
+  // 오류 신고 (main.js wa:report-*, lib/report.js): status() -> { available, signedIn, who }, begin() takes the draft
+  // (screenshot, log, 기본 정보) -> what 보낼 내용 보기 shows, send(text, keep) -> { id }; the team's list (wa-admin):
+  // list() -> { admin, reports }, file(id, 'screenshot'|'log'), ack(id), count(), onCount(n), onOpen().
+  report: {
+    status: () => ipcRenderer.invoke('wa:report-status'),
+    begin: () => ipcRenderer.invoke('wa:report-begin'),
+    send: (text, keep) => ipcRenderer.invoke('wa:report-send', String(text), { screenshot: keep?.screenshot !== false, log: keep?.log !== false, info: keep?.info !== false }),
+    cancel: () => ipcRenderer.invoke('wa:report-cancel'),
+    list: () => ipcRenderer.invoke('wa:reports'),
+    file: (id, kind) => ipcRenderer.invoke('wa:report-file', String(id), String(kind)),
+    ack: (id) => ipcRenderer.invoke('wa:report-ack', String(id)),
+    count: () => ipcRenderer.invoke('wa:reports-count'),
+    onCount: (fn) => on('wa:reports-count', fn),
+    onOpen: (fn) => on('wa:reports-open', fn),
+  },
   accountRequests: () => ipcRenderer.invoke('wa:account-requests'),
   accountApprove: (id, expire) => ipcRenderer.invoke('wa:account-approve', id, expire === true),
   accountReject: (id, reason) => ipcRenderer.invoke('wa:account-reject', id, reason),
@@ -122,6 +166,9 @@ contextBridge.exposeInMainWorld('wa', {
   agentStatus: () => ipcRenderer.invoke('wa:agent-status'),
   agentAuth: (kind) => ipcRenderer.invoke('wa:agent-auth', kind), // 'ok' | 'login' | 'missing' | 'unknown'
   agentSetup: (kinds, term) => ipcRenderer.invoke('wa:agent-setup', kinds, term),
+  // 설정 > Codex 이어가기 (lib/codexfallback.js): { on, folder, registered, hook, hookOld, logins, account, choice }
+  codexFallback: () => ipcRenderer.invoke('wa:codex-fallback'),
+  setCodexFallback: (on, folder) => ipcRenderer.invoke('wa:set-codex-fallback', !!on, String(folder || '')),
   relaunch: () => ipcRenderer.invoke('wa:relaunch'),
   usage: (withAuth) => ipcRenderer.invoke('wa:usage', !!withAuth),
   usageClaim: (agentId, couponId) => ipcRenderer.invoke('wa:usage-claim', agentId, couponId),
@@ -138,16 +185,12 @@ contextBridge.exposeInMainWorld('wa', {
   agentRunHere: (session, window, agentId) => ipcRenderer.invoke('wa:agent-run-here', session, window, agentId),
   switchAccount: (session, window, agentId, mode) => ipcRenderer.invoke('wa:switch-account', session, window, agentId, mode),
   agentNewAccount: (agentId, term) => ipcRenderer.invoke('wa:agent-new-account', agentId, term),
-  chatHistory: () => ipcRenderer.invoke('wa:chat-history'),
-  chatSend: (text) => ipcRenderer.invoke('wa:chat-send', text),
-  chatVisible: (v) => ipcRenderer.send('wa:chat-visible', v),
-  chatNotify: (on) => ipcRenderer.invoke('wa:chat-notify', on),
-  chatProfileSet: (v) => ipcRenderer.invoke('wa:chat-profile-set', { nick: String(v?.nick || ''), avatar: String(v?.avatar || '') }),
-  onChatProfiles: (fn) => on('wa:chat-profiles', fn),
   updateNews: () => ipcRenderer.invoke('wa:update-news'),
   updateChanges: () => ipcRenderer.invoke('wa:update-changes'),
-  onChat: (fn) => on('wa:chat', fn),
   // 대화형 (lib/agentchat.js): one run per project; its display events arrive by project key.
+  agentChatCommands: (key, agent) => ipcRenderer.invoke('wa:agentchat-commands', String(key), String(agent)),
+  skillMarketplaceList: () => ipcRenderer.invoke('wa:skills-list'),
+  skillMarketplaceInstall: (id, agent, version) => ipcRenderer.invoke('wa:skills-install', String(id), String(agent), String(version)),
   agentChatSend: (key, agent, text, sessionId) => ipcRenderer.invoke('wa:agentchat-send', String(key), String(agent), String(text), sessionId ? String(sessionId) : null),
   agentChatStop: (key) => ipcRenderer.invoke('wa:agentchat-stop', String(key)),
   agentChatRunning: () => ipcRenderer.invoke('wa:agentchat-running'),
@@ -156,10 +199,10 @@ contextBridge.exposeInMainWorld('wa', {
   onAgentChat: (fn) => on('wa:agentchat', fn), // (key, events)
   onAgentChatEnd: (fn) => on('wa:agentchat-end', fn), // (key, { code, stopped })
   setAgentView: (v) => ipcRenderer.invoke('wa:agent-view', v === 'chat' ? 'chat' : 'terminal'),
-  onChatOpen: (fn) => on('wa:chat-open', fn),
   registryGet: () => ipcRenderer.invoke('wa:registry-get'),
   registrySave: (r) => ipcRenderer.invoke('wa:registry-save', r),
   serverTest: (srv) => ipcRenderer.invoke('wa:server-test', srv),
+  monitorKey: (serverId) => ipcRenderer.invoke('wa:monitor-key', serverId),
   onRegistry: (fn) => on('wa:registry', fn),
   onUsageChanged: (fn) => on('wa:usage-changed', fn),
   btopServers: () => ipcRenderer.invoke('wa:btop-servers'),
@@ -187,6 +230,7 @@ contextBridge.exposeInMainWorld('wa', {
   onRdpCert: (fn) => on('wa:rdp-cert', fn), // (id, { name, host, port, subject, issuer, fingerprint, fingerprint1, validTo, changed, unverified })
   onRdpCertDone: (fn) => on('wa:rdp-cert-done', fn), // the question timed out or its connection ended
   rdpLog: (sid, text) => ipcRenderer.send('wa:rdp-log', String(sid), String(text)), // an in-app tab's error, to app.log (scrubbed)
+  imeTrace: (lines) => ipcRenderer.send('wa:ime-trace', lines), // 설정 > 파일 > 입력 기록: key and IME events, to app.log
   sshLogGet: () => ipcRenderer.invoke('wa:ssh-log-get'),
   sshLogSet: (c) => ipcRenderer.invoke('wa:ssh-log-set', c),
   sshLogPickDir: () => ipcRenderer.invoke('wa:ssh-log-pick-dir'),
@@ -207,6 +251,8 @@ contextBridge.exposeInMainWorld('wa', {
   notesRead: (key) => ipcRenderer.invoke('wa:notes-read', key),
   todosRead: (key) => ipcRenderer.invoke('wa:todos-read', key),
   todosWrite: (key, items) => ipcRenderer.invoke('wa:todos-write', key, items),
+  onAccountChanged: (fn) => on('wa:account-changed', fn), // notes/<key>.md, todos/<key>.json another PC of the account changed
+  onAccountSettings: (fn) => on('wa:account-settings', fn), // { ui, tools } another PC chose
   notesWrite: (key, text) => ipcRenderer.invoke('wa:notes-write', key, text),
   resetSetup: () => ipcRenderer.invoke('wa:reset-setup'),
   pathFor: (file) => webUtils.getPathForFile(file), // dropped File -> local path
@@ -245,22 +291,35 @@ contextBridge.exposeInMainWorld('wa', {
   onMemGuard: (fn) => on('wa:memguard', fn),
   onMemGuardOpen: (fn) => on('wa:memguard-open', fn),
   phoneStatus: () => ipcRenderer.invoke('wa:phone-status'), // 폰 연결 (lib/phone.js)
+  phoneAllowed: () => ipcRenderer.invoke('wa:phone-allowed'), // this server account may see 폰 연결 and Tailscale (main.js phoneAllowed)
+  onPhoneAllowed: (fn) => on('wa:phone-allowed', fn),
   phoneEnable: (on) => ipcRenderer.invoke('wa:phone-enable', !!on),
   phonePair: () => ipcRenderer.invoke('wa:phone-pair'),
   phonePairCancel: () => ipcRenderer.invoke('wa:phone-pair-cancel'),
   phoneInstallQr: () => ipcRenderer.invoke('wa:phone-install-qr'), // 앱 설치 QR
-  phoneInstallCancel: () => ipcRenderer.invoke('wa:phone-install-cancel'),
-  phoneIosQr: () => ipcRenderer.invoke('wa:phone-ios-qr'), // 아이폰 설치 QR
+  phoneInstallCancel: (token) => ipcRenderer.invoke('wa:phone-install-cancel', token),
   phoneRemove: (id) => ipcRenderer.invoke('wa:phone-remove', String(id)),
   onPhone: (fn) => on('wa:phone', fn),
+  phoneOrder: (x) => ipcRenderer.send('wa:phone-order', x), // the sidebar's project order and 즐겨찾기, for the phone's list
+  onPhoneFavorite: (fn) => on('wa:phone-favorite', fn), // { key, on }: a star tapped on the phone
+  onPhoneProjectOrder: (fn) => on('wa:phone-project-order', fn), // [keys]: projects dragged into a new order on the phone
+  onPhoneOrderAsk: (fn) => on('wa:phone-order-ask', fn), // the phone link (re)started: send the order again
   onPhonePaired: (fn) => on('wa:phone-paired', fn),
   phonePairAnswer: (ok) => ipcRenderer.invoke('wa:phone-pair-answer', !!ok),
   onPhonePairRequest: (fn) => on('wa:phone-pair-request', fn),
+  phoneIosQr: () => ipcRenderer.invoke('wa:phone-ios-qr'), // 아이폰 설치 QR (internal edition: the work server's link)
   tailscaleStatus: () => ipcRenderer.invoke('wa:tailscale-status'), // 폰 연결 > Tailscale 준비 (lib/tailscale.js)
   tailscaleInstall: () => ipcRenderer.invoke('wa:tailscale-install'),
   tailscaleLogin: () => ipcRenderer.invoke('wa:tailscale-login'),
   keepAwake: (mode) => ipcRenderer.invoke('wa:keep-awake', mode), // 컴퓨터 절전 방지: no mode reads it
   onKeepAwake: (fn) => on('wa:keep-awake', fn),
+  // 제목 표시줄 자동 숨김 (renderer/titlebar.js): { available, on, frameless, maximized }; the setting applies at the next start.
+  titleBar: () => ipcRenderer.invoke('wa:titlebar'),
+  setTitleBar: (on) => ipcRenderer.invoke('wa:set-titlebar', !!on), // { on, changed }
+  windowAction: (action) => ipcRenderer.invoke('wa:window-action', action), // 'minimize' | 'maximize' (toggles) | 'close'
+  titleBarHover: (height) => ipcRenderer.invoke('wa:titlebar-hover', height),
+  onWindowMaximized: (fn) => on('wa:window-maximized', fn),
+  onTitleBarReveal: (fn) => on('wa:titlebar-reveal', fn),
   assistantGet: (fresh) => ipcRenderer.invoke('wa:assistant-get', !!fresh), // 비서 (lib/assistant.js), read only
   assistantAct: (req) => ipcRenderer.invoke('wa:assistant-act', req), // 비서 step 2 (lib/assistact.js): send or dispatch
   typeCommand: (session, window, x, y, text) => ipcRenderer.invoke('wa:type-command', session, window, x, y, text), // a clicked '!' command into Claude's box, no Enter

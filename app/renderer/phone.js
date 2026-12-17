@@ -1,12 +1,36 @@
-// 설정 > 폰 연결 (main.js phone, lib/phone.js): on or off for this PC, whether Tailscale is up, the QR code that pairs
-// the app, the paired phones with 삭제, 앱 설치 QR (a download link for an Android phone without the app), 아이폰 설치 QR
-// (the itms-services link, main.js wa:phone-ios-qr), and under it the Tailscale 준비 guide (main.js wa:tailscale-*,
-// lib/tailscale.js). Work-server (tmux) mode only.
-/* global keepText, wa, el, card, more, flash, errText, askYes, qrcode, localHidden */
+// 설정 > 폰 연결: the internal edition's phones use the work server over the company VPN with company SSO; the
+// external edition keeps the PC link over Tailscale for Android. Work-server (tmux) mode only.
+/* global keepText, wa, el, card, more, flash, errText, askYes, qrcode, localHidden, appEdition */
 'use strict';
 
-// 설정 shows the card (main.js never starts the link unless it was switched on there). false hides it again.
-const PHONE_READY = true;
+// Whether this server account may use the phone settings (main.js phoneAllowed, /srv/work-all/phone-users).
+let phoneShown = false;
+const phoneShownFns = new Set();
+let phoneGateHooked = false;
+function phoneGateSetup() {
+  if (phoneGateHooked) return;
+  phoneGateHooked = true;
+  const set = (on) => {
+    if (phoneShown === !!on) return;
+    phoneShown = !!on;
+    for (const fn of [...phoneShownFns]) fn(phoneShown);
+  };
+  wa.onPhoneAllowed(set);
+  wa.phoneAllowed().then(set).catch(() => {});
+}
+// 설정's place for the phone controls (wrap: the page's serverCard): filled while allowed, emptied when not.
+// box.release() stops listening; 설정 calls it when it closes, so a closed page is not kept until the answer changes.
+function phoneCardsBox(wrap) {
+  const box = el('div');
+  const fill = () => box.replaceChildren(...(!phoneShown ? [] : appEdition === 'internal'
+    ? [wrap(androidVpnCard())]
+    : [wrap(phoneSettingsCard()), wrap(tailscaleGuideCard())]));
+  const fn = () => { if (box.isConnected) fill(); else phoneShownFns.delete(fn); };
+  phoneShownFns.add(fn);
+  box.release = () => phoneShownFns.delete(fn);
+  fill();
+  return box;
+}
 
 const PHONE_ERRORS = {
   notailscale: '이 PC에서 Tailscale이 꺼져 있습니다. Tailscale을 켜고 로그인하면 30초 안에 열립니다.',
@@ -28,6 +52,16 @@ function phoneHook() {
 }
 const phoneWhen = (ms) => (ms ? new Date(ms).toLocaleString(typeof WA_LOCALE === 'string' ? WA_LOCALE : 'ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '없음');
 
+function androidVpnCard() {
+  const install = el('button', null, '안드로이드 설치 QR');
+  install.addEventListener('click', () => phoneInstallDialog());
+  const ios = el('button', null, '아이폰 설치 QR');
+  ios.addEventListener('click', () => phoneInstallDialog(true));
+  const actions = el('div', 'buttons');
+  actions.append(install, ios);
+  return card('폰 연결', el('p', 'muted', '안드로이드·아이폰 모두 사내 VPN을 켜고 Work-All 앱에서 회사 SSO로 로그인하세요.'), actions);
+}
+
 function phoneSettingsCard() {
   const box = el('div');
   const on = el('input');
@@ -37,20 +71,16 @@ function phoneSettingsCard() {
   const state = el('p', 'muted');
   const bPair = el('button', null, '폰 연결하기');
   const bInstall = el('button', null, '안드로이드 설치 QR');
-  const bIos = el('button', null, '아이폰 설치 QR');
+  bInstall.disabled = true;
   const list = el('div', 'ph-list');
   const row = el('div', 'buttons');
-  row.append(bPair, bInstall, bIos);
+  row.append(bPair, bInstall);
   box.append(onLabel, state, row, list);
-  let st = null;
   const draw = (s) => {
-    st = s;
     on.checked = !!s.enabled;
     bPair.disabled = !s.on;
     bInstall.disabled = !s.on || !s.apk;
     bInstall.title = s.on && !s.apk ? 'PC가 아직 앱 설치 파일을 받지 못했습니다' : '';
-    bIos.disabled = !s.on;
-    bIos.hidden = (!!s.iosApp && s.iosApp.error === 'windows') || localHidden('phone-apk-cache');
     bInstall.hidden = localHidden('phone-apk-cache'); // local mode: no team server's /srv to cache the apps from
     state.textContent = !s.enabled ? '꺼져 있습니다.'
       : s.on ? `열려 있습니다 · Tailscale ${s.address}:${s.port} · 지금 연결된 폰 ${s.connected.length}대`
@@ -75,11 +105,10 @@ function phoneSettingsCard() {
   phoneOnBox = on;
   bPair.addEventListener('click', () => phonePairDialog());
   bInstall.addEventListener('click', () => phoneInstallDialog());
-  bIos.addEventListener('click', () => phoneIosDialog());
   phoneHook();
   phoneDraw = (s) => { if (box.isConnected) draw(s); };
   wa.phoneStatus().then(draw).catch(() => {});
-  return card('폰 연결', el('p', 'muted', '폰 앱(안드로이드·아이폰)에서 AI 창 상태를 보고 답하고, 비서에게 일을 맡기고, 알림을 받습니다.\n폰은 이 PC를 거쳐 서버에 닿습니다. PC가 켜져 있어야 합니다.'),
+  return card('폰 연결', el('p', 'muted', '안드로이드 폰 앱에서 AI 창 상태를 보고 답하고, 비서에게 일을 맡기고, 알림을 받습니다.\n폰은 이 PC를 거쳐 서버에 닿습니다. PC가 켜져 있어야 합니다.'),
     box, more('PC와 폰 모두 Tailscale에 같은 계정으로 로그인해 두어야 합니다. 이 PC의 Tailscale 주소에서만 열리고, QR로 연결한 폰만 들어옵니다.\n'
       + '폰에서 보내는 말과 확인 창의 답은 PC에서 직접 한 것과 같이 그대로 갑니다.\n'
       + '처음 켤 때 방화벽이 허용을 물으면 허용을 눌러 주세요. 폰을 잃어버리면 여기서 삭제하세요.'));
@@ -100,7 +129,8 @@ async function phonePairDialog() {
   const bClose = el('button', null, '닫기');
   bClose.type = 'button';
   const steps = el('ol', 'ph-steps');
-  for (const s of ['폰에 Tailscale을 설치하고 PC와 같은 계정으로 로그인합니다.', '폰에 work-all 앱을 설치합니다.', '앱에서 PC 연결을 누르고 이 QR을 찍습니다.']) steps.appendChild(el('li', null, s));
+  for (const s of ['폰에 Tailscale을 설치하고 PC와 같은 계정으로 로그인합니다.',
+    '폰에 work-all 앱을 설치합니다.', '앱에서 PC 연결을 누르고 이 QR을 찍습니다.']) steps.appendChild(el('li', null, s));
   const buttons = el('div', 'buttons');
   buttons.append(bClose);
   // A phone that used the code waits here for a yes: its name and key fingerprint, which the app shows too.
@@ -141,11 +171,13 @@ async function phonePairDialog() {
   bClose.focus();
 }
 
-// 앱 설치 QR: a phone without the app opens the link in its browser and downloads the APK this PC has. Good for ten
-// minutes and three downloads; closing the dialog voids it.
-async function phoneInstallDialog() {
+// 앱 설치 QR: a phone without the app opens a temporary link on the work server or the paired-link PC. Good for ten
+// minutes and three downloads; closing the dialog voids it. ios: the internal edition's iPhone link (itms-services to
+// the work server's IPA behind the company proxy), the same token rules.
+async function phoneInstallDialog(ios = false) {
   let r;
-  try { r = await wa.phoneInstallQr(); } catch (err) { flash(errText(err)); return; }
+  try { r = await (ios ? wa.phoneIosQr() : wa.phoneInstallQr()); } catch (err) { flash(errText(err)); return; }
+  const viaVpn = ios || r.via === 'vpn';
   const back = el('div', 'modal-back');
   const box = el('div', 'modal ph-pair');
   const qr = qrcode(0, 'M');
@@ -157,10 +189,14 @@ async function phoneInstallDialog() {
   const bClose = el('button', null, '닫기');
   bClose.type = 'button';
   const steps = el('ol', 'ph-steps');
-  for (const s of ['폰에 Tailscale을 설치하고 PC와 같은 계정으로 로그인합니다.', '폰 카메라로 이 QR을 찍어 링크를 엽니다.', "내려받은 파일을 열어 설치합니다. '출처를 알 수 없는 앱'을 물으면 허용해 주세요."]) steps.appendChild(el('li', null, s));
+  for (const s of ios ? ['아이폰에서 사내 VPN을 연결합니다.', '아이폰 카메라로 이 QR을 찍고 설치를 누릅니다.',
+    `설치한 뒤 설정 > 일반 > VPN 및 기기 관리 > ${r.teamName || '앱 개발자'} > 신뢰를 누릅니다.`]
+    : [viaVpn ? '휴대폰에서 사내 VPN을 연결합니다.' : '폰에 Tailscale을 설치하고 PC와 같은 계정으로 로그인합니다.',
+      '폰 카메라로 이 QR을 찍어 링크를 엽니다.', "내려받은 파일을 열어 설치합니다. '출처를 알 수 없는 앱'을 물으면 허용해 주세요."]) steps.appendChild(el('li', null, s));
   const buttons = el('div', 'buttons');
   buttons.append(bClose);
-  box.append(el('h2', null, 'QR로 앱 설치'), steps, pic, el('p', 'muted', `앱 버전 ${r.code} · SHA-256 ${r.sha256.slice(0, 12)}…`), left, buttons);
+  box.append(el('h2', null, ios ? '아이폰에 앱 설치' : 'QR로 앱 설치'), steps, pic,
+    el('p', 'muted', `앱 버전 ${ios ? `${r.version} (${r.build})` : r.code} · SHA-256 ${r.sha256.slice(0, 12)}…`), left, buttons);
   back.appendChild(box);
   document.body.appendChild(back);
   let uses = r.left;
@@ -168,85 +204,27 @@ async function phoneInstallDialog() {
   const tick = () => {
     const s = Math.max(0, Math.round((r.until - Date.now()) / 1000));
     const over = gone || !s;
-    left.textContent = over ? '이 QR은 더 쓸 수 없습니다. 닫고 다시 눌러 주세요.' : `${Math.floor(s / 60)}분 ${s % 60}초 동안, ${uses}번 더 내려받을 수 있습니다.`;
+    left.textContent = over ? '이 QR은 더 쓸 수 없습니다. 닫고 다시 눌러 주세요.'
+      : viaVpn ? `${Math.floor(s / 60)}분 ${s % 60}초 동안 최대 ${uses}번 내려받을 수 있습니다.`
+        : `${Math.floor(s / 60)}분 ${s % 60}초 동안, ${uses}번 더 내려받을 수 있습니다.`;
     pic.classList.toggle('expired', over);
   };
   tick();
   const timer = setInterval(tick, 1000);
   phoneHook();
-  phoneInstalled = (s) => {
+  if (!viaVpn) phoneInstalled = (s) => {
     if (s.install && s.install.until === r.until) uses = s.install.left; else gone = true;
     tick();
   };
-  function done() { clearInterval(timer); phoneInstalled = null; back.remove(); wa.phoneInstallCancel().catch(() => {}); }
+  function done() { clearInterval(timer); if (!viaVpn) phoneInstalled = null; back.remove(); wa.phoneInstallCancel(r.token).catch(() => {}); }
   bClose.addEventListener('click', done);
   box.addEventListener('keydown', (e) => { if (e.key === 'Escape') done(); });
   bClose.focus();
-}
-
-// 아이폰 설치 QR: the iPhone camera opens the itms-services link and iOS installs the app from this PC's Tailscale https
-// name. Not ready: what to do instead of a QR (HTTPS certificates off in the tailnet: a button to its admin page).
-const IOS_ERRORS = {
-  nohttps: 'Tailscale에서 HTTPS 인증서가 꺼져 있습니다. 관리 화면의 DNS에서 HTTPS Certificates를 켜고 다시 확인을 눌러 주세요.',
-  notailscale: '이 PC의 Tailscale이 꺼져 있거나 로그인되어 있지 않습니다.',
-  denied: '이 Windows 계정으로는 Tailscale 인증서를 받을 수 없습니다.',
-  inuse: '아이폰 설치에 쓰는 포트를 다른 프로그램이 쓰고 있습니다.',
-  noipa: 'PC가 아직 아이폰 앱을 받지 못했습니다. 잠시 뒤 다시 확인을 눌러 주세요.',
-  windows: '아이폰 설치는 Windows PC에서만 됩니다.',
-  failed: 'Tailscale 인증서를 받지 못했습니다. 잠시 뒤 다시 확인을 눌러 주세요.',
-};
-async function phoneIosDialog() {
-  const back = el('div', 'modal-back');
-  const box = el('div', 'modal ph-pair');
-  const body = el('div');
-  const bClose = el('button', null, '닫기');
-  bClose.type = 'button';
-  const buttons = el('div', 'buttons');
-  buttons.append(bClose);
-  box.append(el('h2', null, '아이폰에 앱 설치'), body, buttons);
-  back.appendChild(box);
-  document.body.appendChild(back);
-  let open = true;
-  const load = async () => {
-    body.replaceChildren(el('p', 'muted', '준비하는 중입니다… 처음에는 1분쯤 걸릴 수 있습니다.'));
-    let r;
-    try { r = await wa.phoneIosQr(); } catch (err) { r = { error: 'x', text: errText(err) }; }
-    if (!open) return;
-    if (r.url) {
-      const qr = qrcode(0, 'M');
-      qr.addData(r.url, 'Byte');
-      qr.make();
-      const pic = el('div', 'ph-qr');
-      pic.innerHTML = qr.createSvgTag({ cellSize: 4, margin: 3, scalable: true }); // the library's own SVG, from our link only
-      const steps = el('ol', 'ph-steps');
-      for (const t of ['아이폰에서 Tailscale을 켜고 PC와 같은 계정으로 로그인합니다.', '아이폰 카메라로 이 QR을 찍고 설치를 누릅니다.',
-        `설치한 뒤 설정 > 일반 > VPN 및 기기 관리 > ${r.teamName || '앱 개발자 이름'} > 신뢰를 누릅니다.`]) steps.appendChild(el('li', null, t));
-      body.replaceChildren(steps, pic, el('p', 'muted', `앱 버전 ${r.version} (${r.build})`));
-      return;
-    }
-    const row = el('div', 'buttons');
-    const again = el('button', null, '다시 확인');
-    again.type = 'button';
-    again.addEventListener('click', load);
-    if (r.error === 'nohttps' && r.adminUrl) {
-      const admin = el('button', 'primary', '관리 화면 열기');
-      admin.type = 'button';
-      admin.addEventListener('click', () => wa.openExternal(r.adminUrl).catch(() => {}));
-      row.append(admin);
-    }
-    row.append(again);
-    body.replaceChildren(el('p', null, r.text || IOS_ERRORS[r.error] || IOS_ERRORS.failed), row);
-  };
-  function done() { open = false; back.remove(); }
-  bClose.addEventListener('click', done);
-  box.addEventListener('keydown', (e) => { if (e.key === 'Escape') done(); });
-  bClose.focus();
-  load();
 }
 
 // Tailscale 준비: 폰 연결 opens only on this PC's Tailscale address, so the PC and the phone need Tailscale with the
 // same account. One step at a time: 네 goes on, 아니요 shows how and stays. Windows only (main.js wa:tailscale-*).
-const TS_APPS = [['안드로이드', 'https://play.google.com/store/apps/details?id=com.tailscale.ipn'], ['아이폰·아이패드', 'https://apps.apple.com/app/tailscale/id1470499037']];
+const TS_APPS = [['안드로이드', 'https://play.google.com/store/apps/details?id=com.tailscale.ipn']];
 const TS_STEPS = [null,
   { title: 'PC에 설치', ask: 'PC에 Tailscale을 설치했습니까?', how: '설치를 누르면 Windows가 관리자 권한을 한 번 묻습니다. 예를 눌러 주세요.\n설치가 안 되면 열리는 내려받기 페이지에서 받아 설치하세요.' },
   { title: 'PC에서 로그인', ask: 'PC에서 로그인했습니까?', how: '로그인을 누르면 브라우저에 로그인 화면이 열립니다. 휴대폰에서도 쓸 계정으로 로그인하세요.\n작업 표시줄의 Tailscale 아이콘에서 로그인해도 됩니다.' },
@@ -275,6 +253,7 @@ function tailscaleGuideCard() {
   let act = null;
   let sayEl = null;
   let reading = false;
+  let outdated = null; // shows or hides the old-version warning (set below, with its element)
   let lastErr = null;
   const installing = () => { const t = Math.round((Date.now() - busy[1]) / 1000); return `설치하는 중입니다 · ${t >= 60 ? `${Math.floor(t / 60)}분 ` : ''}${t % 60}초. 관리자 권한을 물으면 예를 눌러 주세요.`; };
   const note = (n, text) => { notes[n] = text; if (step === n && sayEl) sayEl.textContent = text; };
@@ -295,6 +274,7 @@ function tailscaleGuideCard() {
     reading = true;
     try {
       st = await wa.tailscaleStatus();
+      if (outdated) outdated(st);
       lastErr = null;
     } catch (err) {
       const t = errText(err);
@@ -406,10 +386,18 @@ function tailscaleGuideCard() {
     if (step === 1 && busy[1] && sayEl) sayEl.textContent = installing();
     if (step === 2 && ++ticks % 3 === 0) refresh();
   }, 1000);
+  // An old Tailscale with known holes (lib/tailscale.js MIN_VERSION): said above the steps, whichever step shows.
+  const outdatedEl = el('p', 'ph-warn');
+  outdatedEl.hidden = true;
+  outdated = (s) => {
+    outdatedEl.hidden = !s.outdated;
+    if (s.outdated) outdatedEl.textContent = `이 PC의 Tailscale(${s.version})은 보안 수정이 빠진 오래된 버전입니다. 작업 표시줄의 Tailscale 아이콘에서 업데이트하거나 새로 설치해 ${s.minVersion} 이상으로 올려 주세요.`;
+  };
   wa.tailscaleStatus().then((s) => {
     st = s;
+    outdated(s);
     if (!s.windows) { clearInterval(timer); box.replaceChildren(el('p', 'muted', '이 PC에서는 Tailscale을 직접 설치하고 로그인해 주세요.')); return; }
     go(s.installed ? 2 : 1); // installed already: straight to PC 로그인
   }).catch((err) => { clearInterval(timer); box.replaceChildren(el('p', 'muted', `확인하지 못했습니다: ${errText(err)}`)); });
-  return card('Tailscale 준비', el('p', 'muted', '폰 연결은 Tailscale로만 열립니다.\nPC와 휴대폰에 Tailscale을 설치하고 같은 계정으로 로그인합니다.'), box);
+  return card('Tailscale 준비', el('p', 'muted', '폰 연결은 Tailscale로만 열립니다.\nPC와 휴대폰에 Tailscale을 설치하고 같은 계정으로 로그인합니다.'), outdatedEl, box);
 }

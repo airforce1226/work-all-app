@@ -101,8 +101,7 @@ test('summarize Claude 최근 5시간: the last 5 hourly buckets, rows per login
   assert.strictEqual(c.unpriced, 4);
   assert.deepStrictEqual([c.msgs, c.input, c.output, c.cacheRead, c.cacheWrite, c.tokens], [4, 9, 9, 9, 18, 45]);
   near(s.total.cost, 10.4);
-  near(a.share + b.share + c.share, 100);
-  near(a.share, (5 / 10.4) * 100);
+  assert.deepStrictEqual(s.rows.map((r) => r.share), [100, 100, 100]);
   assert.deepStrictEqual([b.personal, b.users.map((u) => u.user)], [false, ['b']]);
   assert.deepStrictEqual(b.users[0].folders.map((f) => f.folder), ['.claude', '.claude-2']);
   assert.deepStrictEqual(b.users[0].folders[1].models.map((m) => [m.model, m.priced, m.msgs]), [['claude-haiku-4-5-20251001', true, 1]]);
@@ -158,7 +157,9 @@ test('summarize by tmux user: rows per server account with the logins it used, p
   const max = byLogin.rows.find((r) => r.login === 'max@example.com');
   assert.deepStrictEqual(max.users.map((u) => u.user), ['kim', 'lee']);
   near(max.users[0].part, 75, 'kim used 75% of the Max login');
-  near(max.users[0].share, 60, 'and 60% of all Claude');
+  assert.deepStrictEqual(max.users.map((u) => u.share), [75, 25]);
+  near(max.users[0].folders[0].share, 75);
+  near(byLogin.rows.find((r) => r.login === 'other@example.com').users[0].share, 100);
   const s = t.summarize(d, 'claude', 'today', NOW, 'user');
   assert.strictEqual(s.group, 'user');
   assert.deepStrictEqual(s.rows.map((r) => [r.user, r.msgs]), [['kim', 3], ['lee', 3]]);
@@ -169,6 +170,7 @@ test('summarize by tmux user: rows per server account with the logins it used, p
   // $4 each: the tie goes to more requests.
   assert.deepStrictEqual(lee.logins.map((l) => [l.login, l.personal]), [['other@example.com', false], ['max@example.com', false]]);
   near(lee.logins[1].part, 50);
+  near(lee.logins[1].share, 20);
   assert.deepStrictEqual(lee.logins[0].folders.map((f) => [f.folder, f.models.map((m) => m.model)]), [['.claude-2', ['claude-sonnet-5-5']]]);
   near(s.total.cost, byLogin.total.cost);
   assert.deepStrictEqual(s.series.keys, ['kim', 'lee']);
@@ -185,6 +187,7 @@ test('summarize by tmux user: rows per server account with the logins it used, p
   const split = t.summarize(t.merge({ version: 2, hours: {}, days: {} }, { version: 2, hours: {}, days: { '2026-11-06': { claude: { 'x@example.com': {
     kim: { '.claude': { 'mystery-model': [3, 1, 1, 1, 1, 1] } }, lee: { '.claude': { 'mystery-model': [1, 1, 1, 1, 1, 1] } } } } } } }), 'claude', 'today', NOW).rows[0];
   assert.deepStrictEqual(split.users.map((u) => [u.user, u.part]), [['kim', 75], ['lee', 25]]);
+  assert.deepStrictEqual(split.users.map((u) => u.share), [75, 25]);
 });
 
 test('personal logins from the own file join the shared ones; Codex rows go by tokens, without prices', () => {
@@ -202,7 +205,7 @@ test('personal logins from the own file join the shared ones; Codex rows go by t
   const cx = t.summarize(both, 'codex', 'today', NOW);
   assert.strictEqual(cx.metric, 'tokens');
   assert.deepStrictEqual(cx.rows.map((r) => [r.login, r.tokens, r.cost, r.unpriced, r.personal]), [['API key', 2000, 0, 1, true], ['me@chat.example', 1015, 0, 3, true]]);
-  near(cx.rows[0].share, (2000 / 3015) * 100);
+  assert.deepStrictEqual(cx.rows.map((r) => r.share), [100, 100]);
   assert.strictEqual(cx.rows[1].users[0].folders[0].models[0].priced, false);
   assert.deepStrictEqual(cx.series.keys, ['API key', 'me@chat.example']);
   assert.strictEqual(cx.series.values['me@chat.example'][29], 1015);

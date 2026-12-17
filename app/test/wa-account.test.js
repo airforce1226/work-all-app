@@ -174,6 +174,28 @@ test('create starts the agent setup in the new account, as that account and with
   assert.doesNotMatch(none.out, /setsid -f runuser/);
 });
 
+test('create puts the new account on the phone list (once, on a line of its own) and starts the shared logins now', () => {
+  const fs = require('fs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-account-phone-'));
+  try {
+    const list = path.join(dir, 'phone-users');
+    fs.writeFileSync(list, '# who may use the phone\nalpha\nbeta  # note');
+    const r = run(['create', 'newbie'], '', { WA_ACCOUNT_PHONE_USERS: list });
+    assert.strictEqual(r.code, 0, r.err);
+    assert.match(r.out, /^phone=allowed$/m);
+    assert.match(r.out, /^DRY: systemctl start --no-block wa-shared-login\.service$/m);
+    assert.strictEqual(fs.readFileSync(list, 'utf8'), '# who may use the phone\nalpha\nbeta  # note\nnewbie\n');
+    fs.writeFileSync(list, 'newbie # already\n');
+    const again = run(['create', 'newbie'], '', { WA_ACCOUNT_PHONE_USERS: list });
+    assert.strictEqual(again.code, 0, again.err);
+    assert.doesNotMatch(again.out, /phone=allowed/);
+    assert.strictEqual(fs.readFileSync(list, 'utf8'), 'newbie # already\n');
+    const missing = run(['create', 'newbie'], '', { WA_ACCOUNT_PHONE_USERS: path.join(dir, 'none') });
+    assert.strictEqual(missing.code, 0, missing.err);
+    assert.ok(!fs.existsSync(path.join(dir, 'none')), 'no list is made where the server keeps none');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 // The 24 h window: records in a test folder, a fake shadow file and clock.
 test('passwd resets to the default, expires and unlocks it, with a new window on disk', () => {
   const state = fs.mkdtempSync(path.join(tmp, 'state-'));
@@ -523,7 +545,7 @@ test('requests carry the confirmation code of the request\'s key, the same the a
   const row = JSON.parse(run(['requests'], '', reqEnv(dir)).out.trim().split('\n').find((l) => l.startsWith('{')));
   assert.match(row.code, /^[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}$/);
   const h = require('crypto').createHash('sha256').update(Buffer.from(PUB.split(' ')[1], 'base64')).digest('hex').slice(0, 12).toUpperCase();
-  assert.strictEqual(row.code, `${h.slice(0, 4)}-${h.slice(4, 8)}-${h.slice(8)}`, 'lib/gate.js confirmCode computes the same');
+  assert.strictEqual(row.code, `${h.slice(0, 4)}-${h.slice(4, 8)}-${h.slice(8)}`, 'the first 12 hex digits of the key\'s SHA-256');
 });
 
 test('create and approve set the password last, after every write in the home, and root writes nothing under it', () => {

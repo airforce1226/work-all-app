@@ -40,6 +40,19 @@ test('folders rejects unsafe server folders', () => {
   assert.throws(() => files.folders({ files: { inbox: '../etc' } }));
 });
 
+test('filesExist: files under the server home only, in the order asked, one ssh for all', async () => {
+  const home = path.join(root, 'home-exists');
+  fs.mkdirSync(path.join(home, 'screenshots'), { recursive: true });
+  process.env.WA_TEST_HOME = home;
+  fs.writeFileSync(path.join(home, 'screenshots', "it's (2).png"), 'x');
+  const outside = path.join(root, 'outside.png');
+  fs.writeFileSync(outside, 'x');
+  assert.deepStrictEqual(await files.filesExist(fakeSsh, profile, [
+    path.join(home, 'screenshots', "it's (2).png"), path.join(home, 'screenshots', 'gone.png'), path.join(home, 'screenshots'), outside,
+  ]), [true, false, false, false]);
+  assert.deepStrictEqual(await files.filesExist(fakeSsh, profile, []), []);
+});
+
 test('upload sends images and other files to their folders; outbox lists and downloads', async () => {
   const home = path.join(root, 'home');
   fs.mkdirSync(home);
@@ -259,4 +272,31 @@ test('opensDirectly is false for file types the OS would run, true for documents
     assert.strictEqual(files.opensDirectly(n), false, n);
   }
   for (const n of ['보고서.docx', 'a.pdf', 'a.md', 'a.xlsx', 'a.png', 'noext', 'exe', 'a.exe.txt', 'a.json']) assert.strictEqual(files.opensDirectly(n), true, n);
+});
+
+test('listedFile: the clicked name, or a listed file it starts with followed by a Korean particle or punctuation', () => {
+  const list = [
+    { name: '보고서-20261207.md', dir: false }, { name: 'a.md', dir: false }, { name: 'a.md.bak', dir: false },
+    { name: 'notes', dir: false }, { name: 'sub.md', dir: true },
+  ];
+  const got = (n) => (files.listedFile(list, n) || {}).name || null;
+  assert.strictEqual(got('a.md'), 'a.md');
+  assert.strictEqual(got('a.md.bak'), 'a.md.bak');
+  assert.strictEqual(got('보고서-20261207.md에'), '보고서-20261207.md');
+  assert.strictEqual(got('보고서-20261207.md를'), '보고서-20261207.md');
+  assert.strictEqual(got('a.md에서'), 'a.md');
+  assert.strictEqual(got('a.md,'), 'a.md');
+  assert.strictEqual(got('a.mdx'), null, 'a letter after it: another name');
+  assert.strictEqual(got('a.md2'), null);
+  assert.strictEqual(got('a.md.old'), null);
+  assert.strictEqual(got('a.m'), null, 'a name cut short is not guessed');
+  assert.strictEqual(got('notes에'), null, 'only names with an extension');
+  assert.strictEqual(got('a.md최종.md'), null, 'another file name, not a particle');
+  assert.strictEqual(got('sub.md에'), null, 'never a folder');
+  // review: a name cut short that a longer listed name starts with is not taken for the shorter file
+  const two = [{ name: '회의록.md', dir: false }, { name: '회의록.md최종본.docx', dir: false }];
+  assert.strictEqual(files.listedFile(two, '회의록.md최종본'), null);
+  assert.strictEqual(files.listedFile(two, '회의록.md').name, '회의록.md');
+  assert.strictEqual(files.listedFile(two, '회의록.md최종본.docx').name, '회의록.md최종본.docx');
+  assert.strictEqual(files.listedFile([{ name: 'a.md', dir: false }, { name: 'a.md최종', dir: true }], 'a.md에').name, 'a.md', 'a folder is not a longer name');
 });

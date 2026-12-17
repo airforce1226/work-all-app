@@ -36,16 +36,47 @@
 #                                 '@' on dropped, '.' and '-' -> '_'). No such account: made as approve makes it, with
 #                                 the PC's key and password '*' (key only), linked to the SSO subject in
 #                                 /var/lib/wa-account/sso/<name> (dir 0700, file 0600, root; {sub, uid}). An account
-#                                 linked to the same subject and uid, not protected: the key is added. Anything else
-#                                 is refused. Prints {"user", "name", "created"}. The sign-in must be fresh (auth_time
+#                                 linked to the same subject and uid, not protected: the key is added. Existing
+#                                 accounts need an exact legacyAccounts mapping in the root-owned SSO configuration.
+#                                 Mobile gets an expiring read-only SSH key. Prints {"user", "name", "created"}. The sign-in must be fresh (auth_time
 #                                 at most 10 minutes old). At most 3 tries a minute per address and 30 in all, failed
 #                                 ones included. One SSO subject links one account; an added key needs the link (same
-#                                 subject and uid) and the password still '*'. The code, verifier, tokens and secret
+#                                 subject and uid) and the password still '*' unless approved in legacyAccounts. The code, verifier, tokens and secret
 #                                 are never printed or logged.
+#   wa-account site-sso           (root itself only, never through sudo: the root helper of the HTTPS first login)
+#                                 the same stdin, exchange, checks, rate limits and accounts as gate-sso (the PC
+#                                 only, no mobile), but one JSON line on success: {"route":"local"} for someone
+#                                 outside group and department (no account, key or link; the try still counts);
+#                                 gate-sso's answer with "route":"server"; or {"route":"server","user","existing":true}
+#                                 where gate-sso refuses an existing account of that name (the password login),
+#                                 with no key added. Every other failure is an error (exit 1), never local.
+#                                 Each of these answers also carries "reportToken" (오류 신고, below) when the report
+#                                 key can be read; without it the login goes on and the log says so.
+# 오류 신고 (error reports from work-all PCs, through the site's root helper server/wa-site-sso):
+#   wa-account report-token       (root itself only) stdin {code, verifier, redirect, from}: the same exchange, checks
+#                                 and rate limit as site-sso, but no group test and nothing made, linked or added;
+#                                 prints {"reportToken", "username", "name"}.
+#                                 The token is v1.<payload>.<sig>: base64url {sub, username (preferred_username), name,
+#                                 iat, exp = 30 days} and its HMAC-SHA256 with /etc/work-all/report.key (root 0600).
+#                                 site-sso hands a fresh one out at every SSO login.
+#   wa-account report             (root itself only) stdin, one line each: the sender's address, the report token,
+#                                 then the PC's JSON body (at most 5 MB) {text, info, screenshot (base64 JPEG or
+#                                 PNG)?, log?}. The token is checked before the body is read (a bad one: {"error",
+#                                 "code":"token"}); then 5 reports an hour and 20 a day per person and 20 an hour per
+#                                 address; the log scrubbed of secrets again; the reports' folder kept under 2 GB and
+#                                 its filesystem above 10 GB free; and the report kept in
+#                                 /var/lib/work-all/reports/R-YYYYMMDD-xxxxxx/ (report.json, screenshot.jpg or .png,
+#                                 log.txt; dirs 0750, files 0640, root:wa-admin). Prints {"id"}; the log names id,
+#                                 person and size. The lock is taken only for the rate record and the writing (up to
+#                                 30 s of waiting in all).
+#   wa-account reports            the reports, newest first (one JSON line each, at most 200)
+#   wa-account report-ack <id>    marks one 확인함 (by, at)
+#   wa-account report-file <id> screenshot|log   that file in base64 on one line
+#   sweep also removes reports older than 90 days.
 # Requests live in /var/lib/wa-account/requests/<id>.json (dir 0700, files 0600, root). sudo decides who runs
 # this file (%wa-admin, and wa-gate for the gate commands only); SUDO_USER decides which commands: wa-gate gets
-# only gate-request, gate-status and gate-sso, and those are refused for everyone else. delete also drops the
-# account's SSO link.
+# only gate-request, gate-status and gate-sso, and those are refused for everyone else; site-sso is root's own
+# (SUDO_USER empty). delete also drops the account's SSO link.
 # The 24 h window: /var/lib/wa-account/pending/<name> (dir 0700, file 0600, root), "start=<epoch>" and, once
 # locked, "locked=<epoch>". passwd starts it again; an account without a file counts as changed.
 # Only accounts this script made (marker group wa-user) are re-passworded or deleted; every other one, and
@@ -73,17 +104,24 @@ STATE_DIR=/var/lib/wa-account/pending
 REQ_DIR=/var/lib/wa-account/requests
 SSO_CONFIG=/etc/work-all/sso.json
 SSO_DIR=/var/lib/wa-account/sso
+# 오류 신고: the key that signs report tokens (root 0600, install-site-sso.sh) and where reports are kept.
+REPORT_KEY=/etc/work-all/report.key
+REPORT_DIR=/var/lib/work-all/reports
 NOW=$(date +%s)
 FAKE=''
 FAKE_SHADOW=''
 SUDO_PROBE=''
 # Claude Code and Codex for a new account: work-all's agent setup, run as that account (never as root).
 AGENT_SETUP=/srv/work-all/agent/setup.sh
+# 휴대폰 설치 and phone connection (app/lib/phonegate.js, android-download.py): the accounts listed here, one a line.
+# Since 2026-12-14 every work account may use them, so a new account is added at once.
+PHONE_USERS=/srv/work-all/phone-users
 if [ -n "$DRY" ]; then
   BACKUP_DIR=${WA_ACCOUNT_BACKUP_DIR:-$BACKUP_DIR}
   HOME_ROOT=${WA_ACCOUNT_HOME_ROOT:-$HOME_ROOT}
   FAKE=${WA_ACCOUNT_DRY_USERS:-}
   AGENT_SETUP=${WA_ACCOUNT_AGENT_SETUP:-$AGENT_SETUP}
+  PHONE_USERS=${WA_ACCOUNT_PHONE_USERS:-}
   STATE_DIR=${WA_ACCOUNT_STATE_DIR:-}
   NOW=${WA_ACCOUNT_NOW:-$NOW}
   FAKE_SHADOW=${WA_ACCOUNT_DRY_SHADOW:-}
@@ -91,6 +129,8 @@ if [ -n "$DRY" ]; then
   REQ_DIR=${WA_ACCOUNT_REQ_DIR:-}
   SSO_CONFIG=${WA_ACCOUNT_SSO_CONFIG:-}
   SSO_DIR=${STATE_DIR:+$STATE_DIR/sso}
+  REPORT_KEY=${WA_ACCOUNT_REPORT_KEY:-}
+  REPORT_DIR=${WA_ACCOUNT_REPORT_DIR:-}
 fi
 LOCK_FILE=/var/lib/wa-account/.lock
 [ -z "$DRY" ] || LOCK_FILE=${STATE_DIR:+$STATE_DIR/.lock}
@@ -107,9 +147,11 @@ GATE_USER=wa-gate
 MAX_PENDING=30
 
 die() { echo "wa-account: $1" >&2; exit "${2:-1}"; }
-usage() { die "사용법: wa-account list | create <이름> | passwd <이름> | delete <이름> [force] | sweep | requests | approve <요청> [expire] | reject <요청>" 2; }
+usage() { die "사용법: wa-account list | create <이름> | passwd <이름> | delete <이름> [force] | sweep | requests | approve <요청> [expire] | reject <요청> | reports | report-ack <신고> | report-file <신고> screenshot|log" 2; }
 run() { if [ -n "$DRY" ]; then echo "DRY: $*"; else "$@"; fi; }
 
+[ -n "$DRY" ] || [ "$EUID" -eq 0 ] || [ "${1:-}" != site-sso ] || die "site-sso는 root가 직접 실행할 때만 씁니다"
+[ -n "$DRY" ] || [ "$EUID" -eq 0 ] || { [ "${1:-}" != report-token ] && [ "${1:-}" != report ]; } || die "${1}는 root가 직접 실행할 때만 씁니다"
 [ -n "$DRY" ] || [ "$EUID" -eq 0 ] || die "root로 실행해야 합니다 (sudo)"
 [ -z "$DRY" ] || [ "$EUID" -ne 0 ] || die "시험 모드(WA_ACCOUNT_DRY)는 root로 실행하지 않습니다"
 [[ "$NOW" =~ ^[0-9]{1,12}$ ]] || die "WA_ACCOUNT_NOW는 숫자(epoch)여야 합니다"
@@ -224,7 +266,7 @@ undo_new_account() {
   UNDO_USER=''
   run userdel -r "$u" || true
   run logger -t wa-account "$WHO $cmd: $u removed again, the $cmd did not finish" || true
-  if [ "$cmd" = gate-sso ]; then echo "wa-account: 계정 만들기를 마치지 못해 만든 계정 $u를 다시 지웠습니다. 잠시 뒤 다시 하세요" >&2
+  if [ "$cmd" = gate-sso ] || [ "$cmd" = site-sso ]; then echo "wa-account: 계정 만들기를 마치지 못해 만든 계정 $u를 다시 지웠습니다. 잠시 뒤 다시 하세요" >&2
   else echo "wa-account: 승인을 마치지 못해 만든 계정 $u를 다시 지웠습니다" >&2; fi
 }
 
@@ -243,6 +285,15 @@ sso_add_key() {   # sso_add_key <name> <home> <public key>
   printf '%s\n' "$3" | timeout 10 runuser -u "$1" -- sh -c "$ADD_KEY_SH" sh "$2" "$(printf '%s' "$3" | cut -d' ' -f2)" 3>&- 4>&- 9>&- || rc=$?
   [ "$rc" -ne 3 ] || die "$1 계정의 ~/.ssh/authorized_keys가 일반 파일이 아니라 키를 넣지 않았습니다. 관리자에게 알려 주세요"
   [ "$rc" -eq 0 ] || die "이 PC의 키를 $1 계정에 넣지 못했습니다. 관리자에게 알려 주세요"
+}
+sso_add_mobile_key() {   # sso_add_mobile_key <name> <home> <public key>
+  if [ -n "$DRY" ]; then
+    dry_fail mobile-key
+    echo "DRY: timeout 10 runuser -u $1 -- add restricted mobile key $3"
+    return 0
+  fi
+  printf '%s\n' "$3" | timeout 10 runuser -u "$1" -- /usr/local/sbin/wa-gate --add-mobile-key "$2" "$NOW" 3>&- 4>&- 9>&- \
+    || die "휴대폰의 키를 $1 계정에 넣지 못했습니다. 관리자에게 알려 주세요"
 }
 # The SSO links (gate-sso): delete drops the account's link before the account goes, so a later account of the
 # same name is never someone else's; create, approve and gate-request refuse a name whose old link is still there.
@@ -266,6 +317,34 @@ agent_setup() {   # agent_setup <name>
     WA_AGENT_NO_LOGIN=1 bash -c 'umask 022; mkdir -p "$HOME/.cache" && exec bash "$0" claude codex >"$HOME/.cache/agent-setup.log" 2>&1' \
     "$AGENT_SETUP" </dev/null >/dev/null 2>&1 3>&- 4>&- 9>&-
   echo "agent-setup=started"
+}
+
+# PHONE_USERS belongs to a person (/srv/work-all is the admin's): it is changed as its owner, never by root (a link
+# swapped in between a check and root's write would reach any file), within 10 s (a FIFO there would hang).
+PHONE_ADD_SH='f=$1 n=$2
+[ -f "$f" ] && [ ! -L "$f" ] || exit 0
+if sed "s/#.*//; s/[[:space:]]//g" "$f" | grep -qxF -- "$n"; then exit 0; fi
+if [ -s "$f" ] && [ -n "$(tail -c 1 "$f")" ]; then printf "\\n" >> "$f" || exit 1; fi
+printf "%s\\n" "$n" >> "$f" || exit 1
+echo phone=allowed'
+phone_allow() {   # phone_allow <name>
+  [ -n "$PHONE_USERS" ] && [ -f "$PHONE_USERS" ] && [ ! -L "$PHONE_USERS" ] || return 0
+  if [ -n "$DRY" ]; then timeout 10 sh -c "$PHONE_ADD_SH" sh "$PHONE_USERS" "$1"; return; fi
+  local owner
+  owner=$(stat -c %U -- "$PHONE_USERS") && [ -n "$owner" ] || return 1
+  timeout 10 runuser -u "$owner" -- sh -c "$PHONE_ADD_SH" sh "$PHONE_USERS" "$1" </dev/null
+}
+
+# A new account's extras, after it exists: its agents (agent_setup), its line in PHONE_USERS when the server keeps
+# that list (a regular file; nothing is created where there is none) and the shared AI logins now instead of at
+# wa-shared-login.timer's next run, up to two minutes later (a first Claude started meanwhile found no login).
+after_create() {   # after_create <name>
+  agent_setup "$1"
+  phone_allow "$1" || echo "phone=failed" >&2   # an extra: never the account's outcome
+  if [ -n "$DRY" ]; then echo "DRY: systemctl start --no-block wa-shared-login.service"
+  elif systemctl cat wa-shared-login.service >/dev/null 2>&1; then
+    systemctl start --no-block wa-shared-login.service >/dev/null 2>&1 || true
+  fi
 }
 
 # The initial password, changed at the next login (PAM asks for a new one), and a new 24 h window. It goes to
@@ -329,8 +408,8 @@ status_of() {
 #   reqpy list      <dir> <now>        the requests for 계정 관리, one JSON line each, oldest first
 #   reqpy get       <dir> <id> <key>   user | pwhash | pubkey of a pending request, checked again
 #   reqpy decide    <dir> <id> <approved|rejected> <by> <now>   stdin: the reason (rejected)
-# Decided requests older than 30 days are removed by store and list. The checks repeat those of server/wa-gate
-# and of work-all (lib/gate.js); this one is the authority. Every pattern must match the whole value
+# Decided requests older than 30 days are removed by store and list. The checks repeat those of server/wa-gate;
+# this one is the authority. Every pattern must match the whole value
 # (fullmatch: '$' would also match before a trailing newline), and only the checked values are stored.
 REQ_PY=$(cat <<'PY'
 import base64, hashlib, hmac, ipaddress, json, os, re, secrets, signal, ssl, stat, subprocess, sys, time
@@ -436,6 +515,7 @@ REDIRECT_RE = re.compile(r'http://127\.0\.0\.1:([0-9]{4,5})/callback')
 CLIENT_RE = re.compile(r'[A-Za-z0-9._~-]{1,255}')
 SECRET_RE = re.compile(r'[\x21-\x7e]{1,1024}')
 SUB_RE = re.compile(r'[\x21-\x7e]{1,255}')
+IDENTITY_RE = re.compile(r'[A-Za-z0-9._@+-]{1,255}')
 BEARER_RE = re.compile(r'[\x21-\x7e]{1,8192}')
 NOSSO = '이 서버에는 SSO 로그인이 설정되어 있지 않습니다. 관리자에게 알려 주세요'
 BADLOGIN = 'SSO 로그인 정보가 올바르지 않습니다. 다시 로그인하세요'
@@ -487,7 +567,27 @@ def sso_config(path):
     if grp is not None and not name_ok(grp): bad('group malformed')
     if dep is not None and not name_ok(dep): bad('department malformed')
     if grp is None and dep is None: bad('group or department missing')
-    return {'issuer': iss, 'clientId': cid, 'clientSecret': sec, 'group': grp, 'department': dep}
+    legacy = c.get('legacyAccounts', {})
+    if not isinstance(legacy, dict): bad('legacyAccounts malformed')
+    users, uids = set(), set()
+    for identity, mapping in legacy.items():
+        if (not full(IDENTITY_RE, identity) or not isinstance(mapping, dict)
+                or set(mapping) != {'user', 'uid', 'scope'}):
+            bad('legacyAccounts entry malformed')
+        user, uid, scope = (mapping.get(k) for k in ('user', 'uid', 'scope'))
+        if (not full(USER_RE, user) or user in RESERVED or type(uid) is not int or not 1000 <= uid < 60000
+                or scope not in ('mobile', 'both') or user in users or uid in uids):
+            bad('legacyAccounts entry invalid or duplicated')
+        users.add(user)
+        uids.add(uid)
+    # localTest: exact SSO logins (preferred_username) that site-sso sends to local even when in the team, so an
+    # administrator can try the start people outside the team see. gate-sso and the phone app ignore it.
+    local_test = c.get('localTest', [])
+    if (not isinstance(local_test, list) or len(local_test) > 20
+            or not all(isinstance(v, str) and full(IDENTITY_RE, v) for v in local_test)):
+        bad('localTest malformed')
+    return {'issuer': iss, 'clientId': cid, 'clientSecret': sec, 'group': grp, 'department': dep, 'legacyAccounts': legacy,
+            'localTest': local_test}
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *a, **k): return None
 # (status, the JSON answer or None); raises OSError when the server cannot be reached or the answer is too big.
@@ -555,10 +655,17 @@ def sub_free(d, user, sub):
         if n != user and full(USER_RE, n) and same_sub(read_link(d, n), sub) and not other: other = n
     if other: fail('이 SSO 계정은 이미 다른 서버 계정(' + other + ')과 연결돼 있습니다. 관리자에게 알려 주세요')
 def too_slow(_s, _f): raise OSError('timed out')
-# The person behind the code -> (user, sub, name). Every refusal: a short Korean message, the reason in the log.
-def sso_person(c, acode, verifier, redirect, src):
+def clean_name(name): return re.sub(r'[\x00-\x1f\x7f<>]+', ' ', name).strip()[:40] if isinstance(name, str) else ''
+# The person behind the code, with a legacy account approval if its IdP login matches exactly. With `route`
+# (site-sso), someone outside the group and department is no failure: None (they work on their own PC); every
+# other check fails as before, so an error is never taken for that answer.
+# ident (report-token): only who it is, (sub, userinfo), right after the userinfo check: no group, no account name.
+# PERSON keeps (sub, preferred_username, name) of the checked person for the report token of site-sso.
+PERSON = None
+def sso_person(c, acode, verifier, redirect, src, mobile, route=False, ident=False):
+    global PERSON
     who = ' from ' + (src or '?')
-    def refuse(msg, why): log('gate sso refused' + who + ': ' + why); fail(msg)
+    def refuse(msg, why): log(('report token' if ident else 'site sso' if route else 'gate sso') + ' refused' + who + ': ' + why); fail(msg)
     signal.signal(signal.SIGALRM, too_slow)
     signal.alarm(ALL_SECONDS)
     iss, cid = c['issuer'], c['clientId']
@@ -598,21 +705,287 @@ def sso_person(c, acode, verifier, redirect, src):
     finally:
         signal.alarm(0)
     if info.get('sub') != sub: refuse(BADLOGIN, 'userinfo sub differs from the id_token')
+    PERSON = (sub, info.get('preferred_username'), clean_name(info.get('name')))
+    if ident: return sub, info
+    if route and info.get('preferred_username') in c['localTest']:
+        return 'local test'
     groups = info.get('groups')
     in_group = c['group'] is not None and isinstance(groups, list) and c['group'] in [g for g in groups if isinstance(g, str)]
     dep = info.get('department')
     in_dep = c['department'] is not None and isinstance(dep, str) and dep.strip() == c['department']
     if not (in_group or in_dep):
+        if route:
+            # Not in the team only when the claim says so: a missing or malformed groups claim (its scope mapping
+            # dropped at the SSO server) would send every member to local. A missing department claim is
+            # ordinary (not everyone has one) and counts as not matching.
+            if c['group'] is not None and not isinstance(groups, list): refuse(MISCONF, 'groups claim missing or not a list')
+            return None
         refuse('이 SSO 계정은 work-all을 바로 시작할 수 있는 대상이 아닙니다. ' + REQUEST, 'not in the group or department')
     pu = info.get('preferred_username')
     # work-all's accountName (renderer/common.js): lowercase, from '@' on dropped, '.' and '-' -> '_'.
     # ASCII only, before lowercasing (some non-ASCII letters lowercase to ASCII ones).
-    user = pu.strip().split('@', 1)[0].lower().replace('.', '_').replace('-', '_') if isinstance(pu, str) and pu.isascii() else ''
+    approved = c['legacyAccounts'].get(pu) if isinstance(pu, str) else None
+    if approved and approved['scope'] == 'mobile' and not mobile:
+        refuse('이 서버 계정은 휴대폰에서만 SSO로 연결할 수 있습니다', 'legacy account is mobile only')
+    user = (approved['user'] if approved else
+            pu.strip().split('@', 1)[0].lower().replace('.', '_').replace('-', '_') if isinstance(pu, str) and pu.isascii() else '')
     if not full(USER_RE, user) or user in RESERVED:
         refuse('SSO 아이디로 서버 계정 이름(영문 소문자로 시작하는 소문자·숫자·_ 2~32자)을 만들 수 없습니다. ' + REQUEST, 'no usable account name')
-    name = info.get('name')
-    name = re.sub(r'[\x00-\x1f\x7f<>]+', ' ', name).strip()[:40] if isinstance(name, str) else ''
-    return user, sub, name or user
+    name = clean_name(info.get('name'))
+    return user, sub, name or user, str(approved['uid']) if approved else '', pu if approved else ''
+# --- 오류 신고 (error reports) ---------------------------------------------------------------------------------
+# The report token says who sends a report without an account on this server (general staff have none): issued at
+# the SSO login (site-sso) or on its own (report-token), it is v1.<payload>.<sig>, payload base64url of
+# {sub, username, name, iat, exp} and sig the HMAC-SHA256 of "v1.<payload>" with /etc/work-all/report.key (root
+# 0600, made by install-site-sso.sh). Only this root side reads the key; the download service only passes tokens on.
+REPORT_TOKEN_RE = re.compile(r'v1\.[A-Za-z0-9_-]{16,2048}\.[A-Za-z0-9_-]{43}')
+REPORT_ID_RE = re.compile(r'R-[0-9]{8}-[0-9a-f]{6}')
+REPORT_TOKEN_DAYS = 30
+REPORT_KEEP_DAYS = 90
+MAX_REPORT = 5 * 1024 * 1024        # the whole request, as the download service and the helper limit it
+MAX_SHOT = 4 * 1024 * 1024          # the screenshot, decoded
+MAX_LOG = 1024 * 1024
+MAX_TEXT = 4000
+MAX_INFO = 16384
+REPORT_RATE_SUB = 5                 # reports an hour per person
+REPORT_RATE_IP = 20                 # and per address
+REPORT_RATE_DAY = 20                # reports a day per person
+REPORT_MAX_TOTAL = 2 * 1024 ** 3    # all reports together
+REPORT_MIN_FREE = 10 * 1024 ** 3    # free space the reports' filesystem keeps after one more
+REPORT_LOCK_SECONDS = 30
+PNG = b'\x89PNG\r\n\x1a\n'
+JPEG = b'\xff\xd8\xff'
+SHOTS = ('screenshot.jpg', 'screenshot.png')
+NOTOKEN = '신고 권한을 확인하지 못했습니다. 다시 로그인한 뒤 보내세요'
+NOREPORTS = '이 서버에는 오류 신고가 아직 설정되지 않았습니다. 관리자에게 알려 주세요'
+def b64u(b): return base64.urlsafe_b64encode(b).rstrip(b'=').decode()
+def unb64u(s): return base64.urlsafe_b64decode(s + '=' * (-len(s) % 4))
+# The key, or None: a regular file (not a link) of root (the dry mode: of the caller), mode 0600, 32 bytes or more.
+def report_key(path):
+    if not path: return None
+    try: fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError: return None
+    try:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_size > 4096 or st.st_uid != (os.geteuid() if DRY else 0)
+                or stat.S_IMODE(st.st_mode) != 0o600): return None
+        raw = os.read(fd, 4097)
+    finally: os.close(fd)
+    key = raw.rstrip()
+    return key if len(key) >= 32 else None
+def report_sign(key, payload): return b64u(hmac.new(key, ('v1.' + payload).encode(), hashlib.sha256).digest())
+# A person's name as the token carries it: their SSO login (any one-line text up to 255) and display name.
+def token_username(v):
+    v = re.sub(r'[\x00-\x1f\x7f]+', '', v).strip()[:255] if isinstance(v, str) else ''
+    return v
+def report_issue(key, sub, username, name, now):
+    claims = {'sub': sub, 'username': token_username(username), 'name': clean_name(name), 'iat': now, 'exp': now + REPORT_TOKEN_DAYS * 86400}
+    payload = b64u(json.dumps(claims, ensure_ascii=False, separators=(',', ':')).encode())
+    return 'v1.' + payload + '.' + report_sign(key, payload)
+# The claims of a token this server signed that is still current, else None.
+def report_verify(key, token, now):
+    if key is None or not full(REPORT_TOKEN_RE, token): return None
+    _, payload, sig = token.split('.')
+    if not hmac.compare_digest(report_sign(key, payload).encode(), sig.encode()): return None
+    try: claims = json.loads(unb64u(payload).decode('utf-8'))
+    except Exception: return None
+    if not isinstance(claims, dict) or not full(SUB_RE, claims.get('sub')) or not isinstance(claims.get('username'), str): return None
+    if not number(claims.get('exp')) or not number(claims.get('iat')): return None
+    if claims['exp'] <= now or claims['iat'] > now + LEEWAY: return None
+    if claims['exp'] - claims['iat'] > REPORT_TOKEN_DAYS * 86400 + LEEWAY: return None   # longer than this server ever issues
+    return claims
+# The token for the person sso_person checked last, or '' (no key: the login goes on without one).
+def person_token(now):
+    key = report_key(os.environ.get('REPORT_KEY', ''))
+    if key is None or PERSON is None: return ''
+    return report_issue(key, PERSON[0], PERSON[1], PERSON[2], now)
+# Secrets out of a log before it is kept. The app (app/lib/report.js scrub) runs the very same rules before sending and
+# shows the result in 보낼 내용 보기; app/test/report-gate.test.js compares the two. Line by line (a private key
+# block is cut out whole), every pattern bounded and starting at a word boundary, so a 5 MB line built to make a
+# regex backtrack still takes linear time. ASCII-only case folding, as JavaScript's.
+# --- scrub begin (app/test/report-gate.test.js runs this part on its own)
+HIDDEN = '[가림]'
+_B = r'(?<![A-Za-z0-9_-])'
+def _named(m):
+    name, sep, value = m.group(1), m.group(2), m.group(3)
+    q = value[0] if value[:1] in ('"', "'") else ''
+    inner = value[1:-1] if q else value
+    # code, state and session also name ordinary things ("exit code: 255"): from 6 characters on only
+    if name.lower() in ('code', 'state', 'session') and len(inner) < 6: return m.group(0)
+    return name + sep + q + HIDDEN + q
+SCRUB_RULES = [
+    (re.compile(r'(?<=[A-Za-z0-9+.-])(://[^ \t\r\n\f\v/@:]{1,256}:)[^ \t\r\n\f\v/@]{1,256}(?=@)', re.A), lambda m: m.group(1) + HIDDEN),
+    (re.compile(r'(?<![A-Za-z0-9_.-])v1\.[A-Za-z0-9_-]{16,2048}\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])', re.A), lambda m: HIDDEN),
+    (re.compile(_B + r'eyJ[A-Za-z0-9_-]{1,4096}\.[A-Za-z0-9_-]{1,8192}\.[A-Za-z0-9_-]{0,1024}', re.A), lambda m: HIDDEN),
+    (re.compile(_B + r'(?:glpat-[A-Za-z0-9_-]{10,512}|gh[pousr]_[A-Za-z0-9]{20,512}|sk-[A-Za-z0-9_-]{20,512})', re.A), lambda m: HIDDEN),
+    (re.compile(_B + r'((?:set-)?cookie["' + "'" + r']?[ \t]{0,8}[:=][ \t]{0,8})[^\r\n]{1,65536}', re.A | re.I), lambda m: m.group(1) + HIDDEN),
+    (re.compile(_B + r'((?:proxy-)?authorization["' + "'" + r']?[ \t]{0,8}[:=][ \t]{0,8}["' + "'" + r']?)(?:(bearer|basic|token|negotiate|digest)[ \t]{1,8})?'
+                + r'[^ \t\r\n\f\v"' + "'" + r',;]{1,8192}', re.A | re.I), lambda m: m.group(1) + (m.group(2) + ' ' if m.group(2) else '') + HIDDEN),
+    (re.compile(_B + r'(bearer|basic)[ \t]{1,8}[A-Za-z0-9._~+/=-]{6,8192}', re.A | re.I), lambda m: m.group(1) + ' ' + HIDDEN),
+    # The name: a lookahead finds the secret word in it, then the whole name is taken at once (a lookahead and its
+    # backreference: no backtracking into it, in Python and JavaScript alike).
+    (re.compile(_B + r'(?=[A-Za-z0-9_-]{0,40}?(?:token|secret|passw(?:or)?d|pwd|api[_-]?key|private[_-]?key|credential|verifier|key)|(?:code|state|session)(?![A-Za-z0-9_-]))'
+                + r'(?=([A-Za-z0-9_-]{1,81}))\1(["' + "'" + r']?[ \t]{0,8}[:=][ \t]{0,8})("[^"\r\n]{0,8192}"|' + "'" + r"[^'\r\n]{0,8192}'" + r'|[^ \t\r\n\f\v"' + "'" + r'&,;}<>]{1,8192})',
+                re.A | re.I), _named),
+]
+_KEY_BEGIN = re.compile(r'-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----')
+_KEY_END = re.compile(r'-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----')
+def scrub(text):
+    out, in_key = [], False
+    for line in str(text).split('\n'):
+        if in_key:
+            if _KEY_END.search(line): in_key = False
+            continue
+        if _KEY_BEGIN.search(line):
+            out.append('[가림: 개인키]')
+            in_key = not _KEY_END.search(line)
+            continue
+        for rx, to in SCRUB_RULES: line = rx.sub(to, line)
+        out.append(line)
+    return '\n'.join(out)
+# --- scrub end
+def with_token(o):
+    t = os.environ.get('REPORT_TOKEN', '')
+    if full(REPORT_TOKEN_RE, t): o['reportToken'] = t
+    return o
+def report_fail_token(): sys.stdout.buffer.write(json.dumps({'error': NOTOKEN, 'code': 'token'}, ensure_ascii=False).encode() + b'\n'); sys.stdout.flush(); sys.exit(1)
+def no_ctrl(v, keep_lines=False):
+    if isinstance(v, str): return re.sub(r'[\x00-\x08\x0b-\x1f\x7f]' if keep_lines else r'[\x00-\x1f\x7f]', ' ' if not keep_lines else '', v)
+    if isinstance(v, list): return [no_ctrl(x) for x in v]
+    if isinstance(v, dict): return {str(no_ctrl(k)): no_ctrl(x) for k, x in v.items()}
+    return v
+# wa-account's lock (the shell's take_lock, the same file), taken here only around what needs it: up to `deadline`
+# (time.monotonic()) of waiting. No lock file (the dry mode without a state folder): nothing to take.
+class report_lock:
+    def __init__(self, deadline): self.deadline, self.fd = deadline, None
+    def __enter__(self):
+        path = os.environ.get('LOCK_FILE', '')
+        if not path: return self
+        import fcntl
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        self.fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        while True:
+            try: fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB); return self
+            except BlockingIOError: pass
+            if time.monotonic() >= self.deadline:
+                os.close(self.fd); self.fd = None
+                fail('다른 wa-account 작업이 끝나지 않았습니다. 잠시 뒤 다시 보내세요')
+            time.sleep(0.1)
+    def __exit__(self, *a):
+        if self.fd is not None: os.close(self.fd)   # closing it lets the lock go
+        self.fd = None
+# A size limit from the environment in the dry mode (the tests), else the given one.
+def report_limit(name, default):
+    v = os.environ.get(name, '') if DRY else ''
+    return int(v) if v.isdigit() else default
+# Room for `size` more bytes: the reports together under REPORT_MAX_TOTAL and the filesystem above REPORT_MIN_FREE.
+def report_room(d, size):
+    total = 0
+    try:
+        with os.scandir(d) as it:
+            for e in it:
+                if not e.is_dir(follow_symlinks=False): continue
+                try:
+                    with os.scandir(e.path) as files:
+                        total += sum(f.stat(follow_symlinks=False).st_size for f in files if f.is_file(follow_symlinks=False))
+                except OSError: pass
+    except FileNotFoundError: pass
+    if total + size > report_limit('WA_ACCOUNT_REPORT_MAX_TOTAL', REPORT_MAX_TOTAL):
+        log('report refused: the reports take ' + str(total) + ' bytes'); fail('신고를 더 둘 곳이 없습니다. 관리자에게 알려 주세요')
+    st = os.statvfs(d)
+    if st.f_bavail * st.f_frsize - size < report_limit('WA_ACCOUNT_REPORT_MIN_FREE', REPORT_MIN_FREE):
+        log('report refused: too little free space under ' + d); fail('서버 디스크가 부족해 신고를 받지 못했습니다. 관리자에게 알려 주세요')
+# Reports an hour per person and per address and a day per person (<dir>/.report-rate.json, under the lock); a file
+# that cannot be read starts afresh (the reports themselves are the record). A report AI Flow relays for a PC outside
+# the company (sub aiflow:..., only in a token signed with the report key) comes from AI Flow's address, shared by every
+# outside sender, so only the per-person limits apply to it (AI Flow limits each person too).
+RELAYED_SUB = 'aiflow:'
+def report_rate(d, sub, src, now):
+    p = os.path.join(d, '.report-rate.json')
+    try:
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try: seen = json.loads(os.read(fd, 1048577).decode('utf-8'))
+        finally: os.close(fd)
+        if not isinstance(seen, dict): seen = {}
+    except Exception: seen = {}
+    seen = {k: [t for t in v if number(t) and 0 <= now - t < (86400 if k.startswith('day:') else 3600)]
+            for k, v in seen.items() if isinstance(v, list)}
+    seen = {k: v for k, v in seen.items() if v}
+    if len(seen.get('day:' + sub, [])) >= REPORT_RATE_DAY: fail('오늘은 신고를 더 보낼 수 없습니다(하루 %d건까지). 내일 다시 보내세요' % REPORT_RATE_DAY)
+    keys = [('sub:' + sub, REPORT_RATE_SUB)] + ([('ip:' + src, REPORT_RATE_IP)] if src and not sub.startswith(RELAYED_SUB) else [])
+    if any(len(seen.get(k, [])) >= limit for k, limit in keys): fail('신고가 너무 잦습니다. 한 시간 뒤 다시 보내세요')
+    for k in [k for k, _ in keys] + ['day:' + sub]: seen[k] = seen.get(k, []) + [now]
+    write_json(d, '.report-rate.json', seen)
+# Owner group of what a report keeps: wa-admin reads it (the team's list in work-all); root:root without that group.
+def report_gid():
+    if DRY: return None
+    try:
+        import grp
+        return grp.getgrnam('wa-admin').gr_gid
+    except KeyError:
+        log('report: group wa-admin missing, reports kept root:root'); return 0
+def report_own(path, mode, gid):
+    os.chmod(path, mode)
+    if gid is not None: os.chown(path, 0, gid)
+def report_dir(d, gid):
+    if not os.path.isdir(d):
+        parent = os.path.dirname(d)
+        if not os.path.isdir(parent):
+            os.makedirs(parent, mode=0o755)
+            os.chmod(parent, 0o755)   # umask 077: wa-admin members must pass through it
+        os.mkdir(d, 0o750)
+        report_own(d, 0o750, gid)
+    st = os.lstat(d)
+    if not stat.S_ISDIR(st.st_mode) or (not DRY and st.st_uid != 0): log('report: ' + d + ' is not a directory of root'); fail(NOREPORTS)
+def put_file(path, data, gid):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640)
+    with os.fdopen(fd, 'wb') as fh: fh.write(data)
+    report_own(path, 0o640, gid)
+# One report directory: <id> for a known id, else None.
+def report_path(d, rid):
+    if not full(REPORT_ID_RE, rid): fail('신고 번호가 올바르지 않습니다: ' + str(rid)[:40])
+    p = os.path.join(d, rid)
+    try: st = os.lstat(p)
+    except FileNotFoundError: fail('신고를 찾을 수 없습니다(지워졌을 수 있습니다): ' + rid)
+    if not stat.S_ISDIR(st.st_mode): fail('신고를 찾을 수 없습니다: ' + rid)
+    return p
+def read_small(path, cap):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > cap: raise OSError('not a regular file of at most %d bytes' % cap)
+        chunks, left = [], st.st_size + 1
+        while left > 0:
+            b = os.read(fd, min(left, 1 << 20))
+            if not b: break
+            chunks.append(b); left -= len(b)
+        return b''.join(chunks), st
+    finally: os.close(fd)
+def report_json(p):
+    try:
+        raw, st = read_small(os.path.join(p, 'report.json'), 262144)
+        r = json.loads(raw.decode('utf-8'))
+        return (r, st) if isinstance(r, dict) else (None, None)
+    except Exception: return None, None
+def report_list(d):
+    try: names = os.listdir(d)
+    except FileNotFoundError: return []
+    rows = []
+    for n in names:
+        if not full(REPORT_ID_RE, n): continue
+        p = os.path.join(d, n)
+        if not stat.S_ISDIR(os.lstat(p).st_mode): continue
+        r, _ = report_json(p)
+        if r is not None and r.get('id') == n: rows.append(r)
+    return sorted(rows, key=lambda r: (r.get('at', 0) if number(r.get('at')) else 0, r['id']), reverse=True)
+# When a report was made: its "at", else the day in its id (UTC); None when neither reads.
+def report_age(d, n, now):
+    r, _ = report_json(os.path.join(d, n))
+    if r is not None and number(r.get('at')): return now - r['at']
+    try:
+        import calendar
+        return now - calendar.timegm(time.strptime(n[2:10], '%Y%m%d'))
+    except ValueError: return None
 cmd, d = sys.argv[1], sys.argv[2]
 if cmd == 'sso-config':
     sso_config(d)
@@ -622,6 +995,8 @@ elif cmd == 'sso-rate':
     except ValueError: src = ''
     sso_rate(d, src, int(sys.argv[3]))
 elif cmd == 'sso':
+    # sso <dir> <settings> [route]: route only from site-sso, never from the body the caller sends.
+    route = sys.argv[4:] == ['route']
     c = sso_config(sys.argv[3])
     b = body()
     acode, verifier, redirect, key, src = (b.get(k) for k in ('code', 'verifier', 'redirect', 'pubkey', 'from'))
@@ -631,13 +1006,30 @@ elif cmd == 'sso':
     if not k: fail('이 PC의 SSH 공개키 형식이 올바르지 않습니다')
     try: src = str(ipaddress.ip_address(src)) if isinstance(src, str) and src else ''
     except ValueError: src = ''
-    user, sub, name = sso_person(c, acode, verifier, redirect, src)
-    # One value a line for the shell (none holds a newline): user, sub, name, key, source address.
-    print('\n'.join([user, sub, name, k.group(1) + (' ' + k.group(2) if k.group(2) else ''), src]))
+    mobile = b.get('mobile', False)
+    if type(mobile) is not bool or (route and mobile): fail(BADLOGIN)
+    person = sso_person(c, acode, verifier, redirect, src, mobile, route)
+    # site-sso: the report token for this person (an empty line without the key), never on a command line.
+    rtoken = person_token(int(os.environ.get('NOW_EPOCH') or time.time())) if route else ''
+    if person is None or person == 'local test':
+        # Not a name: an account name never holds '='. The third line says the login is on the localTest list.
+        print('\n'.join(['route=local', src, 'test' if person else '', rtoken, 'end'])); sys.exit(0)
+    user, sub, name, approved_uid, identity = person
+    # One value a line for the shell (none holds a newline).
+    print('\n'.join([user, sub, name, k.group(1) + (' ' + k.group(2) if k.group(2) else ''),
+                     'mobile' if mobile else 'desktop', approved_uid, identity, src, rtoken, 'end']))
+elif cmd == 'sso-legacy-verify':
+    # A root change during the IdP exchange also applies to the current grant.
+    identity, user, uid, kind = sys.argv[3:7]
+    approval = sso_config(d)['legacyAccounts'].get(identity)
+    if not approval or approval['user'] != user or str(approval['uid']) != uid or (approval['scope'] == 'mobile' and kind != 'mobile'):
+        fail('SSO 연결 설정이 바뀌었습니다. 다시 로그인하세요')
 elif cmd == 'sso-link':
     # sso-link <dir> <user> <sub> <uid>: exit 0 when the account's link names this subject and uid.
     rec = read_link(d, sys.argv[3])
-    sys.exit(0 if same_sub(rec, sys.argv[4]) and str(rec.get('uid')) == sys.argv[5] else 1)
+    identity = sys.argv[6] if len(sys.argv) > 6 else ''
+    sys.exit(0 if same_sub(rec, sys.argv[4]) and str(rec.get('uid')) == sys.argv[5]
+             and rec.get('legacyIdentity', identity) == identity else 1)
 elif cmd == 'sso-sub-free':
     # sso-sub-free <dir> <user> <sub>
     sub_free(d, sys.argv[3], sys.argv[4])
@@ -646,10 +1038,167 @@ elif cmd == 'sso-link-set':
     user, sub, uid = sys.argv[3], sys.argv[4], sys.argv[5]
     if not full(USER_RE, user) or not full(SUB_RE, sub) or not re.fullmatch(r'[0-9]{0,10}', uid): fail('SSO 연결 기록을 쓰지 못했습니다')
     sub_free(d, user, sub)
-    write_json(d, user, {'sub': sub, 'uid': uid, 'linked': int(sys.argv[6])})
+    record = {'sub': sub, 'uid': uid, 'linked': int(sys.argv[6])}
+    if len(sys.argv) > 7:
+        if not full(IDENTITY_RE, sys.argv[7]): fail('SSO 연결 기록을 쓰지 못했습니다')
+        record['legacyIdentity'] = sys.argv[7]
+    write_json(d, user, record)
 elif cmd == 'sso-answer':
-    # sso-answer - <user> <name> <true|false>
-    out({'user': sys.argv[3], 'name': sys.argv[4], 'created': sys.argv[5] == 'true'})
+    # sso-answer - <user> <name> <true|false> [server]: site-sso adds route server. The report token (site-sso)
+    # comes in REPORT_TOKEN, here and below.
+    o = {'user': sys.argv[3], 'name': sys.argv[4], 'created': sys.argv[5] == 'true'}
+    if sys.argv[6:] == ['server']: o['route'] = 'server'
+    out(with_token(o))
+elif cmd == 'sso-existing':
+    # sso-existing - <user>: site-sso, an account of that name it may not add a key to (the password login).
+    out(with_token({'route': 'server', 'user': sys.argv[3], 'existing': True}))
+elif cmd == 'sso-local':
+    out(with_token({'route': 'local'}))
+elif cmd == 'report-token':
+    # report-token <dir> <settings>: the SSO check of site-sso without its group test or any account work.
+    c = sso_config(sys.argv[3])
+    b = body()
+    acode, verifier, redirect, src = (b.get(k) for k in ('code', 'verifier', 'redirect', 'from'))
+    m = REDIRECT_RE.fullmatch(redirect) if isinstance(redirect, str) else None
+    if not full(CODE_RE, acode) or not full(VERIFIER_RE, verifier) or not m or not 1024 <= int(m.group(1)) <= 65535: fail(BADLOGIN)
+    try: src = str(ipaddress.ip_address(src)) if isinstance(src, str) and src else ''
+    except ValueError: src = ''
+    key = report_key(os.environ.get('REPORT_KEY', ''))
+    if key is None: log('report token: no usable report key'); fail(NOREPORTS)
+    sub, info = sso_person(c, acode, verifier, redirect, src, False, ident=True)
+    username = token_username(info.get('preferred_username'))
+    if not username: log('report token refused from ' + (src or '?') + ': no preferred_username'); fail(BADLOGIN)
+    token = report_issue(key, sub, username, info.get('name'), int(os.environ.get('NOW_EPOCH') or time.time()))
+    log('report token for ' + username + (' (from ' + src + ')' if src else ''))
+    out({'reportToken': token, 'username': username, 'name': clean_name(info.get('name'))})
+elif cmd == 'report':
+    # report <dir> <reports dir> <now>: stdin the sender's address, the token and the body, one line each. The token's
+    # signature is checked before a byte of the body is read; the lock is taken only around the rate record and the
+    # writing, with one deadline for both.
+    now, rdir = int(sys.argv[4]), sys.argv[3]
+    deadline = time.monotonic() + report_limit('WA_ACCOUNT_REPORT_LOCK_SECONDS', REPORT_LOCK_SECONDS)
+    inp = sys.stdin.buffer
+    first, tok = inp.readline(66), inp.readline(2200)
+    if not first.endswith(b'\n') or not tok.endswith(b'\n'): fail('요청 내용을 읽지 못했습니다')
+    try: src = str(ipaddress.ip_address(first.decode('ascii').strip())) if first.strip() else ''
+    except (ValueError, UnicodeDecodeError): src = ''
+    key = report_key(os.environ.get('REPORT_KEY', ''))
+    if key is None: log('report: no usable report key'); fail(NOREPORTS)
+    claims = report_verify(key, tok[:-1].decode('ascii', 'replace'), now)
+    if claims is None: log('report refused' + (' from ' + src if src else '') + ': token not valid'); report_fail_token()
+    data = inp.read(MAX_REPORT + 1)
+    if len(data) > MAX_REPORT: fail('신고가 너무 큽니다(5MB까지). 스크린샷이나 로그를 빼고 보내세요')
+    try: b = json.loads(data.decode('utf-8'))
+    except Exception: fail('신고 내용을 읽지 못했습니다')
+    if not isinstance(b, dict): fail('신고 내용을 읽지 못했습니다')
+    text = no_ctrl(b.get('text'), True).strip() if isinstance(b.get('text'), str) else ''
+    if not 1 <= len(text) <= MAX_TEXT: fail('무슨 일이 있었는지 1~%d자로 적어 주세요' % MAX_TEXT)
+    info = b.get('info', {})
+    if info is None: info = {}
+    if not isinstance(info, dict) or len(json.dumps(info, ensure_ascii=False).encode()) > MAX_INFO: fail('기본 정보가 올바르지 않습니다')
+    info = no_ctrl(info)
+    files = {}
+    shot = b.get('screenshot')
+    if shot not in (None, ''):
+        if not isinstance(shot, str) or len(shot) > (MAX_SHOT * 4) // 3 + 8: fail('스크린샷이 너무 큽니다')
+        try: img = base64.b64decode(shot, validate=True)
+        except Exception: fail('스크린샷을 읽지 못했습니다')
+        if len(img) > MAX_SHOT: fail('스크린샷이 너무 큽니다')
+        if img.startswith(JPEG): files['screenshot.jpg'] = img
+        elif img.startswith(PNG): files['screenshot.png'] = img
+        else: fail('스크린샷이 JPEG나 PNG가 아닙니다')
+    lg = b.get('log')
+    if lg not in (None, '') and (not isinstance(lg, str) or len(lg.encode('utf-8', 'replace')) > MAX_LOG): fail('로그가 너무 큽니다(1MB까지)')
+    # Counted before the scrubbing: a sender over the limit costs no more than these checks.
+    with report_lock(deadline): report_rate(d, claims['sub'], src, now)
+    if lg not in (None, ''): files['log.txt'] = scrub(lg).encode('utf-8', 'replace')
+    gid = report_gid()
+    report_dir(rdir, gid)
+    day = time.strftime('%Y%m%d', time.gmtime(now))
+    stored = json.dumps([text, info], ensure_ascii=False).encode()
+    size = sum(len(v) for v in files.values()) + len(stored)
+    with report_lock(deadline):
+        report_room(rdir, size + 4096)
+        for _ in range(20):
+            rid = 'R-' + day + '-' + secrets.token_hex(3)
+            if not os.path.lexists(os.path.join(rdir, rid)): break
+        else: fail('신고 번호를 정하지 못했습니다. 잠시 뒤 다시 보내세요')
+        # Written in a hidden folder and renamed: the list never shows half a report.
+        tmp = os.path.join(rdir, '.tmp-' + rid)
+        os.mkdir(tmp, 0o750)
+        try:
+            report_own(tmp, 0o750, gid)
+            # size: what the report holds, the files and the text and info as stored.
+            rec = {'id': rid, 'at': now, 'sub': claims['sub'], 'username': claims['username'], 'name': clean_name(claims.get('name')),
+                   'from': src, 'text': text, 'info': info,
+                   'files': {('log' if k == 'log.txt' else 'screenshot'): len(v) for k, v in files.items()}, 'size': size}
+            for k, v in files.items(): put_file(os.path.join(tmp, k), v, gid)
+            put_file(os.path.join(tmp, 'report.json'), json.dumps(rec, ensure_ascii=False).encode() + b'\n', gid)
+            os.rename(tmp, os.path.join(rdir, rid))
+        except BaseException:
+            import shutil
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise
+    log('report ' + rid + ' from ' + (claims['username'] or '?') + ', ' + str(rec['size']) + ' bytes')
+    out({'id': rid})
+elif cmd == 'reports':
+    # reports <reports dir>: the team's list, newest first, at most 200 (never the token or the files' content).
+    for r in report_list(d)[:200]:
+        files = r.get('files') if isinstance(r.get('files'), dict) else {}
+        o = {k: r[k] for k in ('id', 'at', 'username', 'name', 'from', 'text', 'info', 'size') if k in r}
+        o['screenshot'] = 'screenshot' in files
+        o['log'] = 'log' in files
+        if isinstance(r.get('acked'), dict): o['acked'] = r['acked']
+        out(o)
+elif cmd == 'report-ack':
+    # report-ack <reports dir> <id> <by> <now>: 확인함, kept in report.json with its mode and owner.
+    p = report_path(d, sys.argv[3])
+    r, st = report_json(p)
+    if r is None: fail('신고 내용을 읽지 못했습니다: ' + sys.argv[3])
+    if not isinstance(r.get('acked'), dict):
+        r['acked'] = {'by': sys.argv[4], 'at': int(sys.argv[5])}
+        tmp = os.path.join(p, '.report.json.tmp')
+        try: os.unlink(tmp)
+        except FileNotFoundError: pass
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640)
+        with os.fdopen(fd, 'wb') as fh:
+            fh.write(json.dumps(r, ensure_ascii=False).encode() + b'\n')
+            os.fchmod(fh.fileno(), stat.S_IMODE(st.st_mode))
+            if not DRY: os.fchown(fh.fileno(), st.st_uid, st.st_gid)
+        os.replace(tmp, os.path.join(p, 'report.json'))
+        log(sys.argv[4] + ' report-ack ' + sys.argv[3])
+    print('acked ' + sys.argv[3])
+elif cmd == 'report-file':
+    # report-file <reports dir> <id> screenshot|log: the file in base64 on one line, for the PC over ssh (which tells
+    # a JPEG from a PNG by its first bytes).
+    names = {'screenshot': SHOTS, 'log': ('log.txt',)}.get(sys.argv[4] if len(sys.argv) > 4 else '')
+    if not names: fail('screenshot이나 log만 받을 수 있습니다')
+    p = report_path(d, sys.argv[3])
+    raw = None
+    for name in names:
+        try: raw, _ = read_small(os.path.join(p, name), MAX_SHOT + MAX_LOG); break
+        except FileNotFoundError: continue
+        except OSError: fail('파일을 읽지 못했습니다')
+    if raw is None: fail('이 신고에는 그 파일이 없습니다')
+    print(base64.b64encode(raw).decode())
+elif cmd == 'report-purge':
+    # report-purge <reports dir> <now>: reports older than REPORT_KEEP_DAYS go, and a half-written one of a day ago.
+    now = int(sys.argv[3])
+    import shutil
+    try: names = os.listdir(d)
+    except FileNotFoundError: names = []
+    for n in sorted(names):
+        p = os.path.join(d, n)
+        if n.startswith('.tmp-R-'):
+            try:
+                if now - os.lstat(p).st_mtime > 86400: shutil.rmtree(p)
+            except OSError: pass
+            continue
+        if not full(REPORT_ID_RE, n) or not stat.S_ISDIR(os.lstat(p).st_mode): continue
+        age = report_age(d, n, now)
+        if age is not None and age > REPORT_KEEP_DAYS * 86400:
+            shutil.rmtree(p)
+            log('report ' + n + ' purged')
 elif cmd == 'check':
     print(checked(body())['user'])
 elif cmd == 'store':
@@ -701,8 +1250,13 @@ PY
 )
 reqpy() {
   [ -n "$REQ_DIR" ] || die "요청 폴더가 없습니다 (시험 모드는 WA_ACCOUNT_REQ_DIR)"
-  RESERVED="$RESERVED" WA_REQ_DRY="$DRY" python3 -I -c "$REQ_PY" "$@"
+  pyrun "$@"
 }
+# The report token, when there is one, goes in REPORT_TOKEN (the environment, never a command line).
+pyrun() { RESERVED="$RESERVED" WA_REQ_DRY="$DRY" REPORT_KEY="$REPORT_KEY" LOCK_FILE="$LOCK_FILE" NOW_EPOCH="$NOW" python3 -I -c "$REQ_PY" "$@"; }
+# The reports' folder; a server without it (install-site-sso.sh not run yet) takes no reports.
+need_reports() { [ -n "$REPORT_DIR" ] || die "이 서버에는 오류 신고가 아직 설정되지 않았습니다. 관리자에게 알려 주세요"; }
+check_report_id() { [[ "$1" =~ ^R-[0-9]{8}-[0-9a-f]{6}$ ]] || die "신고 번호가 올바르지 않습니다: $1"; }
 check_id() { [[ "$1" =~ ^[0-9a-f]{16}$ ]] || die "요청 번호가 올바르지 않습니다: $1"; }
 # A gate command's stdin, at most 16 KB.
 gate_body() {
@@ -710,6 +1264,135 @@ gate_body() {
   b=$(head -c 16385)
   [ "${#b}" -le 16384 ] || die "요청이 너무 큽니다"
   printf '%s' "$b"
+}
+
+# gate-sso and site-sso: the SSO first login (see the top of this file). sso_login gate|site; site (the root
+# helper of the HTTPS first login) answers {"route":"local"} for someone outside the group and department and
+# {"route":"server","user","existing":true} where gate-sso refuses an account of that name, with no key added.
+sso_login() {
+  local route='' tag="$WHO sso" body='' info='' user='' sub='' pname='' pubkey='' kind='' approved_uid='' legacy_identity=''
+  local src='' home='' add_key='' uid='' bind_legacy='' next='' why='' created='' rtoken=''
+  if [ "$1" = site ]; then route=1; tag='site sso'; fi
+  [ -n "$SSO_DIR" ] || die "SSO 연결 기록 폴더가 없습니다 (시험 모드는 WA_ACCOUNT_STATE_DIR)"
+  body=$(gate_body)
+  reqpy sso-config "$SSO_CONFIG" </dev/null || exit 1
+  # Every try counts, the failed ones too (a guessed or replayed code), under the lock but never waited on
+  # long; the lock is let go again for the calls to the SSO server.
+  take_lock 5
+  printf '%s' "$body" | reqpy sso-rate "$REQ_DIR" "$NOW" || exit 1
+  exec 9>&-
+  info=$(printf '%s' "$body" | reqpy sso "$REQ_DIR" "$SSO_CONFIG" ${route:+route}) || exit 1
+  if [ -n "$route" ] && [ "${info%%$'\n'*}" = route=local ]; then
+    # Outside the group and department: nothing made, linked or added; the try was counted above.
+    src=$(sed -n 2p <<< "$info")
+    why=''; [ "$(sed -n 3p <<< "$info")" = test ] && why=' for localTest'
+    rtoken=$(sed -n 4p <<< "$info")
+    run logger -t wa-account "site sso: route local${why}${src:+ (from $src)}"
+    report_token_note
+    REPORT_TOKEN=$rtoken pyrun sso-local -
+    return 0
+  fi
+  { IFS= read -r user; IFS= read -r sub; IFS= read -r pname; IFS= read -r pubkey; IFS= read -r kind
+    IFS= read -r approved_uid; IFS= read -r legacy_identity; IFS= read -r src; IFS= read -r rtoken || true; } <<< "$info"
+  check_name "$user"
+  [[ "$pubkey" =~ ^ssh-ed25519\ AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}(\ [A-Za-z0-9@._+-]{1,64})?$ ]] || die "이 PC의 SSH 공개키 형식이 올바르지 않습니다"
+  take_lock
+  home=$HOME_ROOT/$user
+  add_key=sso_add_key
+  [[ "$kind" != mobile ]] || add_key=sso_add_mobile_key
+  if uid=$(uid_of "$user" 2>/dev/null) && [ -n "$uid" ]; then
+    bind_legacy=false
+    if [ -n "$approved_uid" ]; then
+      [ "$uid" = "$approved_uid" ] || die "서버 계정의 번호가 SSO 연결 설정과 다릅니다. 관리자에게 알려 주세요"
+      reqpy sso-legacy-verify "$SSO_CONFIG" "$legacy_identity" "$user" "$uid" "$kind" </dev/null
+      if [ "$kind" != mobile ] && is_protected "$user"; then
+        die "$user 계정은 보호된 계정이라 PC에서 SSO로 쓸 수 없습니다"
+      fi
+      if sso_link_left "$user"; then
+        reqpy sso-link "$SSO_DIR" "$user" "$sub" "$uid" "$legacy_identity" </dev/null \
+          || die "기존에 연결된 SSO 계정 정보가 다릅니다. 관리자에게 알려 주세요"
+      else
+        bind_legacy=true
+      fi
+    else
+      # A normal SSO link is valid only for the same subject, UID and the account this gate left key-only.
+      # The PC app has a password login for an account that already exists ("이미 작업 서버 계정이 있습니다");
+      # the phone app has none, so there the administrator has to link the account (legacyAccounts).
+      if [ "$kind" = mobile ]; then
+        next="휴대폰에서 쓰려면 관리자에게 이 계정의 SSO 연결 등록을 요청하세요"
+      else
+        next="첫 화면의 '이미 작업 서버 계정이 있습니다'로 로그인하세요"
+      fi
+      if ! reqpy sso-link "$SSO_DIR" "$user" "$sub" "$uid" </dev/null; then why='not linked to this SSO person'
+      elif [ "$(pw_field "$user")" != '*' ]; then why='a password is set, not key only'; fi
+      if [ -n "$why" ]; then
+        # site-sso: the PC goes to its password login instead; no key, no link.
+        [ -n "$route" ] || die "이미 같은 ID($user)의 서버 계정이 있습니다. $next"
+        ! is_protected "$user" || why="$why; protected"
+        run logger -t wa-account "$tag $user: existing account ($why), no key added${src:+ (from $src)}"
+        report_token_note
+        REPORT_TOKEN=$rtoken reqpy sso-existing - "$user"
+        return 0
+      fi
+      ! is_protected "$user" || die "$user 계정은 보호된 계정이라 SSO로 쓸 수 없습니다. $next"
+    fi
+    [ "$(home_of "$user")" = "$home" ] || die "$user 계정의 홈이 $home이 아니라 키를 넣지 않습니다. 관리자에게 알려 주세요"
+    if [ "$bind_legacy" = true ]; then
+      reqpy sso-link-set "$SSO_DIR" "$user" "$sub" "$uid" "$NOW" "$legacy_identity" </dev/null
+    fi
+    "$add_key" "$user" "$home" "$pubkey"
+    run logger -t wa-account "$tag $user: key added${src:+ (from $src)}"
+    created=false
+  else
+    [ -z "$approved_uid" ] || die "SSO 연결에 설정된 서버 계정이 없습니다. 관리자에게 알려 주세요"
+    if getent group "$user" >/dev/null || [ -e "$home" ] || [ -L "$home" ]; then
+      die "같은 ID($user)의 그룹이나 폴더가 이미 서버에 있어 계정을 만들 수 없습니다. 관리자에게 알려 주세요"
+    fi
+    ! sso_link_left "$user" || die "$STALE_LINK"
+    # One SSO person, one account: a subject already linked to another name gets no second one.
+    reqpy sso-sub-free "$SSO_DIR" "$user" "$sub" </dev/null || exit 1
+    # As approve makes it, but key only: password '*' (no password can match, key logins still work; useradd's
+    # '!' counts as locked for an sshd without PAM), no 24 h record.
+    run useradd -m -d "$home" -K HOME_MODE=0750 -s /bin/bash -G "$GROUPS_NEW" "$user"
+    UNDO_USER=$user   # removed again on exit until the link is written
+    if { [ -n "$DRY" ] && has_sudo_rule "$user"; } || { [ -z "$DRY" ] && is_protected "$user"; }; then
+      die "$user에 이미 sudo 규칙이나 관리 그룹이 걸려 있어 만든 계정을 지웠습니다. 관리자에게 알려 주세요"
+    fi
+    if [ "$kind" = mobile ]; then
+      home_setup "$user" "$home"
+      sso_add_mobile_key "$user" "$home" "$pubkey"
+    else
+      home_setup "$user" "$home" "$pubkey"
+    fi
+    dry_fail usermod
+    run usermod -p '*' "$user"
+    uid=$(uid_of "$user" 2>/dev/null) || uid=''
+    [ -n "$DRY" ] || [[ "$uid" =~ ^[0-9]+$ ]] || die "만든 계정의 번호를 확인하지 못했습니다"
+    reqpy sso-link-set "$SSO_DIR" "$user" "$sub" "$uid" "$NOW" </dev/null
+    UNDO_USER=''
+    run logger -t wa-account "$tag $user: created${src:+ (from $src)}"
+    after_create "$user"
+    created=true
+  fi
+  report_token_note
+  REPORT_TOKEN=$rtoken reqpy sso-answer - "$user" "$pname" "$created" ${route:+server}
+}
+# site-sso without a report key (install-site-sso.sh not run since 오류 신고): the login goes on, the log says so.
+report_token_note() {
+  [ -n "$route" ] && [ -z "$rtoken" ] || return 0
+  run logger -t wa-account "site sso: no usable report key, answered without a report token"
+}
+
+# report-token: a report token for whoever signs in, the same exchange and rate limit as site-sso, and nothing else
+# (no account, key, link or phone list). The root helper of the site runs it for 오류 신고 on a PC without a token.
+report_token() {
+  local body
+  body=$(gate_body)
+  reqpy sso-config "$SSO_CONFIG" </dev/null || exit 1
+  take_lock 5
+  printf '%s' "$body" | reqpy sso-rate "$REQ_DIR" "$NOW" || exit 1
+  exec 9>&-
+  printf '%s' "$body" | reqpy report-token "$REQ_DIR" "$SSO_CONFIG"
 }
 
 cmd=${1:-}
@@ -722,10 +1405,13 @@ name=${2:-}
 # wa-gate (the account-less gate) may run the gate commands and nothing else; nobody else may run those.
 case "$cmd" in
   gate-request|gate-status|gate-sso) [ "${SUDO_USER:-}" = "$GATE_USER" ] || die "gate 명령은 $GATE_USER 계정만 씁니다" ;;
+  # The site's root helper runs it as root itself; sudo (wa-gate, a wa-admin member) never does.
+  site-sso) [ -z "${SUDO_USER:-}" ] && { [ -n "$DRY" ] || [ "$EUID" -eq 0 ]; } || die "site-sso는 root가 직접 실행할 때만 씁니다" ;;
+  report-token|report) [ -z "${SUDO_USER:-}" ] && { [ -n "$DRY" ] || [ "$EUID" -eq 0 ]; } || die "$cmd는 root가 직접 실행할 때만 씁니다" ;;
   *) [ "${SUDO_USER:-}" != "$GATE_USER" ] || die "$GATE_USER 계정은 계정 요청만 할 수 있습니다" ;;
 esac
 case "$cmd" in
-  create|passwd|delete|sweep|approve|reject|gate-request|gate-sso)
+  create|passwd|delete|sweep|approve|reject|gate-request|gate-sso|site-sso|report-token|report|report-ack)
     trap '' PIPE HUP
     buf_out=$(mktemp) && buf_err=$(mktemp) || die "임시 파일을 만들지 못했습니다"
     exec 3>&1 4>&2 1>"$buf_out" 2>"$buf_err"
@@ -750,7 +1436,7 @@ case "$cmd" in
     home_setup "$name" "$HOME_ROOT/$name"
     initial_password "$name"   # last: the account can log in from here on
     run logger -t wa-account "$WHO create $name"
-    agent_setup "$name"
+    after_create "$name"
     echo "created $name" ;;
   passwd)
     [ $# -eq 2 ] || usage
@@ -798,8 +1484,10 @@ case "$cmd" in
     echo "backup=$file" ;;
   sweep)
     [ $# -eq 1 ] || usage
-    [ -n "$STATE_DIR" ] && [ -d "$STATE_DIR" ] || exit 0
     take_lock
+    # 오류 신고 older than 90 days go first; a failure there never stops the accounts' sweep.
+    if [ -n "$REPORT_DIR" ] && [ -d "$REPORT_DIR" ]; then pyrun report-purge "$REPORT_DIR" "$NOW" || echo "wa-account: 오래된 오류 신고를 지우지 못했습니다" >&2; fi
+    [ -n "$STATE_DIR" ] && [ -d "$STATE_DIR" ] || exit 0
     for f in "$STATE_DIR"/*; do
       [ -f "$f" ] || continue
       n=${f##*/}
@@ -838,58 +1526,34 @@ locked=$NOW"
     printf '%s' "$body" | reqpy status "$REQ_DIR" || exit 1 ;;
   gate-sso)
     [ $# -eq 1 ] || usage
-    [ -n "$SSO_DIR" ] || die "SSO 연결 기록 폴더가 없습니다 (시험 모드는 WA_ACCOUNT_STATE_DIR)"
-    body=$(gate_body)
-    reqpy sso-config "$SSO_CONFIG" </dev/null || exit 1
-    # Every try counts, the failed ones too (a guessed or replayed code), under the lock but never waited on
-    # long; the lock is let go again for the calls to the SSO server.
-    take_lock 5
-    printf '%s' "$body" | reqpy sso-rate "$REQ_DIR" "$NOW" || exit 1
-    exec 9>&-
-    info=$(printf '%s' "$body" | reqpy sso "$REQ_DIR" "$SSO_CONFIG") || exit 1
-    { IFS= read -r user; IFS= read -r sub; IFS= read -r pname; IFS= read -r pubkey; IFS= read -r src || true; } <<< "$info"
-    check_name "$user"
-    [[ "$pubkey" =~ ^ssh-ed25519\ AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}(\ [A-Za-z0-9@._+-]{1,64})?$ ]] || die "이 PC의 SSH 공개키 형식이 올바르지 않습니다"
+    sso_login gate ;;
+  site-sso)
+    [ $# -eq 1 ] || usage
+    sso_login site ;;
+  report-token)
+    [ $# -eq 1 ] || usage
+    report_token ;;
+  report)
+    # stdin: the sender's address, the token and the body (up to 5 MB), one line each, read by python itself, which
+    # takes the lock only for the rate record and the writing.
+    [ $# -eq 1 ] || usage
+    need_reports
+    reqpy report "$REQ_DIR" "$REPORT_DIR" "$NOW" ;;
+  reports)
+    [ $# -eq 1 ] || usage
+    need_reports
+    pyrun reports "$REPORT_DIR" ;;
+  report-ack)
+    [ $# -eq 2 ] || usage
+    need_reports
+    check_report_id "$name"
     take_lock
-    home=$HOME_ROOT/$user
-    if uid=$(uid_of "$user" 2>/dev/null) && [ -n "$uid" ]; then
-      # Only the account this SSO person made here before (the same subject, the same uid) takes a new key.
-      reqpy sso-link "$SSO_DIR" "$user" "$sub" "$uid" </dev/null \
-        || die "이미 같은 ID($user)의 서버 계정이 있습니다. 첫 화면의 '이미 작업 서버 계정이 있습니다'로 로그인하세요"
-      # ... and still key only, as gate-sso left it ('*'): a password set since (passwd, an approve) is not SSO's.
-      [ "$(pw_field "$user")" = '*' ] \
-        || die "이미 같은 ID($user)의 서버 계정이 있습니다. 첫 화면의 '이미 작업 서버 계정이 있습니다'로 로그인하세요"
-      ! is_protected "$user" || die "$user 계정은 보호된 계정이라 SSO로 쓸 수 없습니다. 첫 화면의 '이미 작업 서버 계정이 있습니다'로 로그인하세요"
-      [ "$(home_of "$user")" = "$home" ] || die "$user 계정의 홈이 $home이 아니라 키를 넣지 않습니다. 관리자에게 알려 주세요"
-      sso_add_key "$user" "$home" "$pubkey"
-      run logger -t wa-account "$WHO sso $user: key added${src:+ (from $src)}"
-      created=false
-    else
-      if getent group "$user" >/dev/null || [ -e "$home" ] || [ -L "$home" ]; then
-        die "같은 ID($user)의 그룹이나 폴더가 이미 서버에 있어 계정을 만들 수 없습니다. 관리자에게 알려 주세요"
-      fi
-      ! sso_link_left "$user" || die "$STALE_LINK"
-      # One SSO person, one account: a subject already linked to another name gets no second one.
-      reqpy sso-sub-free "$SSO_DIR" "$user" "$sub" </dev/null || exit 1
-      # As approve makes it, but key only: password '*' (no password can match, key logins still work; useradd's
-      # '!' counts as locked for an sshd without PAM), no 24 h record.
-      run useradd -m -d "$home" -K HOME_MODE=0750 -s /bin/bash -G "$GROUPS_NEW" "$user"
-      UNDO_USER=$user   # removed again on exit until the link is written
-      if { [ -n "$DRY" ] && has_sudo_rule "$user"; } || { [ -z "$DRY" ] && is_protected "$user"; }; then
-        die "$user에 이미 sudo 규칙이나 관리 그룹이 걸려 있어 만든 계정을 지웠습니다. 관리자에게 알려 주세요"
-      fi
-      home_setup "$user" "$home" "$pubkey"
-      dry_fail usermod
-      run usermod -p '*' "$user"
-      uid=$(uid_of "$user" 2>/dev/null) || uid=''
-      [ -n "$DRY" ] || [[ "$uid" =~ ^[0-9]+$ ]] || die "만든 계정의 번호를 확인하지 못했습니다"
-      reqpy sso-link-set "$SSO_DIR" "$user" "$sub" "$uid" "$NOW" </dev/null
-      UNDO_USER=''
-      run logger -t wa-account "$WHO sso $user: created${src:+ (from $src)}"
-      agent_setup "$user"
-      created=true
-    fi
-    reqpy sso-answer - "$user" "$pname" "$created" ;;
+    pyrun report-ack "$REPORT_DIR" "$name" "$WHO" "$NOW" ;;
+  report-file)
+    { [ $# -eq 3 ] && { [ "$3" = screenshot ] || [ "$3" = log ]; }; } || usage
+    need_reports
+    check_report_id "$name"
+    pyrun report-file "$REPORT_DIR" "$name" "$3" ;;
   requests)
     [ $# -eq 1 ] || usage
     reqpy list "$REQ_DIR" "$NOW" ;;
@@ -926,7 +1590,7 @@ locked=$NOW"
     reqpy decide "$REQ_DIR" "$name" approved "$WHO" "$NOW" </dev/null
     UNDO_USER=''
     run logger -t wa-account "$WHO approve $name: created $user${3:+ (password expired)}"
-    agent_setup "$user"
+    after_create "$user"
     echo "approved $user" ;;
   reject)
     [ $# -eq 2 ] || usage

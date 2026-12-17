@@ -102,7 +102,7 @@ function memGuardRenderPage() {
     const swapHigh = v.alerts.some((a) => a.kind === 'swap');
     metrics.append(
       metric('사용 가능 메모리', `${memGuardGb(m.availKb)} GB`, `전체 ${memGuardGb(m.totalKb)} GB · 기준 ${s.memAvailGb} GB 미만이면 위험`, low ? 'error' : 'ok'),
-      metric('스왑 사용', m.swapTotalKb ? `${m.swapPct}%` : '스왑 없음', m.swapTotalKb ? `${memGuardGb(m.swapUsedKb)} / ${memGuardGb(m.swapTotalKb)} GB · 기준 ${s.swapPct}% 초과면 위험` : '',
+      metric('스왑 사용', m.swapTotalKb ? `${m.swapPct}%` : '스왑 없음', m.swapTotalKb ? `${memGuardGb(m.swapUsedKb)} / ${memGuardGb(m.swapTotalKb)} GB · ${s.swapPct}% 초과이면서 사용 가능 메모리가 ${s.memAvailGb * 2} GB 미만이면 위험` : '',
         swapHigh ? 'error' : 'ok'),
       metric('상태', MEM_LEVEL_TEXT[v.level], v.alerts.length ? `경고 ${v.alerts.length}건` : '경고 없음', { ok: 'ok', warn: 'wait', kill: 'error' }[v.level]),
     );
@@ -143,8 +143,8 @@ function memGuardRenderPage() {
     const wrap = el('div', 'mg-wrap'); // the table scrolls on its own in a narrow panel, not the page
     wrap.appendChild(t);
     parts.push(v.procs.length ? wrap : el('div', 'muted', '읽은 프로세스가 없습니다.'));
-    parts.push(el('p', 'muted mg-note', `기준: 사용 가능 메모리 ${s.memAvailGb} GB 미만, 스왑 ${s.swapPct}% 초과, 작업 프로세스 하나가 ${s.rssKillGb} GB 초과면 위험(바로 종료 대상), `
-      + `${s.rssWarnGb}~${s.rssKillGb} GB에서 계속 늘어나면 주의입니다. 기준을 넘을 때 한 번 알림을 띄웁니다. 설정 > 서버 메모리 가드에서 바꿉니다.\n`
+    parts.push(el('p', 'muted mg-note', `기준: 사용 가능 메모리 ${s.memAvailGb} GB 미만, 메모리가 ${s.memAvailGb * 2} GB 미만인데 스왑 ${s.swapPct}% 초과, 작업 프로세스 하나가 ${s.rssKillGb} GB 초과면 위험(바로 종료 대상), `
+      + `${s.rssWarnGb}~${s.rssKillGb} GB에서 계속 늘어나면 주의입니다. 메모리가 넉넉하면 스왑이 차 있어도 위험이 아닙니다(오래 안 쓴 내용이 옮겨져 있을 뿐입니다). 기준을 넘을 때 한 번 알림을 띄웁니다. 설정 > 서버 메모리 가드에서 바꿉니다.\n`
       + '자동으로 종료하지 않습니다. 종료는 이 계정의 작업 프로세스(pytest, python, node·vitest, npm run, 개발 서버)에만 있고, Claude·Codex·tmux·sshd·btop과 다른 계정의 프로세스는 목록에 없거나 끌 수 없습니다.'));
   }
   body.replaceChildren(...parts);
@@ -172,7 +172,7 @@ function memGuardSettingsCard(cur) {
   const form = el('form', 'grid');
   form.addEventListener('submit', (e) => e.preventDefault());
   form.append(field('남은 메모리 (GB 미만 위험)', 'memAvailGb', s.memAvailGb, '기본 6', 'number'),
-    field('스왑 (% 초과 위험)', 'memSwapPct', s.swapPct, '기본 80', 'number'),
+    field('스왑 (% 초과 + 메모리 부족 시 위험)', 'memSwapPct', s.swapPct, '기본 80', 'number'),
     field('내 작업 하나 (GB 초과 위험)', 'memRssKillGb', s.rssKillGb, '기본 16', 'number'),
     field('늘어나는 내 작업 (GB 이상 주의)', 'memRssWarnGb', s.rssWarnGb, '기본 8', 'number'));
   form.classList.add('grid-2');

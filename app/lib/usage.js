@@ -15,6 +15,7 @@
 // The logins (authScript) spawn claude/codex, so they are read less often than the files.
 'use strict';
 const remote = require('./remote');
+const { CONFIG_PY: AI_FLOW_CONFIG } = require('./ai-flow');
 
 // The hook installer as published (tools/publish.sh): the first one that knows the defaults-only mode
 // (HOOK_MODE in its text) is used; an older one is only reported (hookOld) and never run for a repair.
@@ -38,7 +39,7 @@ const ALL_KEYS = [...REPAIR_KEYS, 'rules', 'share'];
 // In a subshell: the control channel is one long-lived sh, which an exit here would end.
 const SCRIPT = `(command -v python3 >/dev/null 2>&1 || exit 0
 python3 - <<'WA_PY'
-import glob, json, os, time
+import glob, json, os, re, time
 home = os.path.expanduser('~')
 out = {}
 caches = glob.glob(home + '/project/*/.omc/state/hud-stdin-cache.json') + glob.glob(home + '/.omc/state/hud-stdin-cache.json')
@@ -182,6 +183,7 @@ out['codexMissing'] = cmiss
 # logins this app reads (claude auth, codex login) and Codex's app-server daemon are not sessions.
 # The env value names a folder of home by its real path: a symlinked ~/.claude-2 counts, a folder of the
 # same name elsewhere does not.
+${AI_FLOW_CONFIG}
 real_home = None
 def folder_of(val):
     global real_home
@@ -230,7 +232,8 @@ for p in os.listdir('/proc'):
                 val = e[len(var):].decode('utf-8', 'replace')
     except Exception:
         pass
-    found[int(p)] = (kind, ppid, folder_of(val) if val else '.' + kind)
+    name = None if is_ai_flow_config(val, kind, home) else folder_of(val) if val else '.' + kind
+    found[int(p)] = (kind, ppid, name)
 running = {'claude': {}, 'codex': {}}
 oldest = {'claude': {}, 'codex': {}}  # start time (epoch s) of the oldest running agent per folder
 try:
@@ -257,10 +260,39 @@ WA_PY
 `;
 
 const AUTH_TIMEOUT_S = 15;
+// The e-mail of a Codex login: the email claim (or the OpenAI profile claim's) of tokens.id_token in auth.json, else
+// of the access token (a shared login's copy, wa-shared-login), as {"email": ...}; nothing when the file, the token or the claim is not there. Single-quoted for the shell.
+const CODEX_EMAIL_PY = `'
+import base64, json, sys
+def claims(t):
+    t = t.split(".")[1]
+    return json.loads(base64.urlsafe_b64decode(t + "=" * (-len(t) % 4)))
+try:
+    k = json.load(open(sys.argv[1]))["tokens"]
+    for name in ("id_token", "access_token"):
+        try:
+            c = claims(k[name])
+        except Exception:
+            continue
+        p = c.get("https://api.openai.com/profile")
+        e = c.get("email") or (p.get("email") if isinstance(p, dict) else None)
+        if isinstance(e, str):
+            print(json.dumps({"email": e}))
+            break
+except Exception:
+    pass
+'`;
+const EMAIL_RE = /^[a-z0-9._%+-]{1,64}@[a-z0-9-]{1,63}(\.[a-z0-9-]{1,63})+$/;
+// A login's e-mail as shown on its card: lower case, of e-mail shape and length only; '' otherwise.
+const emailOf = (x) => {
+  const e = typeof x === 'string' ? x.trim().toLowerCase() : '';
+  return e.length <= 254 && EMAIL_RE.test(e) ? e : '';
+};
 
 // The login of each { kind, dir } (config folder names): one line WA_AUTH<TAB>kind<TAB>dir<TAB>code<TAB>json.
 // code: the exit code, 'missing' (no such tool) or 'nodir' (no such folder: not made by a login here, and
-// claude would make it). Claude: claude auth status --json; Codex: the exit code of codex login status. Each
+// claude would make it). Claude: claude auth status --json; Codex: the exit code of codex login status and
+// {"email"} from the ID token's claims in the folder's auth.json (read in place: no token leaves the server). Each
 // bounded by timeout. WA_AUTH_AT: the server's clock at the start, the time the OMC cache is compared with.
 // A subshell: its PATH stays out of the shell it runs in.
 function authScript(items) {
@@ -271,7 +303,8 @@ function authScript(items) {
     const tag = `'WA_AUTH\\t${kind}\\t${folder}\\t`;
     const run = kind === 'claude'
       ? `j=$(${env}timeout ${AUTH_TIMEOUT_S} claude auth status --json 2>/dev/null); c=$?; printf ${tag}%s\\t%s\\n' "$c" "$(printf %s "$j" | tr -d '\\n')"`
-      : `${env}timeout ${AUTH_TIMEOUT_S} codex login status >/dev/null 2>&1; printf ${tag}%s\\t\\n' "$?"`;
+      : `${env}timeout ${AUTH_TIMEOUT_S} codex login status >/dev/null 2>&1; c=$?; ` +
+        `j=$(timeout 5 python3 -c ${CODEX_EMAIL_PY} "$HOME/${folder}/auth.json" 2>/dev/null); printf ${tag}%s\\t%s\\n' "$c" "$j"`;
     s += `if ! command -v ${kind} >/dev/null 2>&1; then printf ${tag}missing\\t\\n'\n` +
       `elif [ ! -d "$HOME/${folder}" ]; then printf ${tag}nodir\\t\\n'\n` +
       `else ${run}; fi\n`;
@@ -279,10 +312,11 @@ function authScript(items) {
   return s + ')\n';
 }
 
-// -> { 'kind\tdir': { state, expiresAt, plan, checkedAt } }. state: 'ok', 'login' (not logged in, the login
+// -> { 'kind\tdir': { state, expiresAt, plan, checkedAt, email } }. state: 'ok', 'login' (not logged in, the login
 // expired), 'missing' (the tool is not installed) or 'unknown' (timed out, unreadable, a codex without
-// login status). checkedAt: the server's time of the read (WA_AUTH_AT), `now` without it. Only these fields
-// are kept: the account's e-mail and organization stay out.
+// login status). checkedAt: the server's time of the read (WA_AUTH_AT), `now` without it. email: the folder's
+// logged-in account (lower case) while its login is good, shown on its card so two cards on one account show it
+// (a /login in a Claude session moves its whole folder); null otherwise. Only these fields are kept: the organization stays out.
 function parseAuth(out, now = Date.now()) {
   const res = {};
   const at = /^WA_AUTH_AT=(\d+)\r?$/m.exec(String(out));
@@ -290,18 +324,20 @@ function parseAuth(out, now = Date.now()) {
   for (const line of String(out).split('\n')) {
     const f = line.replace(/\r$/, '').split('\t');
     if (f[0] !== 'WA_AUTH' || f.length < 5 || !Object.hasOwn(remote.DEFAULT_DIRS, f[1]) || !remote.isConfigDir(f[2])) continue;
-    const st = { state: 'unknown', expiresAt: null, plan: null, checkedAt: now };
+    const st = { state: 'unknown', expiresAt: null, plan: null, checkedAt: now, email: null };
     if (f[3] === 'missing') st.state = 'missing';
     else if (f[3] === 'nodir') st.state = 'login';
-    else if (f[1] === 'codex') st.state = f[3] === '0' ? 'ok' : f[3] === '1' ? 'login' : 'unknown'; // 1: "Not logged in"
     else {
       let j = null;
       try { j = JSON.parse(f.slice(4).join('\t')); } catch { j = null; }
-      if (j && typeof j.loggedIn === 'boolean') {
+      if (f[1] === 'codex') st.state = f[3] === '0' ? 'ok' : f[3] === '1' ? 'login' : 'unknown'; // 1: "Not logged in"
+      else if (j && typeof j.loggedIn === 'boolean') {
         st.expiresAt = j.loginExpiresAt ? epochMs(j.loginExpiresAt) : null;
         st.plan = typeof j.subscriptionType === 'string' ? j.subscriptionType : null;
         st.state = j.loggedIn && !(st.expiresAt && st.expiresAt <= now) ? 'ok' : 'login';
       }
+      const email = st.state === 'ok' && j ? emailOf(j.email) : '';
+      if (email) st.email = email;
     }
     res[`${f[1]}\t${f[2]}`] = st;
   }

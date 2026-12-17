@@ -51,4 +51,20 @@ for ev in ("SessionStart", "Stop"):
     assert n == 1, ev + " share hook not exactly once"
 assert "toast-log.py" in json.dumps(d["hooks"]["Stop"]), "toast hook lost"
 PY
+
+[ ! -e "$H/.claude/wa-codex-fallback" ]
+bash "$repo/server/install-notify-hook.sh" --codex-fallback .codex-2 >/dev/null
+bash "$repo/server/install-notify-hook.sh" --codex-fallback .codex-2 >/dev/null
+python3 - "$H" <<'PY'
+import json, pathlib, sys
+home = pathlib.Path(sys.argv[1])
+assert (home / ".claude" / "wa-codex-fallback").read_text().strip() == ".codex-2"
+for name in (".claude", ".claude-2", ".claude-3"):
+    groups = json.loads((home / name / "settings.json").read_text())["hooks"]["StopFailure"]
+    assert len(groups) == 1 and groups[0]["matcher"] == "rate_limit"
+    assert groups[0]["hooks"][0]["async"] is True
+PY
+bash "$repo/server/install-notify-hook.sh" --no-codex-fallback >/dev/null
+[ ! -e "$H/.claude/wa-codex-fallback" ]
+python3 -B "$repo/tests/server/test_codex_fallback.py"
 echo "ok"

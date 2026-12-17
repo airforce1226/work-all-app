@@ -100,9 +100,11 @@ function runp(cmd, args, input, env) {
 }
 
 const body = (over = {}) => ({ code: CODE, verifier: VERIFIER, redirect: REDIRECT, pubkey: PUB, ...over });
-// wa-account gate-sso itself (the DRY: lines show what a real run would do).
-const account = (f, over = {}, env = {}) => runp('bash', [path.join(server, 'wa-account'), 'gate-sso'],
+// wa-account gate-sso itself (the DRY: lines show what a real run would do); site-sso the same way.
+const account = (f, over = {}, env = {}, cmd = 'gate-sso') => runp('bash', [path.join(server, 'wa-account'), cmd],
   JSON.stringify({ ...body(over), from: '192.0.2.60' }), { ...f.env, ...env });
+// site-sso as the root helper runs it: straight, not through sudo (the dry mode: SUDO_USER empty).
+const site = (f, over = {}, env = {}) => account(f, over, { SUDO_USER: '', ...env }, 'site-sso');
 // The whole way in, as the PC sees it: wa-gate's verb and its one JSON line.
 async function gate(f, b = body(), env = {}, verb = 'sso') {
   const r = await runp('python3', [path.join(server, 'wa-gate')], typeof b === 'string' ? b : JSON.stringify(b),
@@ -319,6 +321,66 @@ test('a failure after useradd removes the new account again and leaves no link',
   assert.ok(!fs.existsSync(path.join(f.links, 'hong_gil_dong')));
 });
 
+test('an exact mobile approval binds the SSO identity to the existing account and grants a restricted key', async () => {
+  reset();
+  const identity = scene.userinfo.preferred_username;
+  const baseConfig = { issuer: ISS, clientId: CLIENT, clientSecret: SECRET, group: GROUP };
+  const config = { ...baseConfig, legacyAccounts: { [identity]: { user: 'hong_gil_dong', uid: 1650, scope: 'mobile' } } };
+  const f = folder({ config });
+  const env = { WA_ACCOUNT_DRY_USERS: `hong_gil_dong:1650:hong_gil_dong,sudo:${f.homes}/hong_gil_dong`,
+    WA_ACCOUNT_DRY_PWFIELD: 'hong_gil_dong:$6$salt$hash' };
+  const mobile = await gate(f, body(), env, 'sso-mobile');
+  assert.strictEqual(mobile.code, 0, mobile.raw);
+  assert.deepStrictEqual(mobile.out, { user: 'hong_gil_dong', name: '홍길동', created: false });
+  const record = JSON.parse(fs.readFileSync(path.join(f.links, 'hong_gil_dong'), 'utf8'));
+  assert.deepStrictEqual(record, { sub: SUB, uid: '1650', linked: 1800000000, legacyIdentity: identity });
+
+  const direct = await account(f, { mobile: true }, env);
+  assert.match(direct.out, /runuser -u hong_gil_dong -- add restricted mobile key/);
+  assert.doesNotMatch(direct.out, /useradd|usermod|chpasswd|add authorized_keys/);
+  const desktop = await gate(f, body({ mobile: true }), env, 'sso');
+  assert.match(desktop.out.error, /휴대폰에서만 SSO/);
+
+  fs.writeFileSync(f.conf, JSON.stringify(baseConfig));
+  const normalEnv = { ...env, WA_ACCOUNT_DRY_PWFIELD: 'hong_gil_dong:*',
+    WA_ACCOUNT_DRY_USERS: `hong_gil_dong:1650:hong_gil_dong,wa-user:${f.homes}/hong_gil_dong`,
+    WA_ACCOUNT_NOW: '1800000061' };
+  assert.match((await gate(f, body(), normalEnv)).out.error, /이미 같은 ID/);
+  const phone = (await gate(f, body(), normalEnv, 'sso-mobile')).out.error;
+  assert.strictEqual(phone, '이미 같은 ID(hong_gil_dong)의 서버 계정이 있습니다. 휴대폰에서 쓰려면 관리자에게 이 계정의 SSO 연결 등록을 요청하세요');
+  noSecrets(direct.out + direct.err + mobile.raw);
+});
+
+test('legacy SSO rejects normalized lookalikes, a different subject, a changed UID and protected desktop access', async () => {
+  reset();
+  const identity = scene.userinfo.preferred_username;
+  const config = { issuer: ISS, clientId: CLIENT, clientSecret: SECRET, group: GROUP,
+    legacyAccounts: { [identity]: { user: 'hong_gil_dong', uid: 1650, scope: 'both' } } };
+  const f = folder({ config });
+  const protectedUser = `hong_gil_dong:1650:hong_gil_dong,sudo:${f.homes}/hong_gil_dong`;
+  assert.match((await gate(f, body(), { WA_ACCOUNT_DRY_USERS: protectedUser })).out.error, /보호된 계정이라 PC에서/);
+  assert.match((await gate(f, body(), { WA_ACCOUNT_DRY_USERS: protectedUser.replace(':1650:', ':1651:') }, 'sso-mobile')).out.error, /번호가 SSO 연결 설정과 다릅니다/);
+  scene.userinfo.preferred_username = 'hong.gil-dong@aps.example';
+  assert.match((await gate(f, body(), { WA_ACCOUNT_DRY_USERS: protectedUser }, 'sso-mobile')).out.error, /이미 같은 ID/);
+  scene.userinfo.preferred_username = identity;
+  fs.mkdirSync(f.links, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(f.links, 'hong_gil_dong'), JSON.stringify({ sub: 'other', uid: '1650', legacyIdentity: identity }), { mode: 0o600 });
+  assert.match((await gate(f, body(), { WA_ACCOUNT_DRY_USERS: protectedUser, WA_ACCOUNT_NOW: '1800000061' }, 'sso-mobile')).out.error,
+    /연결된 SSO 계정 정보가 다릅니다/);
+});
+
+test('the mobile first login creates a key-only account with no unrestricted key', async () => {
+  reset();
+  const f = folder();
+  const r = await account(f, { mobile: true });
+  assert.strictEqual(r.code, 0, r.err);
+  assert.deepStrictEqual(answer(r.out), { user: 'hong_gil_dong', name: '홍길동', created: true });
+  assert.match(r.out, /runuser -u hong_gil_dong -- add restricted mobile key/);
+  assert.doesNotMatch(r.out, /-- authorized_keys|add authorized_keys/);
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(path.join(f.links, 'hong_gil_dong'), 'utf8')),
+    { sub: SUB, uid: '', linked: 1800000000 });
+});
+
 test('bad body values are refused at the gate, before wa-account or the SSO server', async () => {
   reset();
   const f = folder();
@@ -366,7 +428,7 @@ test('gate-sso is wa-gate\'s alone, and wa-gate still runs nothing else', async 
   }
   const src = fs.readFileSync(path.join(server, 'wa-gate'), 'utf8');
   assert.match(src, /account\('gate-sso', \{'code': code, 'verifier': verifier, 'redirect': redirect, 'pubkey': pubkey, 'from': source\(\)\}, timeout=40\)/);
-  assert.match(src, /VERBS = \{'request': do_request, 'status': do_status, 'sso': do_sso\}/);
+  assert.match(src, /VERBS = \{'request': do_request, 'status': do_status, 'sso': do_sso, 'sso-mobile': do_mobile_sso\}/);
 });
 
 test('without proper SSO settings the server says SSO is not set up, and asks nobody', async () => {
@@ -419,6 +481,8 @@ test('install-gate.sh --sso-config needs root and the JSON on stdin; wa-gate may
   const src = fs.readFileSync(sh, 'utf8');
   assert.match(src, /NOPASSWD: \/usr\/local\/sbin\/wa-account gate-request, \/usr\/local\/sbin\/wa-account gate-status, \/usr\/local\/sbin\/wa-account gate-sso\\n/);
   assert.match(src, /if \[ "\$\{1:-\}" = --sso-config \]; then/);
+  assert.match(src, /"legacyAccounts", "localTest"\}\)/);
+  assert.match(src, /if local_test: out\["localTest"\] = local_test/);
   assert.match(src, /os\.O_WRONLY \| os\.O_CREAT \| os\.O_EXCL \| os\.O_NOFOLLOW, 0o600/);
   assert.match(src, /os\.replace\(tmp, dst\)/);
   assert.ok(!/clientSecret %s|sec\)\s*$/m.test(src), 'the secret is never printed');
@@ -575,4 +639,246 @@ test('the key is added only to a missing or regular authorized_keys, once, and n
   assert.match(src, /"\$AGENT_SETUP" <\/dev\/null >\/dev\/null 2>&1 3>&- 4>&- 9>&-$/m);
   // Closing a descriptor that is not open is no error.
   assert.strictEqual(spawnSync('bash', ['-c', 'true 3>&- 4>&- 9>&-']).status, 0);
+});
+
+// site-sso: the same exchange and checks for the HTTPS first login (the root helper calls it, never sudo), but a
+// person outside the group or department is told to work on their own PC instead of being refused.
+test('site-sso: a person outside the group gets route local and no account', async () => {
+  const DEP = '전략팀';
+  for (const [userinfo, config] of [
+    [{ groups: ['others'] }],
+    [{ preferred_username: '김신입', groups: [] }],
+    [{ groups: ['others'], department: '다른팀' }, { department: DEP }],
+    [{ groups: undefined }, { department: DEP }],                  // no department claim: not matching
+    [{ groups: [GROUP] }, { department: DEP }],                    // group not configured: groups not looked at
+  ]) {
+    reset();
+    scene.userinfo = { ...scene.userinfo, ...userinfo };
+    const f = folder(config ? { config: { issuer: ISS, clientId: CLIENT, clientSecret: SECRET, ...config } } : {});
+    const r = await site(f);
+    assert.strictEqual(r.code, 0, r.err);
+    assert.deepStrictEqual(r.out.split('\n').filter((l) => l.startsWith('{')).map((l) => JSON.parse(l)), [{ route: 'local' }], r.out);
+    assert.ok(!/DRY: (useradd|usermod|runuser|timeout)/.test(r.out + r.err), r.out);
+    assert.ok(!fs.existsSync(f.links), 'no link');
+    // The try still counts toward the minute's limit.
+    const rate = JSON.parse(fs.readFileSync(path.join(f.dir, 'req', '.sso-rate.json'), 'utf8'));
+    assert.deepStrictEqual(Object.keys(rate), ['192.0.2.60']);
+    noSecrets(r.out + r.err);
+  }
+  // gate-sso is unchanged: a route the caller slips into the body makes no difference there.
+  reset();
+  scene.userinfo = { ...scene.userinfo, groups: ['others'] };
+  const g = await account(folder(), { route: true });
+  assert.strictEqual(g.code, 1);
+  assert.match(g.err, /대상이 아닙니다/);
+  assert.ok(!/route/.test(g.out));
+  // Three tries a minute per address, local answers included.
+  const f = folder();
+  for (let i = 0; i < 3; i++) assert.strictEqual((await site(f)).code, 0);
+  const fourth = await site(f);
+  assert.strictEqual(fourth.code, 1);
+  assert.match(fourth.err, /너무 잦습니다/);
+  assert.ok(!/route/.test(fourth.out));
+});
+
+// localTest: SSO logins the administrator lists so a team member can try the people-outside-the-team start.
+test('site-sso: a login listed in localTest gets route local although in the group; gate-sso ignores the list', async () => {
+  const config = { issuer: ISS, clientId: CLIENT, clientSecret: SECRET, group: GROUP, localTest: ['Hong.Gil-Dong@aps.example'] };
+  reset();
+  const f = folder({ config });
+  const r = await site(f);
+  assert.strictEqual(r.code, 0, r.err);
+  assert.deepStrictEqual(r.out.split('\n').filter((l) => l.startsWith('{')).map((l) => JSON.parse(l)), [{ route: 'local' }], r.out);
+  assert.ok(!/DRY: (useradd|usermod|runuser|timeout)/.test(r.out + r.err), r.out);
+  assert.ok(!fs.existsSync(f.links), 'no link');
+  // Only an exact login: another member still goes to the server.
+  reset();
+  scene.userinfo = { ...scene.userinfo, preferred_username: 'hong.gil-dong@aps.example' };
+  const other = await site(folder({ config }));
+  assert.strictEqual(other.code, 0, other.err);
+  assert.strictEqual(answer(other.out).route, 'server');
+  // gate-sso (phone app, older builds) is unchanged by the list.
+  reset();
+  const g = await account(folder({ config }));
+  assert.strictEqual(g.code, 0, g.err);
+  assert.strictEqual(answer(g.out).user, 'hong_gil_dong');
+  // A malformed list is a settings error, never local.
+  for (const bad of ['Hong.Gil-Dong@aps.example', [''], [42], ['a b']]) {
+    reset();
+    const b = await site(folder({ config: { ...config, localTest: bad } }));
+    assert.strictEqual(b.code, 1, JSON.stringify(bad));
+    assert.ok(!/route/.test(b.out), b.out);
+  }
+});
+
+test('site-sso: a group member is created as gate-sso does, with route server', async () => {
+  reset();
+  const f = folder();
+  const r = await site(f);
+  assert.strictEqual(r.code, 0, r.err);
+  assert.deepStrictEqual(answer(r.out), { user: 'hong_gil_dong', name: '홍길동', created: true, route: 'server' });
+  const home = path.join(f.homes, 'hong_gil_dong');
+  assert.match(r.out, new RegExp(`^DRY: useradd -m -d ${home} -K HOME_MODE=0750 -s /bin/bash -G workshare,users,wa-user hong_gil_dong$`, 'm'));
+  assert.ok(r.out.includes(`DRY: runuser -u hong_gil_dong -- authorized_keys ${PUB}`), r.out);
+  assert.match(r.out, /^DRY: usermod -p \* hong_gil_dong$/m);
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(path.join(f.links, 'hong_gil_dong'), 'utf8')), { sub: SUB, uid: '', linked: 1800000000 });
+  // An account this person made before takes the key, as with gate-sso.
+  reset();
+  scene.userinfo = { ...scene.userinfo, preferred_username: 'kimsso' };
+  const f2 = folder();
+  fs.mkdirSync(f2.links, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(f2.links, 'kimsso'), JSON.stringify({ sub: SUB, uid: '1650', linked: 1700000000 }), { mode: 0o600 });
+  const r2 = await site(f2, {}, { WA_ACCOUNT_DRY_USERS: `kimsso:1650:kimsso,workshare,users,wa-user:${f2.homes}/kimsso`, WA_ACCOUNT_DRY_PWFIELD: 'kimsso:*' });
+  assert.strictEqual(r2.code, 0, r2.err);
+  assert.deepStrictEqual(answer(r2.out), { user: 'kimsso', name: '홍길동', created: false, route: 'server' });
+  assert.ok(r2.out.includes(`DRY: timeout 10 runuser -u kimsso -- add authorized_keys ${PUB}`), r2.out);
+  // A failure after useradd still removes the new account again.
+  reset();
+  const f3 = folder();
+  const r3 = await site(f3, {}, { WA_ACCOUNT_DRY_FAIL: 'usermod' });
+  assert.strictEqual(r3.code, 1);
+  assert.match(r3.out, /^DRY: userdel -r hong_gil_dong$/m);
+  assert.match(r3.err, /계정 만들기를 마치지 못해 만든 계정 hong_gil_dong를 다시 지웠습니다/);
+  assert.ok(!/route/.test(r3.out));
+  noSecrets(r.out + r.err + r2.out + r2.err);
+});
+
+test('site-sso: an existing password account answers existing without adding a key', async () => {
+  reset();
+  scene.userinfo = { ...scene.userinfo, preferred_username: 'kimsso' };
+  const plain = 'kimsso:1650:kimsso,workshare,users,wa-user';
+  // A password account (no link), one linked to someone else, one of an admin (protected, no link), and one this
+  // person's SSO made but that has a password since; the log says which.
+  for (const [users, rec, why] of [
+    [plain, null, 'not linked to this SSO person'],
+    [plain, { sub: 'another-person', uid: '1650' }, 'not linked to this SSO person'],
+    ['kimsso:1650:kimsso,sudo', null, 'not linked to this SSO person; protected'],
+    [plain, { sub: SUB, uid: '1650' }, 'a password is set, not key only'],
+  ]) {
+    const f = folder();
+    if (rec) {
+      fs.mkdirSync(f.links, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(path.join(f.links, 'kimsso'), JSON.stringify(rec), { mode: 0o600 });
+    }
+    const r = await site(f, {}, { WA_ACCOUNT_DRY_USERS: `${users}:${f.homes}/kimsso`, WA_ACCOUNT_DRY_PWFIELD: 'kimsso:$6$salt$hash' });
+    assert.strictEqual(r.code, 0, r.err);
+    assert.deepStrictEqual(r.out.split('\n').filter((l) => l.startsWith('{')).map((l) => JSON.parse(l)), [{ route: 'server', user: 'kimsso', existing: true }], r.out);
+    assert.ok(!/authorized_keys|useradd|usermod/.test(r.out), r.out);
+    assert.ok(r.out.includes(`DRY: logger -t wa-account site sso kimsso: existing account (${why}), no key added (from 192.0.2.60)`), r.out);
+    if (rec) assert.deepStrictEqual(JSON.parse(fs.readFileSync(path.join(f.links, 'kimsso'), 'utf8')), rec, 'the link is left as it was');
+    else assert.ok(!fs.existsSync(path.join(f.links, 'kimsso')), 'no link');
+  }
+  // A linked SSO account that has become an admin account since is still refused.
+  const f = folder();
+  fs.mkdirSync(f.links, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(f.links, 'kimsso'), JSON.stringify({ sub: SUB, uid: '1650' }), { mode: 0o600 });
+  const r = await site(f, {}, { WA_ACCOUNT_DRY_USERS: `kimsso:1650:kimsso,wa-user,sudo:${f.homes}/kimsso`, WA_ACCOUNT_DRY_PWFIELD: 'kimsso:*' });
+  assert.strictEqual(r.code, 1);
+  assert.match(r.err, /보호된 계정이라 SSO로 쓸 수 없습니다/);
+  assert.ok(!/authorized_keys|route/.test(r.out));
+  // A leftover folder of that name stays an error.
+  scene.userinfo = { ...scene.userinfo, preferred_username: 'leftover' };
+  const f2 = folder();
+  fs.mkdirSync(path.join(f2.homes, 'leftover'));
+  const r2 = await site(f2);
+  assert.strictEqual(r2.code, 1);
+  assert.match(r2.err, /그룹이나 폴더가 이미 서버에 있어/);
+});
+
+test('site-sso: an expired code is an error, never local', async () => {
+  for (const [over, re] of [
+    [{ tokenError: 'invalid_grant' }, /만료됐거나 이미 쓰였습니다/],
+    [{ tokenError: 'invalid_client' }, /SSO 설정이 SSO 서버와 맞지 않습니다/],
+  ]) {
+    reset(over);
+    scene.userinfo = { ...scene.userinfo, groups: ['others'] };
+    const r = await site(folder());
+    assert.strictEqual(r.code, 1, r.out);
+    assert.match(r.err, re);
+    assert.ok(!/route/.test(r.out + r.err), r.out);
+  }
+  // A groups claim missing or not a list, with group configured: the SSO server's settings, not 'outside the team'
+  // (or every member would be sent to local). A department that does match still lets the person in.
+  for (const [userinfo, config] of [
+    [{ groups: undefined }],
+    [{ groups: `${GROUP}` }],
+    [{ groups: null, department: '다른팀' }, { group: GROUP, department: '전략팀' }],
+  ]) {
+    reset();
+    scene.userinfo = { ...scene.userinfo, ...userinfo };
+    const r = await site(folder(config ? { config: { issuer: ISS, clientId: CLIENT, clientSecret: SECRET, ...config } } : {}));
+    assert.strictEqual(r.code, 1, JSON.stringify(userinfo) + r.out);
+    assert.match(r.err, /SSO 설정이 SSO 서버와 맞지 않습니다/);
+    assert.ok(!/route|useradd/.test(r.out), r.out);
+  }
+  reset();
+  scene.userinfo = { ...scene.userinfo, groups: undefined, department: '전략팀' };
+  const dep = await site(folder({ config: { issuer: ISS, clientId: CLIENT, clientSecret: SECRET, group: GROUP, department: '전략팀' } }));
+  assert.strictEqual(dep.code, 0, dep.err);
+  assert.strictEqual(answer(dep.out).route, 'server');
+  // A stale sign-in, a token for another client, a userinfo of someone else: errors, outside the group or not.
+  const now = Math.floor(Date.now() / 1000);
+  for (const change of [
+    () => { scene.claims.auth_time = now - 900; },
+    () => { scene.claims.aud = 'another-client'; },
+    () => { scene.userinfo.sub = 'someone-else'; },
+  ]) {
+    reset();
+    scene.userinfo = { ...scene.userinfo, groups: ['others'] };
+    change();
+    const r = await site(folder());
+    assert.strictEqual(r.code, 1, r.out);
+    assert.match(r.err, /SSO 로그인 정보가 올바르지 않습니다/);
+    assert.ok(!/route/.test(r.out), r.out);
+  }
+  // The SSO server out of reach, settings missing, a malformed body, the phone's flag: errors too.
+  reset();
+  scene.userinfo = { ...scene.userinfo, groups: ['others'] };
+  const cases = [
+    [{}, { WA_ACCOUNT_SSO_CONFIG: '' }, /SSO 로그인이 설정되어 있지 않습니다/],
+    [{ code: 'x' }, {}, /SSO 로그인 정보가 올바르지 않습니다/],
+    [{ mobile: true }, {}, /SSO 로그인 정보가 올바르지 않습니다/],
+  ];
+  for (const [over, env, re] of cases) {
+    const r = await site(folder(), over, env);
+    assert.strictEqual(r.code, 1, JSON.stringify(over));
+    assert.match(r.err, re);
+    assert.ok(!/route/.test(r.out), r.out);
+  }
+  const f = folder({ config: { issuer: 'http://127.0.0.1:9/application/o/work-all/', clientId: CLIENT, clientSecret: SECRET, group: GROUP } });
+  const r = await site(f);
+  assert.strictEqual(r.code, 1);
+  assert.match(r.err, /SSO 서버에 연결하지 못했습니다/);
+  assert.ok(!/route/.test(r.out));
+});
+
+test('site-sso is refused through sudo (wa-gate or anyone)', async () => {
+  reset();
+  scene.userinfo = { ...scene.userinfo, groups: ['others'] };
+  const from = seen.length;
+  for (const who of ['wa-gate', os.userInfo().username, 'root']) {
+    const f = folder();
+    const r = await site(f, {}, { SUDO_USER: who });
+    assert.strictEqual(r.code, 1, who);
+    assert.ok(!/route/.test(r.out), r.out);
+    assert.ok(!fs.existsSync(path.join(f.dir, 'req', '.sso-rate.json')), 'not counted, not started');
+  }
+  assert.strictEqual(seen.length, from, 'the SSO server was not asked');
+  // wa-gate's verbs do not reach it.
+  for (const verb of ['site-sso', 'site']) {
+    const g = await gate(folder(), body(), {}, verb);
+    assert.strictEqual(g.code, 1, verb);
+    assert.strictEqual(g.out.error, '알 수 없는 요청입니다');
+  }
+  // A real run needs root itself: the dry mode never runs as root, and outside it EUID 0 is required.
+  if (process.getuid() !== 0) {
+    const f = folder();
+    const real = await runp('bash', [path.join(server, 'wa-account'), 'site-sso'], JSON.stringify({ ...body(), from: '192.0.2.60' }),
+      { ...f.env, WA_ACCOUNT_DRY: '', SUDO_USER: '' });
+    assert.strictEqual(real.code, 1, real.out + real.err);
+    assert.match(real.err, /site-sso는 root가 직접 실행할 때만 씁니다/);
+    assert.strictEqual(real.out, '');
+  }
+  const src = fs.readFileSync(path.join(server, 'wa-account'), 'utf8');
+  assert.match(src, /^ {2}site-sso\) \[ -z "\$\{SUDO_USER:-\}" \] && \{ \[ -n "\$DRY" \] \|\| \[ "\$EUID" -eq 0 \]; \} \|\| die /m);
 });

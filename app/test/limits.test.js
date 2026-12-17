@@ -194,8 +194,11 @@ test('parseClaim words every outcome', () => {
 test('the read asks the API with the folder token (none expired) and codex app-server per CODEX_HOME', async (t) => {
   const { home, H } = makeHome(t);
   const api = await fakeApi(t, (req) => (req.url === '/api/oauth/usage?cedar_ember=1&skip_spend=1' ? [200, USAGE] : [404, {}]));
+  // A setup-token (the work server's shared login): never asked, many accounts would ask with the same token.
+  fs.mkdirSync(H('.claude-4'));
+  fs.writeFileSync(H('.claude-4', '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'sk-ant-oat01-shared', refreshToken: null, expiresAt: null, scopes: ['user:inference'] } }));
   const out = await runOnFake(home, limits.readScript([{ kind: 'claude', dir: '' }, { kind: 'claude', dir: '.claude-2' }, { kind: 'claude', dir: '.claude-3' },
-    { kind: 'codex', dir: '' }, { kind: 'codex', dir: '.codex-2' }]), { WA_LIMITS_TEST_API: api.url });
+    { kind: 'claude', dir: '.claude-4' }, { kind: 'codex', dir: '' }, { kind: 'codex', dir: '.codex-2' }]), { WA_LIMITS_TEST_API: api.url });
   assert.ok(!out.includes(TOKEN) && !out.includes('sk-refresh'), 'no token in the output');
   assert.ok(!out.includes('not kept') && !out.includes('event_props'), 'only the needed parts are sent');
   assert.strictEqual(api.seen.length, 1, 'the expired folder and the one without a login ask nothing');
@@ -206,6 +209,8 @@ test('the read asks the API with the folder token (none expired) and codex app-s
   assert.strictEqual(r['claude\t.claude'].coupons.count, 3);
   assert.strictEqual(r['claude\t.claude-2'].state, 'expired');
   assert.strictEqual(r['claude\t.claude-3'].state, 'nologin');
+  assert.strictEqual(r['claude\t.claude-4'].state, 'shared');
+  assert.strictEqual(limits.liveNote(r['claude\t.claude-4'], 'claude'), null, 'no "log in again" on a shared login card');
   assert.strictEqual(r['codex\t.codex'].state, 'ok');
   assert.deepStrictEqual(r['codex\t.codex'].coupons.items.map((i) => [i.id, i.title, i.endsAt]), [['RateLimitResetCredit_abc123', 'Full reset', 1797115812000]]);
   assert.strictEqual(r['codex\t.codex'].data.primary.used, 93);
@@ -307,4 +312,137 @@ test('storeLive keeps the read that started last and drops reads started before 
   assert.strictEqual(limits.storeLive(cache, claims, 'main', e(2), 1500).size, 0); // a long read begun before it ends late
   assert.strictEqual(limits.storeLive(cache, new Map(), 'main', e(5), 2500).size, 0); // older than the cached one
   assert.deepStrictEqual(cache.get('main\tclaude\t.claude'), { state: 'ok', coupons: { count: 1 }, started: 3000 });
+});
+
+// A claude stand-in for the shared-login probe: prints recorded stream-json lines by the folder's fake-mode file
+// (allowed, rejected, rejected-bare, garbage, timeout, slow) and logs each call to $HOME/claude-calls.jsonl.
+// The real claude is never run.
+const FAKE_CLAUDE = `#!/usr/bin/env python3
+import json, os, sys, time
+home = os.environ['HOME']
+if '--version' in sys.argv:
+    print('9.9.9 (Claude Code)')
+    sys.exit(0)
+cfg = os.environ.get('CLAUDE_CONFIG_DIR')
+with open(os.path.join(home, 'claude-calls.jsonl'), 'a') as log:
+    log.write(json.dumps({'argv': sys.argv[1:], 'configDir': cfg, 'cwd': os.getcwd(), 'stdin': os.path.realpath('/proc/self/fd/0'),
+                          'env': sorted(k for k in os.environ if k.startswith(('CLAUDE', 'ANTHROPIC_')))}) + '\\n')
+try:
+    mode = open(os.path.join(cfg or os.path.join(home, '.claude'), 'fake-mode')).read().strip()
+except FileNotFoundError:
+    mode = 'allowed'
+if mode == 'timeout':
+    time.sleep(30)
+if mode == 'slow':
+    time.sleep(1)
+    mode = 'allowed'
+print(json.dumps({'type': 'system', 'subtype': 'init'}))
+reset = int(time.time()) + 3600
+if mode == 'garbage':
+    print('not json {')
+    print(json.dumps({'type': 'rate_limit_event', 'rate_limit_info': {'status': 'weird'}}))
+    sys.exit(1)
+if mode == 'allowed':
+    info = {'status': 'allowed', 'resetsAt': reset, 'rateLimitType': 'seven_day', 'unifiedWindows': {
+        'five_hour': {'utilization': 0.42, 'resetsAt': reset - 600, 'status': 'allowed'},
+        'seven_day': {'utilization': 0.33, 'resetsAt': reset, 'status': 'allowed'}}}
+elif mode == 'rejected-bare':
+    info = {'status': 'rejected', 'resetsAt': reset, 'rateLimitType': 'five_hour'}
+else:
+    info = {'status': 'rejected', 'resetsAt': reset, 'rateLimitType': 'seven_day', 'overageStatus': 'rejected',
+            'unifiedWindows': {'seven_day': {'utilization': 1, 'resetsAt': reset, 'status': 'rejected', 'surpassedThreshold': 1}}}
+print(json.dumps({'type': 'rate_limit_event', 'rate_limit_info': info}))
+if info['status'] == 'rejected':
+    print(json.dumps({'type': 'assistant', 'error': 'rate_limit', 'message': {'content': [{'type': 'text', 'text': 'limit'}]}}))
+print(json.dumps({'type': 'result', 'subtype': 'success'}))
+`;
+const SHARED = (tok) => JSON.stringify({ claudeAiOauth: { accessToken: tok, refreshToken: null, expiresAt: null, scopes: ['user:inference'] } });
+
+// A home whose ~/.claude, ~/.claude-4 and ~/.claude-5 hold a shared login (setup-token), each answering as `modes` says.
+function sharedHome(t, modes) {
+  const { home, H } = makeHome(t);
+  fs.writeFileSync(H('bin', 'claude'), FAKE_CLAUDE, { mode: 0o755 });
+  for (const [dir, mode] of Object.entries(modes)) {
+    fs.mkdirSync(H(dir), { recursive: true });
+    fs.writeFileSync(H(dir, '.credentials.json'), SHARED(`sk-ant-oat01-shared${dir}`));
+    fs.writeFileSync(H(dir, 'fake-mode'), mode);
+  }
+  const calls = () => (fs.existsSync(H('claude-calls.jsonl')) ? fs.readFileSync(H('claude-calls.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []);
+  return { home, H, calls };
+}
+
+test('a shared login is probed with the claude CLI, cached for 10 minutes and, while refused, until it opens (fake claude)', async (t) => {
+  const { home, H, calls } = sharedHome(t, { '.claude': 'rejected', '.claude-4': 'allowed', '.claude-5': 'garbage' });
+  const env = { ANTHROPIC_API_KEY: 'sk-ant-api-not-real', CLAUDE_CODE_OAUTH_TOKEN: 'not-real' };
+  const items = ['', '.claude-2', '.claude-3', '.claude-4', '.claude-5'].map((dir) => ({ kind: 'claude', dir }));
+  const out = await runOnFake(home, limits.sharedScript([...items, { kind: 'codex', dir: '' }]), env);
+  assert.ok(!out.includes('sk-ant-oat01') && !out.includes(TOKEN), 'no token in the output');
+  assert.deepStrictEqual(out.trim().split('\n').map((l) => l.split('\t')[2]).sort(), ['.claude', '.claude-4', '.claude-5'], 'personal, expired and missing logins give no line');
+  const c = calls();
+  assert.strictEqual(c.length, 3);
+  for (const x of c) {
+    assert.deepStrictEqual(x.argv, ['-p', '--no-session-persistence', '--setting-sources', '', '--strict-mcp-config', '--tools', '', '--model', 'haiku',
+      '--output-format', 'stream-json', '--verbose', '.']);
+    assert.strictEqual(x.cwd, H('.cache', 'work-all'));
+    assert.strictEqual(x.stdin, '/dev/null');
+    assert.ok(!x.env.some((k) => k.startsWith('ANTHROPIC_') || k === 'CLAUDE_CODE_OAUTH_TOKEN'), `no other login reaches the CLI: ${x.env}`);
+  }
+  assert.deepStrictEqual(c.map((x) => x.configDir).sort(), [H('.claude-4'), H('.claude-5'), null].sort(), '~/.claude without CLAUDE_CONFIG_DIR');
+  const r = limits.parseRead(out);
+  const main = r['claude\t.claude'];
+  assert.strictEqual(main.state, 'shared');
+  assert.ok(main.limited && main.limited.resetsAt > Date.now() + 3500e3, 'refused until its resetsAt');
+  assert.deepStrictEqual([main.data.weekly.used, main.data.weekly.resetsAt, main.data.fiveHour], [100, main.limited.resetsAt, null]);
+  assert.strictEqual(limits.liveNote(main, 'claude'), null);
+  const ok = r['claude\t.claude-4'];
+  assert.deepStrictEqual([ok.state, ok.limited, Math.round(ok.data.fiveHour.used), Math.round(ok.data.weekly.used), ok.data.weekly.windowMinutes], ['shared', null, 42, 33, 10080]);
+  assert.deepStrictEqual([r['claude\t.claude-5'].state, r['claude\t.claude-5'].data, r['claude\t.claude-5'].limited], ['shared', null, null], 'a failed probe: as before');
+  assert.strictEqual(fs.statSync(H('.cache', 'work-all', 'shared-limit-claude-4.json')).mode & 0o777, 0o600);
+  assert.ok(!fs.readFileSync(H('.cache', 'work-all', 'shared-limit-claude-4.json'), 'utf8').includes('sk-ant'), 'no token in the cache');
+
+  // Read again (the fresh read of the cards too): every folder from the cache, nothing probed.
+  const again = limits.parseRead(await runOnFake(home, limits.readScript(items)));
+  assert.strictEqual(calls().length, 3);
+  assert.strictEqual(again['claude\t.claude-4'].data.weekly.used, ok.data.weekly.used);
+  assert.ok(again['claude\t.claude'].limited);
+  assert.strictEqual(again['claude\t.claude-2'].state, 'expired');
+
+  // Ten minutes on (the allowed one) and past its resetsAt (the refused one): probed once more each.
+  const cache = (dir) => H('.cache', 'work-all', `shared-limit-${dir.slice(1)}.json`);
+  for (const dir of ['.claude', '.claude-4']) {
+    const x = JSON.parse(fs.readFileSync(cache(dir), 'utf8'));
+    fs.writeFileSync(cache(dir), JSON.stringify({ ...x, next: Date.now() / 1000 - 1 }));
+  }
+  fs.writeFileSync(H('.claude', 'fake-mode'), 'allowed');
+  const later = limits.parseRead(await runOnFake(home, limits.sharedScript(items)));
+  assert.strictEqual(calls().length, 5);
+  assert.strictEqual(later['claude\t.claude'].limited, null, 'open again');
+  // Another token in the folder (the server handed out another shared login): probed at once.
+  fs.writeFileSync(H('.claude-5', '.credentials.json'), SHARED('sk-ant-oat01-another'));
+  fs.writeFileSync(H('.claude-5', 'fake-mode'), 'rejected-bare');
+  const other = limits.parseRead(await runOnFake(home, limits.sharedScript(items)))['claude\t.claude-5'];
+  assert.strictEqual(calls().length, 6);
+  assert.deepStrictEqual([other.data.fiveHour.used, other.data.weekly, other.data.fiveHour.resetsAt], [100, null, other.limited.resetsAt], 'a refused window without numbers is used up');
+});
+
+test('a hanging probe ends as a plain shared login, and two reads at once probe once (fake claude)', async (t) => {
+  const { home, calls } = sharedHome(t, { '.claude-4': 'timeout', '.claude-5': 'slow' });
+  const started = Date.now();
+  const script = limits.sharedScript([{ kind: 'claude', dir: '.claude-4' }, { kind: 'claude', dir: '.claude-5' }]);
+  const [a, b] = await Promise.all([runOnFake(home, script, { WA_LIMITS_TEST_PROBE_S: '2' }), runOnFake(home, script, { WA_LIMITS_TEST_PROBE_S: '2' })]);
+  assert.ok(Date.now() - started < 20000, 'the hanging claude was not waited for');
+  for (const out of [a, b]) {
+    const r = limits.parseRead(out);
+    assert.deepStrictEqual([r['claude\t.claude-4'].state, r['claude\t.claude-4'].data], ['shared', null]);
+    assert.strictEqual(Math.round(r['claude\t.claude-5'].data.weekly.used), 33, 'the second read waits for the first one\'s probe');
+  }
+  assert.deepStrictEqual(calls().map((c) => path.basename(c.configDir)).sort(), ['.claude-4', '.claude-5'], 'one probe per folder');
+});
+
+test('sharedData: the probe in the card shape; nothing from an unknown answer', () => {
+  assert.deepStrictEqual(limits.sharedData(null, 1), { data: null, limited: null });
+  assert.deepStrictEqual(limits.sharedData({ status: 'weird' }, 1), { data: null, limited: null });
+  assert.deepStrictEqual(limits.sharedData({ status: 'allowed_warning', windows: { seven_day: { utilization: 0.91, resetsAt: 1797339600 } } }, 5),
+    { data: { fiveHour: null, weekly: { used: 91, resetsAt: 1797339600000, windowMinutes: 10080 }, buckets: [], at: 5, model: null }, limited: null });
+  assert.deepStrictEqual(limits.sharedData({ status: 'rejected', resetsAt: null, type: 'overage', windows: {} }, 5), { data: null, limited: { resetsAt: null } });
 });

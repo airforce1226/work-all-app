@@ -374,6 +374,89 @@ test('setPaneName: an agents read that started before the rename does not bring 
   } finally { setTimeout(() => hub.close(), 0); }
 });
 
+test('a new Codex turn clears an earlier Stop only for its own pane', (t) => {
+  const hub = new Hub({ kind: 'server-process' });
+  t.after(() => hub.close());
+  const window = { agents: [{ pane: '%3', kind: 'codex' }, { pane: '%4', kind: 'codex' }] };
+  const stop = { app: 'Codex', event: 'stop', pane: '%3', at: 10 };
+  hub.codexActivity.set('%4', { status: 'busy', at: 11 });
+  hub.codexActivity.set('%3', { status: 'busy', at: 9 });
+  assert.equal(hub.stopState(stop, window), 'show');
+  hub.codexActivity.set('%3', { status: 'busy', at: 11 });
+  assert.equal(hub.stopState(stop, window), 'drop');
+  hub.codexActivity.set('%3', { status: 'idle', at: 12 });
+  assert.equal(hub.stopState(stop, window), 'show');
+});
+
+test('the desktop sidebar follows a live Codex composer, including a wrapped background wait', async (t) => {
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-codex-hub-'));
+  const socket = path.join(folder, 'tmux', `tmux-${process.getuid()}`, 'default');
+  fs.mkdirSync(path.dirname(socket), { recursive: true, mode: 0o700 });
+  const run = (...args) => execFileSync('tmux', ['-S', socket, '-f', '/dev/null', ...args], { encoding: 'utf8' });
+  const python = fs.realpathSync(execFileSync('sh', ['-c', 'command -v python3'], { encoding: 'utf8' }).trim());
+  const codex = path.join(folder, 'codex');
+  fs.copyFileSync(python, codex);
+  const fixture = path.join(folder, 'composer.py');
+  fs.writeFileSync(fixture, [
+    'import sys, time',
+    'from pathlib import Path',
+    'state = Path(sys.argv[1])',
+    "seen = ''",
+    'while True:',
+    '    mode = state.read_text()',
+    '    if mode == seen:',
+    '        time.sleep(0.05)',
+    '        continue',
+    '    seen = mode',
+    "    if mode == 'busy':",
+    "        rows = ['· Waiting for background terminal', '  (54m 48s • esc to interrupt)', '  └ Checking a terminal']",
+    "    else:",
+    "        rows = ['• Working (9m 15s • esc to interrupt)', '  A previous answer.', '  1 background terminal running']",
+    "    rows += ['', '─' * 68, '› Ask Codex to do anything', '─' * 68, '  GPT-6.2-Sol default · ~/project']",
+    "    print('\\x1b[2J\\x1b[H' + '\\r\\n'.join('작업'.ljust(20) + '│ ' + row for row in rows), end='', flush=True)",
+  ].join('\n'));
+  const start = (name, status, session) => {
+    const state = path.join(folder, name + '.status');
+    fs.writeFileSync(state, status);
+    const args = session ? ['split-window', '-d', '-t', session] : ['new-session', '-d', '-s', name, '-x', '120', '-y', '24'];
+    const pane = run(...args, '-P', '-F', '#{pane_id}', codex, fixture, state).trim();
+    return { pane, state };
+  };
+  const before = process.env.WA_TEST_HOME;
+  process.env.WA_TEST_HOME = folder;
+  const hub = new Hub({ ssh: { host: 'localhost', user: 'tester' }, paths: { work: '' } },
+    { sshPath: path.join(__dirname, 'fake-ssh'), pollMs: 200 });
+  t.after(() => {
+    hub.close();
+    if (before === undefined) delete process.env.WA_TEST_HOME;
+    else process.env.WA_TEST_HOME = before;
+    try { run('kill-server'); } catch { /* already gone */ }
+    rmTree(folder);
+  });
+  const first = start('background', 'busy');
+  const sibling = start('sibling', 'idle', 'background');
+  start('idle', 'idle');
+  hub.start();
+  const { agentPaneRows, winState } = require('../renderer/common');
+  const statusOf = (name) => hub.tree?.find((p) => p.session === name)?.windows[0];
+  const paneStatus = (p) => statusOf('background')?.agents.find((a) => a.pane === p)?.status;
+  const rowState = (p) => agentPaneRows(statusOf('background')).find((r) => r.pane === p)?.state;
+  await until(() => paneStatus(first.pane) === 'busy' && paneStatus(sibling.pane) === 'idle' && statusOf('idle')?.agents[0]?.status === 'idle');
+  assert.equal(winState(statusOf('background')), 'claude', 'blue working for a background command');
+  assert.equal(rowState(first.pane), 'claude');
+  assert.equal(rowState(sibling.pane), 'open', 'a split pane has its own status');
+  assert.equal(winState(statusOf('idle')), 'open', 'the old working line and background hint do not turn on the blue dot');
+  const window = statusOf('background').index;
+  hub.noteAwaiting({ app: 'Codex', session: 'background', window, event: 'prompt', pane: sibling.pane });
+  hub.emitTree();
+  assert.equal(rowState(sibling.pane), 'attn', 'the requesting pane remains yellow');
+  assert.equal(rowState(first.pane), 'claude', 'a different pane remains blue');
+  hub.awaiting.clear();
+  fs.writeFileSync(first.state, 'idle');
+  await until(() => paneStatus(first.pane) === 'idle');
+  assert.equal(winState(statusOf('background')), 'open');
+});
+
 test('awaiting: a Claude Stop hides while its session record says it still works, and goes with a new turn', () => {
   const hub = new Hub({ ssh: { host: 'localhost', user: 'tester', port: 22 }, paths: {} }, { sshPath: path.join(__dirname, 'fake-ssh') });
   try {
@@ -441,6 +524,35 @@ test('awaiting: a Claude Stop hides while its session record says it still works
   } finally { hub.close(); }
 });
 
+test('notify: a session the server does not have (a test Claude in its own tmux server) sends nothing', () => {
+  const hub = new Hub({ ssh: { host: 'localhost', user: 'tester', port: 22 }, paths: {} }, { sshPath: path.join(__dirname, 'fake-ssh') });
+  try {
+    hub.readAgents = () => null;
+    hub.autoCompact = { enabled: false };
+    const sent = [];
+    const logs = [];
+    hub.on('notify', (e) => sent.push(`${e.session}:${e.body}`));
+    hub.on('log', (l) => logs.push(l));
+    const line = (session, body) => hub.onNotify({ app: 'Codex', session, window: 1, event: 'prompt', pane: '%0', body });
+    line('early', 'before the first poll');
+    assert.deepStrictEqual(sent, ['early:before the first poll'], 'no tree yet: it goes out as before');
+    hub.panes = [{ session: 's', windows: [{ index: 1, name: 'w', claude: false, codex: true, claudePanes: 0, codexPanes: 1, activePane: '%0', paths: ['/x'] }] }];
+    hub.dirs = [{ main: '/h/project/idle', dir: '/h/project/idle', git: false }];
+    hub.emitTree();
+    sent.length = 0;
+    hub.waiting.clear();
+    line('q', 'test run');
+    line('idle', 'folder without a session');
+    assert.deepStrictEqual(sent, [], 'neither has a window to go to');
+    assert.deepStrictEqual(hub.waiting.size, 0, 'nor a waiting mark');
+    assert.ok(logs.some((l) => l === 'notify skipped: no session q'));
+    line('s', 'ask');
+    assert.deepStrictEqual(sent, ['s:ask'], 'a session with windows notifies');
+  } finally {
+    hub.close();
+  }
+});
+
 test('notify: a held Claude Stop notifies once when it shows, never when a new turn drops it; prompts and Codex at once', () => {
   const hub = new Hub({ ssh: { host: 'localhost', user: 'tester', port: 22 }, paths: {} }, { sshPath: path.join(__dirname, 'fake-ssh') });
   try {
@@ -493,5 +605,18 @@ test('notify: a held Claude Stop notifies once when it shows, never when a new t
     read(null, null, now - 1000, 'codex');
     line('cx', 'stop', 'Codex');
     assert.deepStrictEqual(sent.slice(3), ['stop:cx'], 'Codex: at once');
+
+    // A Claude turn that went on in Codex (#4h): a notice, but no waiting mark, no awaiting entry and no /compact.
+    hub.waiting.clear();
+    hub.done.clear();
+    hub.awaiting.clear();
+    hub.autoCompact = { enabled: true, threshold: 1 };
+    hub.agentsAt = 123;
+    line('Codex에서 이어갑니다', 'handoff', 'Codex');
+    assert.deepStrictEqual(sent.slice(4), ['handoff:Codex에서 이어갑니다']);
+    assert.strictEqual(hub.awaiting.has('s:2'), false);
+    assert.strictEqual(hub.waiting.size + hub.done.size, 0);
+    assert.strictEqual(hub.compacting.size, 0);
+    assert.strictEqual(hub.agentsAt, 0, 'the new Codex pane is read at once');
   } finally { hub.close(); }
 });

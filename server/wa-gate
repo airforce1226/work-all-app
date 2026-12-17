@@ -10,6 +10,7 @@
 #             http://127.0.0.1:<port>/callback) and hands over the code; wa-account exchanges it with the client
 #             secret only this server holds (/etc/work-all/sso.json), checks the person and the group, and makes
 #             the account (created) or adds the key to the account the same SSO person made before
+#   sso-mobile verifies the same SSO flow and grants a temporary key for the mobile app's forced commands.
 # One JSON line out; an error is {"error": "<Korean message>"} with exit 1. The body is at most 8 KB of JSON and
 # must arrive within 10 s. Limits on how many requests and how often are wa-account's (under its lock).
 # Nothing here touches the system: the checks run again in wa-account (run as root through
@@ -18,14 +19,22 @@
 # Tests: WA_GATE_TEST_ACCOUNT (a command line, e.g. "bash /path/wa-account") stands in for the sudo call and
 # WA_GATE_TEST_BODY_SECONDS for the 10 s, honoured only when this does not run as wa-gate or root.
 import ipaddress
+import datetime
+import hashlib
 import json
 import os
+from pathlib import Path
 import pwd
 import re
 import shlex
 import signal
+import socket
+import shutil
+import stat
 import subprocess
 import sys
+import tempfile
+import time
 
 MAX_BODY = 8192
 BODY_SECONDS = 10    # the PC sends its few hundred bytes at once: a slow or silent sender is cut off
@@ -150,7 +159,7 @@ def do_status(body):
     return {k: r[k] for k in ('state', 'user', 'created', 'decided', 'reason') if k in r}
 
 
-def do_sso(body):
+def do_sso(body, mobile=False):
     code, verifier, redirect, pubkey = (body.get(k) for k in ('code', 'verifier', 'redirect', 'pubkey'))
     if not full(CODE_RE, code) or not full(VERIFIER_RE, verifier):
         raise GateError('SSO 로그인 정보가 올바르지 않습니다. 다시 로그인하세요')
@@ -160,13 +169,234 @@ def do_sso(body):
     if not full(KEY_RE, pubkey):
         raise GateError('이 PC의 SSH 공개키 형식이 올바르지 않습니다')
     # The SSO server's token and userinfo calls and, the first time, useradd: more than the 20 s of the others.
-    r = account('gate-sso', {'code': code, 'verifier': verifier, 'redirect': redirect, 'pubkey': pubkey, 'from': source()}, timeout=40)
+    if mobile:
+        r = account('gate-sso', {'code': code, 'verifier': verifier, 'redirect': redirect, 'pubkey': pubkey,
+                                 'from': source(), 'mobile': True}, timeout=40)
+    else:
+        r = account('gate-sso', {'code': code, 'verifier': verifier, 'redirect': redirect, 'pubkey': pubkey, 'from': source()}, timeout=40)
     if not full(USER_RE, r.get('user')) or not isinstance(r.get('name'), str) or not isinstance(r.get('created'), bool):
         raise GateError('서버의 답을 읽지 못했습니다')
     return {'user': r['user'], 'name': r['name'][:40], 'created': r['created']}
 
 
-VERBS = {'request': do_request, 'status': do_status, 'sso': do_sso}
+def do_mobile_sso(body):
+    return do_sso(body, mobile=True)
+
+
+VERBS = {'request': do_request, 'status': do_status, 'sso': do_sso, 'sso-mobile': do_mobile_sso}
+
+MOBILE_FORCED = 'restrict,command="/usr/local/sbin/wa-gate --mobile'
+MOBILE_KEY = re.compile(re.escape(MOBILE_FORCED).encode() +
+                        br'(?: [0-9]{10})?",expiry-time="([0-9]{14}Z)" ssh-ed25519 ([A-Za-z0-9+/]{68}) work-all-mobile')
+MOBILE_OWNER = 'work-all-mobile'
+MOBILE_LIFETIME = 12 * 60 * 60  # a company SSO sign-in on the phone lasts a working day (user, 2026-12-14; was 1 h)
+MOBILE_MAX_KEYS = 32
+MOBILE_FILE_LIMIT = 256 * 1024
+APK_DIR = Path('/srv/work-all/android')
+APK_MAX_SIZE = 100 * 1024 * 1024
+IPA_DIR = Path('/srv/work-all/ios')
+# The download service (server/android-download.py) issues the iPhone's install link; it checks the account itself
+# from the socket's peer credentials, so this only passes its answer on.
+INSTALL_SOCKET = '/run/work-all-android/install.sock'
+APK_COMMAND = re.compile(r'wa-mobile-android-apk (work-all-[0-9]{1,16}\.apk)')
+SCREEN_COMMAND = re.compile(r'wa-mobile-screen (%[0-9]{1,10})')
+PANE_FORMAT = 'P\t#{session_name}\t#{window_index}\t#{pane_id}\t#{pane_current_command}\t#{window_name}'
+MOBILE_OUTPUT_LIMIT = 1024 * 1024
+MOBILE_RUNTIME = Path('/usr/local/libexec/work-all/mobile-runtime')
+
+
+def open_regular(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    f = os.fdopen(fd, 'rb')
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        f.close()
+        raise OSError('expected a regular file')
+    return f
+
+
+def add_mobile_key(home, now, key):
+    if not full(KEY_RE, key):
+        raise ValueError('invalid mobile public key')
+    directory = Path(home) / '.ssh'
+    directory.mkdir(mode=0o700, exist_ok=True)
+    if not stat.S_ISDIR(directory.lstat().st_mode):
+        raise OSError('not an SSH directory')
+    target = directory / 'authorized_keys'
+    try:
+        with open_regular(target) as f:
+            if os.fstat(f.fileno()).st_uid != os.geteuid():
+                raise OSError('authorized_keys belongs to another user')
+            raw = f.read(MOBILE_FILE_LIMIT + 1)
+    except FileNotFoundError:
+        raw = b''
+    if len(raw) > MOBILE_FILE_LIMIT:
+        raise OSError('authorized_keys exceeds the mobile allowance')
+
+    def stamp(at):
+        return datetime.datetime.fromtimestamp(at, datetime.timezone.utc).strftime('%Y%m%d%H%M%SZ').encode()
+
+    current = stamp(now)
+    key_data = key.split()[1].encode()
+    remaining = []
+    active = 0
+    for line in raw.splitlines(keepends=True):
+        match = MOBILE_KEY.fullmatch(line.rstrip(b'\r\n'))
+        if match:
+            expires, data = match.groups()
+            if expires <= current or data == key_data:
+                continue
+            active += 1
+        elif key_data in line.split():
+            raise ValueError('mobile key is already registered for another use')
+        remaining.append(line)
+    if active >= MOBILE_MAX_KEYS:
+        raise ValueError('too many active mobile keys')
+    prefix = b''.join(remaining)
+    if prefix and not prefix.endswith(b'\n'):
+        prefix += b'\n'
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=directory, prefix='.work-all-mobile-', delete=False) as f:
+            temporary = f.name
+            until = now + MOBILE_LIFETIME
+            f.write(prefix + f'{MOBILE_FORCED} {until}",expiry-time="'.encode() + stamp(until)
+                    + b'" ssh-ed25519 ' + key_data + b' ' + MOBILE_OWNER.encode() + b'\n')
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporary, target)
+        temporary = None
+    finally:
+        if temporary is not None:
+            os.unlink(temporary)
+
+
+def mobile_manifest(directory):
+    with open_regular(directory / 'android.json') as f:
+        raw = f.read(4097)
+    if len(raw) > 4096:
+        raise ValueError('large Android manifest')
+    data = json.loads(raw)
+    code, name, size, digest = (data[k] for k in ('code', 'file', 'size', 'sha256'))
+    if (type(code) is not int or not 0 < code < 2**53 or name != f'work-all-{code}.apk'
+            or type(size) is not int or not 0 < size <= APK_MAX_SIZE
+            or not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest)):
+        raise ValueError('invalid Android manifest')
+    return {'code': code, 'file': name, 'size': size, 'sha256': digest}
+
+
+def mobile_apk(directory, name, output):
+    manifest = mobile_manifest(directory)
+    if name != manifest['file']:
+        raise ValueError('APK is not the current release')
+    with open_regular(directory / name) as f:
+        if os.fstat(f.fileno()).st_size != manifest['size']:
+            raise ValueError('APK size does not match')
+        digest = hashlib.sha256()
+        for part in iter(lambda: f.read(1024 * 1024), b''):
+            digest.update(part)
+        if digest.hexdigest() != manifest['sha256']:
+            raise ValueError('APK digest does not match')
+        f.seek(0)
+        shutil.copyfileobj(f, output, 1024 * 1024)
+
+
+# The newest in-house IPA's version and build (ios.json as app/tools/publish-ipa.sh writes it), for the iPhone app's
+# update check.
+def mobile_ios_manifest(directory):
+    with open_regular(directory / 'ios.json') as f:
+        raw = f.read(4097)
+    if len(raw) > 4096:
+        raise ValueError('large iOS manifest')
+    data = json.loads(raw)
+    build, version = data['build'], data['version']
+    if (type(build) is not int or not 0 < build < 2**53 or data['file'] != f'work-all-{build}.ipa'
+            or not isinstance(version, str) or not re.fullmatch(r'[0-9]{1,9}(\.[0-9]{1,9}){1,3}', version)):
+        raise ValueError('invalid iOS manifest')
+    return {'build': build, 'version': version}
+
+
+# A short-lived itms-services link for this account (the download service's issue-ios answer, one JSON line).
+def mobile_ios_install(output, path=INSTALL_SOCKET):
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.settimeout(5)
+        connection.connect(path)
+        connection.sendall(b'issue-ios\n')
+        with connection.makefile('rb') as answer:
+            line = answer.readline(4097)
+    data = json.loads(line)
+    if not isinstance(data, dict):
+        raise ValueError('invalid install answer')
+    output.write(json.dumps(data).encode() + b'\n')
+
+
+def mobile_tmux(args, output):
+    result = subprocess.run(['/usr/bin/tmux', '-u', *args], stdin=subprocess.DEVNULL,
+                            capture_output=True, timeout=5, env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'})
+    if result.returncode:
+        if args[0] == 'list-panes' and (result.stderr.startswith(b'no server running on ')
+                or (result.stderr.startswith(b'error connecting to ') and b'No such file or directory' in result.stderr)):
+            return
+        raise OSError('tmux query failed')
+    if len(result.stdout) > MOBILE_OUTPUT_LIMIT:
+        raise ValueError('tmux response is too large')
+    output.write(result.stdout)
+
+
+def protected_runtime(path, kind):
+    facts = path.lstat()
+    if facts.st_uid != 0 or facts.st_mode & 0o022 or not kind(facts.st_mode):
+        raise OSError('mobile runtime must be installed by the administrator')
+
+
+def mobile_runtime():
+    protected_runtime(MOBILE_RUNTIME, stat.S_ISDIR)
+    edition = (MOBILE_RUNTIME / 'current').resolve(strict=True)
+    if edition.parent != MOBILE_RUNTIME:
+        raise OSError('invalid mobile runtime path')
+    node = edition / 'bin' / 'node'
+    app = edition / 'app' / 'lib' / 'mobile-server.js'
+    for directory in (edition, node.parent, app.parent.parent, app.parent):
+        protected_runtime(directory, stat.S_ISDIR)
+    for executable in (node, app):
+        protected_runtime(executable, stat.S_ISREG)
+    return node, app
+
+
+def mobile_link(expires):
+    # sshd enforces the expiry when connecting. The forced-command timestamp bounds also an already open channel.
+    # Old keys continue to read panes and updates and can get a link after signing in again.
+    remaining = (expires or 0) - int(time.time()) - 2  # leave a second for the worker to close its clients
+    if not 0 < remaining <= MOBILE_LIFETIME:
+        raise ValueError('mobile session expired')
+    node, app = mobile_runtime()
+    account = pwd.getpwuid(os.geteuid())
+    env = {'HOME': account.pw_dir, 'USER': account.pw_name, 'LOGNAME': account.pw_name,
+           'PATH': '/usr/local/bin:/usr/bin:/bin:/snap/bin', 'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8'}
+    os.execve('/usr/bin/timeout', ['timeout', '--kill-after=1s', str(remaining),
+                                  str(node), '--no-global-search-paths', str(app)], env)
+
+
+def mobile_command(command, output, directory=APK_DIR, expires=None):
+    if command == 'wa-mobile-panes':
+        mobile_tmux(['list-panes', '-a', '-F', PANE_FORMAT], output)
+    elif command == 'wa-mobile-android-manifest':
+        output.write(json.dumps(mobile_manifest(directory)).encode() + b'\n')
+    elif command == 'wa-mobile-link':
+        mobile_link(expires)
+    elif command == 'wa-mobile-ios-manifest':
+        try:
+            answer = mobile_ios_manifest(IPA_DIR)
+        except FileNotFoundError:
+            answer = {'error': 'noipa'}  # nothing published yet: an answer, not a failure
+        output.write(json.dumps(answer).encode() + b'\n')
+    elif command == 'wa-mobile-ios-install':
+        mobile_ios_install(output)
+    elif (match := SCREEN_COMMAND.fullmatch(command)):
+        mobile_tmux(['capture-pane', '-p', '-J', '-S', '-80', '-t', match[1]], output)
+    elif (match := APK_COMMAND.fullmatch(command)):
+        mobile_apk(directory, match[1], output)
+    else:
+        raise ValueError('unknown mobile command')
 
 
 def main():
@@ -181,4 +411,21 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    if len(sys.argv) == 1:
+        main()
+    elif os.geteuid() != 0:
+        try:
+            if sys.argv[1:] == ['--mobile']:
+                mobile_command(os.environ.get('SSH_ORIGINAL_COMMAND', ''), sys.stdout.buffer)
+            elif len(sys.argv) == 3 and sys.argv[1] == '--mobile' and re.fullmatch(r'[0-9]{10}', sys.argv[2]):
+                mobile_command(os.environ.get('SSH_ORIGINAL_COMMAND', ''), sys.stdout.buffer,
+                               expires=int(sys.argv[2]))
+            elif len(sys.argv) == 4 and sys.argv[1] == '--add-mobile-key':
+                add_mobile_key(sys.argv[2], int(sys.argv[3]), sys.stdin.readline(256).rstrip('\n'))
+            else:
+                sys.exit(1)
+        except (OSError, KeyError, ValueError, TypeError, subprocess.SubprocessError):
+            print('work-all mobile request failed', file=sys.stderr)
+            sys.exit(1)
+    else:
+        sys.exit(1)

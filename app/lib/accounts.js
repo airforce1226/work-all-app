@@ -14,7 +14,10 @@ const SETUP = '/srv/work-all/agent/setup.sh';
 const TEMPLATE = '/srv/work-all/agent/template'; // setup.sh's TEMPLATE, published next to it
 const HOOK = '/srv/work-all/hook/install-notify-hook.sh';
 const TEMPLATE_FILES = { claude: ['CLAUDE.md', 'settings.json'], codex: ['AGENTS.md', 'config.toml'] };
-const COMMANDS = ['list', 'create', 'passwd', 'delete', 'requests', 'approve', 'reject'];
+const COMMANDS = ['list', 'create', 'passwd', 'delete', 'requests', 'approve', 'reject', 'reports', 'report-ack', 'report-file'];
+// 오류 신고 (lib/report.js): a report's number and the files report-file reads.
+const REPORT_ID_RE = /^R-[0-9]{8}-[0-9a-f]{6}$/;
+const REPORT_FILES = ['screenshot', 'log'];
 // An account request's number (wa-account approve / reject).
 const REQUEST_ID_RE = /^[0-9a-f]{16}$/;
 const KINDS = ['claude', 'codex'];
@@ -26,7 +29,7 @@ function checkName(name) {
 }
 
 // delete archives the home first (gigabytes take minutes); killing ssh would not stop it on the server.
-const timeoutOf = (cmd) => (cmd === 'delete' ? 30 * 60 * 1000 : 20000);
+const timeoutOf = (cmd) => (cmd === 'delete' ? 30 * 60 * 1000 : cmd === 'report-file' ? 60000 : 20000);
 
 // One `sudo -n wa-account <args>` over BatchMode ssh; `input` goes to its stdin (reject's reason; the others
 // read nothing). -> { code, out, err }, never rejects on a non-zero exit (parseAdmin and the callers read it).
@@ -39,12 +42,17 @@ function run(sshPath, profile, args, { input = '', timeoutMs = timeoutOf(args[0]
 // approve takes a third word, expire (the first login must change the password); delete takes force (log the
 // account out first).
 function command(args) {
-  const third = args.length === 3 && ((args[0] === 'approve' && args[2] === 'expire') || (args[0] === 'delete' && args[2] === 'force'));
+  const third = args.length === 3 && ((args[0] === 'approve' && args[2] === 'expire') || (args[0] === 'delete' && args[2] === 'force')
+    || (args[0] === 'report-file' && REPORT_FILES.includes(args[2])));
   if (!COMMANDS.includes(args[0]) || (args.length > 2 && !third)) throw new Error('unknown wa-account command');
-  if (['approve', 'reject'].includes(args[0])) {
+  if (args[0] === 'reports') {
+    if (args.length !== 1) throw new Error('unknown wa-account command');
+  } else if (['report-ack', 'report-file'].includes(args[0])) {
+    if (!REPORT_ID_RE.test(String(args[1])) || args.length !== (args[0] === 'report-file' ? 3 : 2)) throw new Error('신고 번호가 올바르지 않습니다');
+  } else if (['approve', 'reject'].includes(args[0])) {
     if (args.length < 2 || !REQUEST_ID_RE.test(String(args[1]))) throw new Error('요청 번호가 올바르지 않습니다');
   } else if (args.length === 2) checkName(args[1]);
-  return (['list', 'requests'].includes(args[0]) ? 'id -nG | grep -qw wa-admin && ' : '') + `sudo -n ${SCRIPT} ${args.join(' ')}`;
+  return (['list', 'requests', 'reports'].includes(args[0]) ? 'id -nG | grep -qw wa-admin && ' : '') + `sudo -n ${SCRIPT} ${args.join(' ')}`;
 }
 
 function runCommand(sshPath, profile, command, { input, timeoutMs }) {

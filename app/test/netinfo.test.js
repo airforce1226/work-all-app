@@ -26,6 +26,17 @@ test('one profile, a lone address, junk and control characters are handled', () 
   assert.deepStrictEqual(N.parse('[null, 3, {"ip":["192.0.2.2"]}]'), [{ name: '', alias: '', ips: ['192.0.2.2'] }]);
 });
 
+test('the footer omits Tailscale and keeps other adapters even in the same IP range', () => {
+  const profiles = [
+    { name: 'Unidentified network', alias: 'Tailscale', ip: '100.101.1.1' },
+    { name: 'Tailscale', alias: 'Wi-Fi', ip: '192.0.2.20' },
+    { name: 'Office VPN', alias: 'Sophos', ip: '100.101.1.2' },
+  ];
+  assert.deepStrictEqual(N.parse(JSON.stringify(profiles)).map((n) => n.alias), ['Wi-Fi', 'Sophos']);
+  const address = { family: 'IPv4', internal: false, address: '100.101.1.1' };
+  assert.deepStrictEqual(N.fromInterfaces({ tailscale0: [address], sophos: [address] }).map((n) => n.alias), ['sophos']);
+});
+
 test('without PowerShell: the interfaces\' external IPv4 addresses', () => {
   const ifaces = {
     lo: [{ family: 'IPv4', internal: true, address: '127.0.0.1' }],

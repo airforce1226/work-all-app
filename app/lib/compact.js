@@ -158,21 +158,25 @@ function parse(out) {
 }
 
 // Whether to type /compact into the window a Stop entry came from. -> { send: true, row } or
-// { send: false, reason, retry? }; retry: Claude still looks busy, ask again in a moment.
+// { send: false, reason, retry?, wait? }; retry: Claude still looks busy, ask again in a moment.
 function decide({ entry, rows, settings, watching = false, last = new Map(), now = Date.now() }) {
   const s = normalizeSettings(settings);
   if (!s.enabled) return { send: false, reason: 'off' };
   if (!entry || entry.app !== 'Claude' || entry.event !== 'stop' || entry.window == null) return { send: false, reason: 'not a Claude stop' };
-  const here = (rows || []).filter((r) => r.session === entry.session && r.window === entry.window);
+  let here = (rows || []).filter((r) => r.session === entry.session && r.window === entry.window);
+  // A newer hook names its pane: the one Claude among several in a split window.
+  if (/^%\d+$/.test(String(entry.pane || ''))) here = here.filter((r) => r.pane === entry.pane);
   if (!here.length) return { send: false, reason: 'no claude pane' };
-  if (here.length > 1) return { send: false, reason: 'several claude panes' }; // the hook does not say which one
+  if (here.length > 1) return { send: false, reason: 'several claude panes' }; // an older hook does not say which one
   const row = here[0];
   if (!/^%\d+$/.test(String(row.pane))) return { send: false, reason: 'bad pane id' };
   if (typeof row.percent !== 'number') return { send: false, reason: 'usage unknown' };
   if (row.percent < s.threshold) return { send: false, reason: `below threshold (${row.percent}%)`, row };
   // Only an idle prompt takes /compact: busy = working (or the Stop is not recorded yet), waiting = a
   // permission or question prompt. Older Claude Code versions write no status; the Stop event stands.
-  if (row.status === 'busy') return { send: false, reason: 'busy', retry: true, row };
+  // wait: worth sending later, when the pane turns idle (lib/hub.js retryCompactWaits). A background agent keeps
+  // Claude busy long after its Stop hook, and its end may bring no Stop the app sees.
+  if (row.status === 'busy') return { send: false, reason: 'busy', retry: true, wait: true, row };
   if (row.status != null && row.status !== 'idle') return { send: false, reason: `status ${row.status}`, row };
   // The user is looking at it and may be typing: /compact would land in the middle of their prompt.
   if (watching) return { send: false, reason: 'watching', row };

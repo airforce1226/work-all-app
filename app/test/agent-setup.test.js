@@ -101,3 +101,35 @@ test('WA_AGENT_NO_LOGIN installs and copies everything but leaves the logins out
   assert.match(out, /로그인은 work-all 설정 > AI 프로그램 설치에서 합니다/);
   assert.doesNotMatch(out, /OFFLINE: claude$|codex login/m);
 });
+
+test('setup claude superpowers adds the superpowers marketplace and installs the plugin, after the team template', () => {
+  const home = newHome();
+  const r = setup(home, ['claude', 'superpowers']);
+  assert.strictEqual(r.code, 0, r.out);
+  const add = r.out.indexOf('OFFLINE: claude plugin marketplace add obra/superpowers-marketplace');
+  const inst = r.out.indexOf('OFFLINE: claude plugin install superpowers@superpowers-marketplace');
+  assert.ok(add >= 0 && inst > add, r.out);
+  // the template's settings.json is copied first: the plugin install writes into it, and a copy after would skip it
+  assert.ok(r.out.indexOf('~/.claude/settings.json') < add, r.out);
+  assert.strictEqual(read(home, '.claude/settings.json'), tpl('claude/settings.json'));
+  assert.doesNotMatch(setup(newHome(), ['claude']).out, /superpowers/, 'claude alone: no plugin');
+});
+
+test('superpowers needs claude with it: alone or with codex only is a usage error', () => {
+  for (const args of [['superpowers'], ['codex', 'superpowers']]) {
+    const r = setup(newHome(), args);
+    assert.strictEqual(r.code, 2, args.join(' '));
+    assert.match(r.out, /사용법: setup\.sh \[claude\] \[codex\] \[superpowers\]/);
+  }
+});
+
+test('superpowers already in claude plugin list is skipped', () => {
+  const home = newHome();
+  const bin = path.join(home, '.local/bin');
+  fs.mkdirSync(bin, { recursive: true });
+  fs.writeFileSync(path.join(bin, 'claude'), '#!/bin/sh\n[ "$1 $2" = "plugin list" ] && { echo "  ❯ superpowers@superpowers-marketplace"; exit 0; }\necho 2.1.0\n', { mode: 0o755 });
+  const r = setup(home, ['claude', 'superpowers']);
+  assert.strictEqual(r.code, 0, r.out);
+  assert.match(r.out, /있어서 건너뜀: superpowers/);
+  assert.doesNotMatch(r.out, /OFFLINE: claude plugin/);
+});

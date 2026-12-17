@@ -82,6 +82,9 @@ const text = (v, n) => String(v == null ? '' : v).replace(/[\u0000-\u001f\u007f]
 const time = (v) => { const t = Date.parse(v); return Number.isFinite(t) ? t : null; };
 // The MR's assignees' names (담당자), at most five; none: [].
 const people = (a) => (Array.isArray(a) ? a : []).slice(0, 5).map((u) => text(u && (u.name || u.username), 100)).filter(Boolean);
+// A Renovate MR: it carries the GitLab label renovate (any case; the label Renovate's config puts on its MRs). Only the
+// label counts: a person's branch named renovate/... is not one.
+const renovate = (labels) => Array.isArray(labels) && labels.some((l) => String(l && typeof l === 'object' ? l.name : l).toLowerCase() === 'renovate');
 // detailed_merge_status as GitLab writes it (lower case and _), or null.
 const mergeWord = (v) => (typeof v === 'string' && /^[a-z_]{1,40}$/.test(v) ? v : null);
 
@@ -214,7 +217,7 @@ class GroupMrs {
           const p = mergedKeep.get(`${m.project_id}!${m.iid}`);
           const def = defaults.get(m.project_id);
           return {
-            title: text(m.title, 300), draft: false, merged: true,
+            title: text(m.title, 300), draft: false, merged: true, renovate: renovate(m.labels),
             ref: text(m.references && m.references.full, 200) || `${m.project_id}!${m.iid}`,
             author: text(m.author && (m.author.name || m.author.username), 100), assignees: people(m.assignees),
             created: time(m.created_at), updated: time(m.updated_at), mergedAt: time(m.merged_at),
@@ -229,6 +232,7 @@ class GroupMrs {
         return {
           title: text(m.title, 300).replace(/^(Draft:|\[Draft\]|\(Draft\))\s*/i, ''),
           draft: !!(m.draft || m.work_in_progress),
+          renovate: renovate(m.labels),
           ref: text(m.references && m.references.full, 200) || `${m.project_id}!${m.iid}`,
           author: text(m.author && (m.author.name || m.author.username), 100),
           assignees: people(m.assignees),
@@ -322,4 +326,4 @@ class GroupMrs {
   }
 }
 
-module.exports = { GroupMrs, groupOf, pipelineOf, errorText, people, mergeWord, jobsView, DETAIL_FRESH_MS, JOBS, DONE_MS, NONE_MS, NONE_GIVE_UP_MS, MERGED_PER_PAGE, MERGED_HOURS, PER_PAGE, MAX_ITEMS, DETAIL_CONCURRENCY, FRESH_MS, REFRESH_MS, NOT_CONNECTED, NO_GROUP };
+module.exports = { GroupMrs, groupOf, pipelineOf, errorText, people, mergeWord, renovate, jobsView, DETAIL_FRESH_MS, JOBS, DONE_MS, NONE_MS, NONE_GIVE_UP_MS, MERGED_PER_PAGE, MERGED_HOURS, PER_PAGE, MAX_ITEMS, DETAIL_CONCURRENCY, FRESH_MS, REFRESH_MS, NOT_CONNECTED, NO_GROUP };

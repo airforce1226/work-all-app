@@ -1,0 +1,15 @@
+[Unit]
+Description=Work-All company model socket
+
+[Socket]
+ListenStream=/run/work-all-company-model.sock
+SocketUser=root
+SocketGroup=root
+# The service authorizes peers using their kernel credentials and Work-All groups.
+SocketMode=0666
+Accept=no
+Backlog=32
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

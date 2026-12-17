@@ -1,6 +1,6 @@
 // 서버 메모리 가드: MemAvailable and swap of the work server and this account's biggest processes, read over the
 // control channel every 20 s, judged by the team's runaway-process rule. Kill now: MemAvailable below 6 GB, swap
-// above 80 %, or one own work process above 16 GB RSS. Warn and ask: a work process at 8–16 GB that keeps
+// above 80 % while MemAvailable is also short (below twice its line), or one own work process above 16 GB RSS. Warn and ask: a work process at 8–16 GB that keeps
 // growing. Nothing is killed on its own: 종료 is the user's click, and only for this account's work processes
 // (pytest, python, node/vitest, npm run, dev servers), never claude, codex, tmux, sshd, btop or a shell.
 'use strict';
@@ -15,6 +15,10 @@ const DEFAULTS = Object.freeze({ memAvailGb: 6, swapPct: 80, rssKillGb: 16, rssW
 const MEM_CLEAR_GB = 1;
 const SWAP_CLEAR_PCT = 5;
 const RSS_CLEAR = 0.9;
+// A full swap alone is not danger: idle pages pushed out long ago stay there while plenty of memory is free (seen
+// on the work server: swap 99 %, 42 GB available, nothing swapping). It counts only while MemAvailable is below
+// SWAP_MEM_FACTOR times the memory line, where the next spike has nowhere to go.
+const SWAP_MEM_FACTOR = 2;
 
 const num = (v, lo, hi, def) => {
   const n = v === '' || v == null ? NaN : Number(v);
@@ -185,8 +189,10 @@ function step(state, sample, settings) {
     if (availGb < s.memAvailGb || (was('mem') && availGb < s.memAvailGb + MEM_CLEAR_GB)) {
       raise('mem', 'kill', 'mem', `사용 가능 메모리 ${gb(m.availKb)} GB (기준 ${s.memAvailGb} GB 미만)`);
     }
-    if (m.swapTotalKb && (m.swapPct > s.swapPct || (was('swap') && m.swapPct > s.swapPct - SWAP_CLEAR_PCT))) {
-      raise('swap', 'kill', 'swap', `스왑 ${m.swapPct}% 사용 (기준 ${s.swapPct}% 초과)`);
+    const swapMemGb = s.memAvailGb * SWAP_MEM_FACTOR;
+    const swapShort = availGb < swapMemGb || (was('swap') && availGb < swapMemGb + MEM_CLEAR_GB);
+    if (m.swapTotalKb && swapShort && (m.swapPct > s.swapPct || (was('swap') && m.swapPct > s.swapPct - SWAP_CLEAR_PCT))) {
+      raise('swap', 'kill', 'swap', `스왑 ${m.swapPct}% 사용, 사용 가능 메모리 ${gb(m.availKb)} GB (스왑 ${s.swapPct}% 초과이면서 메모리 ${swapMemGb} GB 미만)`);
     }
   }
   const rss = new Map();

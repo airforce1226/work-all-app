@@ -1,0 +1,465 @@
+#!/usr/bin/python3 -I
+# wa-site-sso: the root helper of the HTTPS first login (https://<site>/site/sso). The download service, which runs
+# without privileges, passes the PC's SSO code on to this one over a local socket; this runs
+# `wa-account site-sso` (root itself, never sudo: it makes the account with useradd) and, for a team member,
+# adds where the work server is, so no build has to carry it.
+#   socket  /run/work-all-site-sso.sock (work-all-site-sso.socket: root:wa-site 0660, so only the members of
+#           wa-site, the download service's SupplementaryGroups, can connect), handed over by systemd as fd 3
+#   in      one JSON line, at most 8 KB within 10 s: {code, verifier, redirect, pubkey, from}. `from` is the PC's
+#           address as the download service saw it; any other key (route, mobile, ...) is dropped here.
+#   out     one JSON line:
+#             {"route":"local"}                                   someone outside the team: their own PC
+#             {"route":"server","user","name","created","server"} wa-account made the account or added the key
+#             {"route":"server","user","existing":true,"server"}  an account of that name: the password login
+#             {"error": "<Korean>"}                               anything else, never local
+#           with "server": {"host", "port", "hostKeys": ["ssh-ed25519 AAAA..."]} from /etc/work-all/site.json
+#           (root 0644, {"host", "port"}) and the first two fields of /etc/ssh/ssh_host_ed25519_key.pub.
+#           and, on each of them, "reportToken" when wa-account issued one (오류 신고).
+# 오류 신고 (error reports), told apart by "op" in the first line:
+#   {"op":"report-token", code, verifier, redirect, from}   (at most 8 KB) -> `wa-account report-token`:
+#           {"reportToken","username","name"} or {"error"}; nobody's account is touched.
+#   {"op":"report", "from", "token", "length": N} and then exactly N bytes (at most 5 MB, the PC's JSON body)
+#           within 60 s -> `wa-account report` with the address, the token and the body on stdin, one line each:
+#           {"id"} or {"error"[, "code":"token"]} ("token": the PC's report token is not valid, it should sign in
+#           again). A token that does not have a token's shape is refused before the body is read; wa-account checks
+#           its signature before it reads the body.
+# The code and verifier are never logged; wa-account logs the outcome itself. At most 4 SSO requests and 2 reports
+# at once, each kind in its own slots (reports never take an SSO login's); one wa-account run at most 40 s (a
+# report 50 s), in its own process group, ended whole when it takes longer (an SSO login: SIGTERM, 5 s, then SIGKILL; a report: SIGKILL). No shell anywhere: argument lists only.
+# Tests: WA_SITE_TEST_ACCOUNT (a command line, e.g. "bash /path/wa-account") stands in for wa-account, honoured
+# only when this does not run as root. handle() is the whole request without the socket.
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import signal
+import socket
+import socketserver
+import stat
+import subprocess
+import sys
+import threading
+import time
+
+MAX_BODY = 8192
+BODY_SECONDS = 10
+ACCOUNT_SECONDS = 40   # the SSO server's token and userinfo calls and, the first time, useradd
+MAX_REPORT = 5 * 1024 * 1024
+TERM_GRACE = 5         # s an account's creation gets to end after SIGTERM before SIGKILL
+REPORT_SECONDS = 60    # the report's bytes, after its first line
+REPORT_ACCOUNT_SECONDS = 50   # wa-account waits up to 30 s for its lock (another wa-account run), then scrubs and writes
+REPORT_TOKEN_RE = re.compile(r'v1\.[A-Za-z0-9_-]{16,2048}\.[A-Za-z0-9_-]{43}')
+REPORT_ID_RE = re.compile(r'R-[0-9]{8}-[0-9a-f]{6}')
+MAX_ACTIVE = 4      # SSO logins (site-sso, report-token) at once
+MAX_REPORTS = 2     # reports at once, apart from those
+WA_ACCOUNT = '/usr/local/sbin/wa-account'
+SITE_PATH = Path('/etc/work-all/site.json')
+HOSTKEY_PATH = Path('/etc/ssh/ssh_host_ed25519_key.pub')
+
+# The same whole-value checks as wa-gate (fullmatch: '$' would also match before a trailing newline).
+USER_RE = re.compile(r'[a-z][a-z0-9_]{1,31}')
+KEY_RE = re.compile(r'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}(?: [A-Za-z0-9@._+-]{1,64})?')
+CODE_RE = re.compile(r'[A-Za-z0-9._~-]{8,1024}')
+VERIFIER_RE = re.compile(r'[A-Za-z0-9._~-]{43,128}')
+REDIRECT_RE = re.compile(r'http://127\.0\.0\.1:([0-9]{4,5})/callback')
+# The site settings: what the app's edition.js / siteserver.js accept.
+HOST_RE = re.compile(r'[A-Za-z0-9._-]{1,253}')
+HOSTKEY_RE = re.compile(r'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}')
+
+BADLOGIN = 'SSO 로그인 정보가 올바르지 않습니다. 다시 로그인하세요'
+FAILED = '서버가 요청을 처리하지 못했습니다. 잠시 뒤 다시 하세요'
+SITE_BROKEN = '작업 서버 연결 정보가 아직 설정되지 않았습니다. 관리자에게 알려 주세요'
+BUSY = '지금 요청이 많습니다. 잠시 뒤 다시 하세요'
+NOTOKEN = '신고 권한을 확인하지 못했습니다. 다시 로그인한 뒤 보내세요'
+
+
+class SiteError(Exception):
+    def __init__(self, msg, code=None):
+        super().__init__(msg)
+        self.code = code   # 'token': the report token was refused (the PC offers to sign in again)
+
+
+def error(e):
+    return {'error': str(e), **({'code': e.code} if e.code else {})}
+
+
+def full(rx, v):
+    return isinstance(v, str) and rx.fullmatch(v) is not None
+
+
+def note(msg):
+    print('wa-site-sso: ' + msg, file=sys.stderr, flush=True)
+
+
+# The test stand-in counts only for a run that is not root.
+def account_command(verb='site-sso'):
+    test = os.environ.get('WA_SITE_TEST_ACCOUNT')
+    if test and os.geteuid() != 0:
+        return shlex.split(test) + [verb]
+    return [WA_ACCOUNT, verb]
+
+
+# The same wa-account for another verb: account_cmd ends with site-sso.
+def verb_command(account_cmd, verb):
+    return list(account_cmd[:-1]) + [verb]
+
+
+def load_line(line):
+    if len(line) > MAX_BODY:
+        raise SiteError('요청이 너무 큽니다')
+    try:
+        body = json.loads(line.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise SiteError('요청 내용을 읽지 못했습니다')
+    if not isinstance(body, dict):
+        raise SiteError('요청 내용을 읽지 못했습니다')
+    return body
+
+
+def address(src):
+    try:
+        return str(ipaddress.ip_address(src)) if isinstance(src, str) and src else ''
+    except ValueError:
+        return ''
+
+
+def parse(line, pubkey_needed=True):
+    body = line if isinstance(line, dict) else load_line(line)
+    code, verifier, redirect, pubkey, src = (body.get(k) for k in ('code', 'verifier', 'redirect', 'pubkey', 'from'))
+    if not full(CODE_RE, code) or not full(VERIFIER_RE, verifier):
+        raise SiteError(BADLOGIN)
+    m = REDIRECT_RE.fullmatch(redirect) if isinstance(redirect, str) else None
+    if not m or not 1024 <= int(m.group(1)) <= 65535:
+        raise SiteError(BADLOGIN)
+    if not pubkey_needed:
+        return {'code': code, 'verifier': verifier, 'redirect': redirect, 'from': address(src)}
+    if not full(KEY_RE, pubkey):
+        raise SiteError('이 PC의 SSH 공개키 형식이 올바르지 않습니다')
+    # Only these five: the route is wa-account's own decision and mobile is never asked for here.
+    return {'code': code, 'verifier': verifier, 'redirect': redirect, 'pubkey': pubkey, 'from': address(src)}
+
+
+# The op of a first line: None (the SSO login, as before 오류 신고), 'report-token' or 'report'; a line that does not
+# read is left to parse() to refuse.
+def op_of(line):
+    try:
+        body = json.loads(line.decode('utf-8')) if len(line) <= MAX_BODY else None
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None
+    op = body.get('op') if isinstance(body, dict) else None
+    if op not in (None, 'report-token', 'report'):
+        raise SiteError('알 수 없는 요청입니다')
+    return op
+
+
+# A report's first line -> (from, token, length). A token without a token's shape is refused here, unread body and all.
+def report_head(line):
+    body = load_line(line)
+    n = body.get('length')
+    if type(n) is not int or n < 0:
+        raise SiteError('요청 내용을 읽지 못했습니다')
+    if n > MAX_REPORT:
+        raise SiteError('신고가 너무 큽니다(5MB까지). 스크린샷이나 로그를 빼고 보내세요')
+    if not full(REPORT_TOKEN_RE, body.get('token')):
+        raise SiteError(NOTOKEN, 'token')
+    return address(body.get('from')), body['token'], n
+
+
+def first_object(text):
+    for line in text.splitlines():
+        if line.startswith('{'):
+            try:
+                v = json.loads(line)
+            except ValueError:
+                return None
+            return v if isinstance(v, dict) else None
+    return None
+
+
+# wa-account site-sso with the request on stdin -> its answer. Its own error is passed on: a JSON {"error"} line
+# (with its "code" when that is "token") or its "wa-account: <reason>" on stderr.
+# It runs in a process group of its own: one that takes too long is killed with everything it started (its python
+# would otherwise go on holding wa-account's lock).
+def run_account(account_cmd, body, seconds=None):
+    data = body if isinstance(body, bytes) else json.dumps(body).encode()
+    try:
+        p = subprocess.Popen(account_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             start_new_session=True)
+    except OSError:
+        note('wa-account could not be run')
+        raise SiteError(FAILED)
+    try:
+        stdout, stderr = p.communicate(data, timeout=seconds or ACCOUNT_SECONDS)
+    except subprocess.TimeoutExpired:
+        kill_group(p, 0 if seconds else TERM_GRACE)   # a report (seconds given) may take the quick kill
+        note('wa-account took too long')
+        raise SiteError(FAILED)
+    except BaseException:
+        kill_group(p)
+        raise
+    r = subprocess.CompletedProcess(account_cmd, p.returncode, stdout, stderr)
+    out = r.stdout.decode('utf-8', 'replace')
+    if r.returncode != 0:
+        v = first_object(out)
+        msg = v.get('error') if v else None
+        code = 'token' if v and v.get('code') == 'token' else None
+        if not isinstance(msg, str) or not msg.strip():
+            lines = [x.strip() for x in r.stderr.decode('utf-8', 'replace').splitlines() if x.strip()]
+            last = lines[-1] if lines else ''
+            msg = last[len('wa-account: '):] if last.startswith('wa-account: ') else ''
+        if not msg.strip():
+            note(f'wa-account failed (exit {r.returncode})')
+        raise SiteError(msg.strip()[:300] or FAILED, code)
+    v = first_object(out)
+    if v is None or 'error' in v:
+        note('wa-account gave no answer')
+        raise SiteError('서버의 답을 읽지 못했습니다')
+    return v
+
+
+def open_regular(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    f = os.fdopen(fd, 'rb')
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, os.geteuid()) or info.st_mode & 0o022:
+        f.close()
+        raise OSError('expected a regular file only its owner may change')
+    return f
+
+
+# Where the work server is: the site settings' host and port and the server's own ed25519 host key.
+def server_info(site_path, hostkey_path):
+    try:
+        with open_regular(site_path) as f:
+            raw = f.read(4097)
+        if len(raw) > 4096:
+            raise ValueError('large site settings')
+        data = json.loads(raw)
+        host, port = data['host'], data['port']
+        if not full(HOST_RE, host) or host.startswith('-') or type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError('invalid site settings')
+        with open_regular(hostkey_path) as f:
+            raw = f.read(4097)
+        fields = raw.decode('ascii').split()
+        key = ' '.join(fields[:2])
+        if len(raw) > 4096 or len(fields) < 2 or not full(HOSTKEY_RE, key):
+            raise ValueError('invalid host key')
+    except (OSError, ValueError, KeyError, TypeError, RecursionError) as e:
+        note(f'site settings unusable: {type(e).__name__}')
+        raise SiteError(SITE_BROKEN)
+    return {'host': host, 'port': port, 'hostKeys': [key]}
+
+
+def answer(r, site_path, hostkey_path):
+    route = r.get('route')
+    if route == 'local':
+        return with_token({'route': 'local'}, r)
+    if route != 'server' or not full(USER_RE, r.get('user')):
+        note('wa-account gave an unknown answer')
+        raise SiteError('서버의 답을 읽지 못했습니다')
+    if r.get('existing') is True:
+        out = {'route': 'server', 'user': r['user'], 'existing': True}
+    elif isinstance(r.get('name'), str) and isinstance(r.get('created'), bool):
+        out = {'route': 'server', 'user': r['user'], 'name': r['name'][:40], 'created': r['created']}
+    else:
+        note('wa-account gave an unknown answer')
+        raise SiteError('서버의 답을 읽지 못했습니다')
+    out['server'] = server_info(site_path, hostkey_path)
+    return with_token(out, r)
+
+
+# wa-account's report token goes on only when it has the token's shape.
+def with_token(out, r):
+    if full(REPORT_TOKEN_RE, r.get('reportToken')):
+        out['reportToken'] = r['reportToken']
+    return out
+
+
+def token_answer(r):
+    if not full(REPORT_TOKEN_RE, r.get('reportToken')) or not isinstance(r.get('username'), str) or not isinstance(r.get('name'), str):
+        note('wa-account gave an unknown answer')
+        raise SiteError('서버의 답을 읽지 못했습니다')
+    return {'reportToken': r['reportToken'], 'username': r['username'][:255], 'name': r['name'][:40]}
+
+
+# grace > 0 (an account's creation): SIGTERM first and up to `grace` s for the whole group to end by itself, so
+# useradd and the home's creation are not cut mid-way (wa-account's own failure path removes a half-made account);
+# whatever is left after that is SIGKILLed.
+def kill_group(p, grace=0):
+    if grace:
+        try:
+            os.killpg(p.pid, signal.SIGTERM)
+            end = time.monotonic() + grace
+            while time.monotonic() < end:
+                p.poll()   # reaps the leader, or its group id would stay taken
+                os.killpg(p.pid, 0)   # raises once nobody is left in the group
+                time.sleep(0.05)
+        except OSError:
+            pass   # gone already
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except OSError:
+        pass   # gone already
+    try:
+        p.communicate(timeout=5)
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        pass
+
+
+def report_answer(r):
+    if not full(REPORT_ID_RE, r.get('id')):
+        note('wa-account gave an unknown answer')
+        raise SiteError('서버의 답을 읽지 못했습니다')
+    return {'id': r['id']}
+
+
+# One request: `line` its first line, `body` the report's bytes after it (op report only). account_cmd is the
+# site-sso command; the other verbs swap its last word.
+def handle(line, account_cmd, site_path, hostkey_path, body=None):
+    try:
+        op = op_of(line)
+        if op == 'report-token':
+            return token_answer(run_account(verb_command(account_cmd, 'report-token'), parse(line, pubkey_needed=False)))
+        if op == 'report':
+            src, token, n = report_head(line)
+            if body is None or len(body) != n:
+                raise SiteError('요청 내용을 읽지 못했습니다')
+            return report_answer(run_account(verb_command(account_cmd, 'report'),
+                                             src.encode() + b'\n' + token.encode() + b'\n' + body, REPORT_ACCOUNT_SECONDS))
+        return answer(run_account(account_cmd, parse(line)), site_path, hostkey_path)
+    except SiteError as e:
+        return error(e)
+
+
+def send(conn, obj):
+    try:
+        conn.settimeout(5)
+        conn.sendall(json.dumps(obj, ensure_ascii=False).encode() + b'\n')
+    except OSError:
+        pass  # the caller went away
+
+
+# One line (the newline, the end of the stream or MAX_BODY + 1 bytes, whichever comes first) within BODY_SECONDS.
+# -> (the line, what came after it): a report's first bytes may arrive with its line.
+def read_line(conn):
+    deadline = time.monotonic() + BODY_SECONDS
+    data = b''
+    while b'\n' not in data and len(data) <= MAX_BODY:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise SiteError('요청을 받는 데 너무 오래 걸렸습니다')
+        conn.settimeout(left)
+        try:
+            part = conn.recv(MAX_BODY + 1 - len(data))
+        except (socket.timeout, TimeoutError):
+            raise SiteError('요청을 받는 데 너무 오래 걸렸습니다')
+        if not part:
+            break
+        data += part
+    line, _, rest = data.partition(b'\n')
+    if len(line) > MAX_BODY:
+        raise SiteError('요청이 너무 큽니다')
+    return line, rest
+
+
+# A report's bytes: exactly n, `rest` (read with its line) first, all within REPORT_SECONDS.
+def read_body(conn, rest, n):
+    if len(rest) > n:
+        raise SiteError('요청 내용을 읽지 못했습니다')
+    deadline = time.monotonic() + REPORT_SECONDS
+    parts, got = [rest], len(rest)
+    while got < n:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise SiteError('요청을 받는 데 너무 오래 걸렸습니다')
+        conn.settimeout(left)
+        try:
+            part = conn.recv(min(n - got, 1 << 20))
+        except (socket.timeout, TimeoutError):
+            raise SiteError('요청을 받는 데 너무 오래 걸렸습니다')
+        if not part:
+            raise SiteError('요청 내용을 읽지 못했습니다')
+        parts.append(part)
+        got += len(part)
+    return b''.join(parts)
+
+
+class Handler(socketserver.BaseRequestHandler):
+    def handle(self):
+        s = self.server
+        try:
+            line, rest = read_line(self.request)
+            report = op_of(line) == 'report'
+            kind = s.reports if report else s.logins
+            if not kind.acquire(blocking=False):
+                raise SiteError(BUSY)
+            try:
+                body = read_body(self.request, rest, report_head(line)[2]) if report else None
+                result = handle(line, s.account_cmd, s.site_path, s.hostkey_path, body)
+            finally:
+                kind.release()
+        except SiteError as e:
+            result = error(e)
+        except OSError:
+            return
+        except Exception as e:  # one bad request never takes the helper down
+            note(f'request failed: {type(e).__name__}')
+            result = {'error': FAILED}
+        send(self.request, result)
+
+
+# The listening socket systemd made (fd), served by up to MAX_ACTIVE + MAX_REPORTS threads; one more caller, or one
+# more of a kind whose slots are all taken, is told to wait.
+class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+    block_on_close = False
+
+    def __init__(self, fd, account_cmd, site_path, hostkey_path):
+        super().__init__(None, Handler, bind_and_activate=False)
+        self.socket.close()
+        self.socket = socket.socket(fileno=fd)
+        self.server_address = self.socket.getsockname()
+        self.account_cmd, self.site_path, self.hostkey_path = account_cmd, site_path, hostkey_path
+        self.slots = threading.BoundedSemaphore(MAX_ACTIVE + MAX_REPORTS)
+        self.logins = threading.BoundedSemaphore(MAX_ACTIVE)
+        self.reports = threading.BoundedSemaphore(MAX_REPORTS)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            send(request, {'error': BUSY})
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()
+            self.shutdown_request(request)
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
+
+def main():
+    if os.environ.get('LISTEN_PID') != str(os.getpid()) or os.environ.get('LISTEN_FDS') != '1':
+        note('start it with work-all-site-sso.socket')
+        return 2
+    for k in ('LISTEN_PID', 'LISTEN_FDS', 'LISTEN_FDNAMES'):
+        os.environ.pop(k, None)
+    server = Server(3, account_command(), SITE_PATH, HOSTKEY_PATH)
+    sock = server.socket
+    if (sock.family != socket.AF_UNIX or sock.type != socket.SOCK_STREAM
+            or not sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)):
+        note('fd 3 is not a listening unix stream socket')
+        return 2
+    server.serve_forever()
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
